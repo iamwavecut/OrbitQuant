@@ -76,6 +76,14 @@ def _runnable_cpu_isas() -> list[str]:
     return isas
 
 
+def _bfloat16_linear_reference(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    # On CPUs with AVX-512 BFloat16 support, PyTorch sends CPU BFloat16 GEMMs above 16**3
+    # multiply-adds to oneDNN. That call died with an illegal instruction (0xc000001d) on some
+    # Windows runners with a Xeon Platinum 8573C. The BFloat16 operands are exact in FP32, so the
+    # FP32 product rounded to BFloat16 is the same reference up to summation order.
+    return torch.nn.functional.linear(x.float(), weight.float()).to(torch.bfloat16)
+
+
 def _row_norms(device: str, out_features: int) -> torch.Tensor:
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     return torch.linspace(0.5, 1.5, out_features, device=device, dtype=dtype)
@@ -235,7 +243,7 @@ def test_cpu_avx2_bf16_realistic_row_tiles_match_reference(monkeypatch, rows: in
     centroids = torch.tanh(torch.linspace(-1.7, 1.7, 16))
 
     expected_weight = (row_norms[:, None] * centroids[indices.long()]).to(torch.bfloat16)
-    expected = torch.nn.functional.linear(x, expected_weight)
+    expected = _bfloat16_linear_reference(x, expected_weight)
     actual = matmul_packed_weight(
         x,
         packed,
@@ -265,7 +273,7 @@ def test_cpu_avx512_bf16_realistic_row_tile_matches_reference(monkeypatch) -> No
     centroids = torch.tanh(torch.linspace(-1.7, 1.7, 16))
 
     expected_weight = (row_norms[:, None] * centroids[indices.long()]).to(torch.bfloat16)
-    expected = torch.nn.functional.linear(x, expected_weight)
+    expected = _bfloat16_linear_reference(x, expected_weight)
     actual = matmul_packed_weight(
         x,
         packed,
