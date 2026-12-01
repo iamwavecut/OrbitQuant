@@ -30,8 +30,8 @@ The implementation is clean-room and Apache-2.0 licensed.
 - Packed-weight CUDA, Triton, and Metal inference paths that avoid a full
   dequantized weight matrix.
 - Fused transformer checkpoints for Krea 2, FLUX.2, Ideogram 4, Qwen-Image 2.1,
-  MiniMax-H3, MiniMax-H3-Image, Boogu-Image, FLUX.3 Klein, MOSS-Image, Fibo 2.0 and
-  Vimoo 1.0
+  MiniMax-H3, MiniMax-H3-Image, Boogu-Image, FLUX.3 Klein, MOSS-Image, Fibo 2.0,
+  Vimoo 1.0, Kandinsky ImageSR 2.0 and Kandinsky 6.0 VSR 2.0
   (`orbitquant.fused`): each block runs
   grouped INT8 GEMMs with norm/modulation prologues and SwiGLU/gated-residual
   epilogues plus an INT8 attention kernel, and the checkpoint stores only the
@@ -639,6 +639,7 @@ the same for an `orbitquant-v1` component artifact, and
 | MOSS-Image | `MOSSImageTransformer` (the model's `pipeline_moss_image.py`) | joint image/text blocks: RMSNorm and shared AdaLN prologues, Q\|K\|V, SiTU gate\|up, gated residuals; one sample at a time |
 | Fibo 2.0 | `BriaFibo2Transformer2DModel` | Z-Image blocks with per-token (noisy/clean) modulation tables, sandwich post-norms and tanh gates as row kernels; gated cross-attention of the five injection blocks; Perceiver layers; SwiGLU halves padded to whole interleave chunks; 8-bit activations; one sample at a time |
 | Vimoo 1.0 / 1.0-Lite | `VimooTransformer3DModel` (the Vimoo-AI Diffusers fork) | dual-stream video/text blocks: LayerNorm and shift-scale prologues (two-row tables for the observed first frame of Lite image-to-video), Q\|K\|V with QK RMSNorm and interleaved RoPE, gated residuals, GELU (exact for Lite) MLPs in row chunks; Lite's separately stored output biases; padded text rows skipped; 8-bit activations; one sample at a time |
+| Kandinsky ImageSR 2.0 / 6.0 VSR 2.0 | `KandinskyImageSRBakedTransformer3DModel` (the `kandinsky_image_sr` package), `Kandinsky6SRTransformer3DModel` | LayerNorm and shift-scale prologues, Q\|K\|V with Q/K RMSNorm and interleaved 3D RoPE, gated residuals, erf-GELU feed-forward; ImageSR reads its baked modulation and zero-text cross-attention tables; VSR runs NABLA block-sparse attention as INT8 Q.K^T / FP16 P.V over the selected 64-token blocks (`attention="int8"`, otherwise BF16 flex attention); one sample at a time |
 
 Groups take the activation width of their projections unless the layout
 overrides it: `fuse(..., activation_bits={"qkv": 8})` gives a group 8-bit
@@ -672,6 +673,37 @@ calling them. Stream without `record_stream`: recorded streams keep every
 streamed block reserved until the compute stream has used it, which grew
 MiniMax-H3's GPU memory to its 12 GiB cap (5.1 GiB without).
 `orbitquant.runtime.krea2` from 0.10 remains for existing deployments.
+
+### VAE runtime
+
+Two helpers move the VAE convolutions of the Kandinsky super-resolution models to W8A8
+implicit-GEMM kernels (INT8 activations with one absmax scale per pixel, INT8 weights per output
+channel). Nearest-2x upsampling followed by a 3x3 convolution runs as four 2x2 phase
+convolutions at low resolution, so the upsampled map is never stored. Both need CUDA, Triton
+and BF16 inference without gradients, change decoded pixels slightly, and return an
+installation with `restore()`:
+
+```python
+import torch
+from orbitquant.runtime.autoencoder_kl import install_autoencoder_kl_int8
+from orbitquant.runtime.kandinsky6_sr import (
+    install_kandinsky6_sr_upscaler,
+    install_kandinsky6_sr_vae,
+)
+
+flux_vae.to(memory_format=torch.channels_last)
+install_autoencoder_kl_int8(flux_vae)  # Diffusers AutoencoderKL: ResnetBlock2D, Upsample2D,
+                                       # output GroupNorm+SiLU, one-head mid-block attention
+install_kandinsky6_sr_vae(pipe.vae)    # K-VAE: fused channel RMSNorm/FiLM/SiLU everywhere,
+                                       # INT8 resnet convolutions and upsampling in the decoder
+install_kandinsky6_sr_upscaler(pipe.latent_upscaler)  # fused modulated norms
+```
+
+On an RTX 5090, the 25 VAE tiles of a 4x ImageSR upscale to 4096x4096 decode in 0.98 s
+(2.04 s with the `torch.compile`d BF16 decoder). The model cards of
+`WaveCut/Kandinsky-ImageSR-2.0-OrbitQuant-W4A8` and
+`WaveCut/Kandinsky-6.0-VSR-2.0-distilled2steps-OrbitQuant-W4A8` give the end-to-end setup,
+quality and memory.
 
 ## Validated Architecture Coverage
 

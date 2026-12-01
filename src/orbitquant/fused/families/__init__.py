@@ -29,6 +29,7 @@ _MODULES = (
     "moss_image",
     "fibo2",
     "vimoo",
+    "kandinsky_sr",
 )
 
 
