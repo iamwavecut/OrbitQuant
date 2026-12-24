@@ -33,6 +33,7 @@ from orbitquant.fused.groups import (
     swiglu_half_rows,
 )
 from orbitquant.fused.runtime import FusedRuntime
+from orbitquant.kernels import on_input_gpu
 from orbitquant.layers import OrbitQuantLinear
 
 LAYOUT_VERSION = 1
@@ -92,7 +93,7 @@ def _attach(model, block, adapter, kind, group_modules, runtime):
     block.oq_fused = group_modules
     block.__dict__["oq_runtime"] = runtime
     block.oq_kind = kind
-    block.forward = types.MethodType(adapter.forward(kind), block)
+    block.forward = types.MethodType(on_input_gpu(adapter.forward(kind)), block)
 
 
 def fuse(

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import functools
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -24,6 +26,26 @@ _TRITON_CUDA_IMPLEMENTED_STAGE = (
 )
 _TRITON_ROCM_IMPLEMENTED_STAGE = _TRITON_CUDA_IMPLEMENTED_STAGE
 _TRITON_XPU_IMPLEMENTED_STAGE = _TRITON_CUDA_IMPLEMENTED_STAGE
+
+
+def current_gpu(device: torch.device):
+    """Context in which ``device`` is the current GPU. Triton launches its kernels on the current
+    GPU, and a device map can place a layer on another one."""
+    if device.type == "cuda" and device.index not in (None, torch.cuda.current_device()):
+        return torch.cuda.device(device)
+    return nullcontext()
+
+
+def on_input_gpu(forward):
+    """Runs ``forward`` with the GPU of its first tensor argument as the current one."""
+
+    @functools.wraps(forward)
+    def wrapper(module, *args, **kwargs):
+        x = next(value for value in (*args, *kwargs.values()) if isinstance(value, torch.Tensor))
+        with current_gpu(x.device):
+            return forward(module, *args, **kwargs)
+
+    return wrapper
 
 
 def _torch_uses_hip() -> bool:

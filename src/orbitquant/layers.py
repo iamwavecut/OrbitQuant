@@ -17,6 +17,8 @@ from orbitquant.codebooks.stq import TILE, decode_stq, get_stq_codebook, stq_row
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.kernels import (
     available_backends,
+    current_gpu,
+    on_input_gpu,
     quantize_activations_kernel,
     select_backend,
 )
@@ -738,17 +740,18 @@ class OrbitQuantLinear(nn.Module):
             if stq
             else get_codebook(in_features, config.weight_bits, config.codebook_version)
         )
-        packed, row_norms = _quantize_weight_bounded(
-            weight,
-            rotation=rotation,
-            codebook=codebook,
-            bits=config.weight_bits,
-            eps=config.activation_eps,
-            row_tile_size=config.weight_row_tile_size,
-            quantization_device=quantization_device,
-            pre_rotation=pre_rotation,
-            stq=stq,
-        )
+        with current_gpu(quantization_device or weight.device):
+            packed, row_norms = _quantize_weight_bounded(
+                weight,
+                rotation=rotation,
+                codebook=codebook,
+                bits=config.weight_bits,
+                eps=config.activation_eps,
+                row_tile_size=config.weight_row_tile_size,
+                quantization_device=quantization_device,
+                pre_rotation=pre_rotation,
+                stq=stq,
+            )
         gain = output_gain(config, in_features, stq=stq)
         if gain != 1.0:
             row_norms = (row_norms.to(torch.float32) * gain).to(row_norms.dtype)
@@ -1666,6 +1669,7 @@ class OrbitQuantLinear(nn.Module):
             )
         return self._forward_impl(x)
 
+    @on_input_gpu
     def _forward_impl(self, x: torch.Tensor) -> torch.Tensor:
         if self.outlier_channels is None:
             return self._forward_quantized(x)

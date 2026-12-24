@@ -5,6 +5,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from orbitquant.config import OrbitQuantConfig
+from orbitquant.kernels import current_gpu, on_input_gpu
 from orbitquant.linear_adapters import canonical_linear_weight, linear_module_spec
 from orbitquant.packing import pack_lowbit, unpack_lowbit
 from orbitquant.streaming import accelerate_hook_offloads, iter_aligned_row_tiles
@@ -270,13 +271,14 @@ class RTNInt4Linear(nn.Module):
                 f"expected canonical weight shape {expected_shape}, got {tuple(weight.shape)}"
             )
         group_size = config.adaln_group_size
-        packed, scales = _quantize_adaln_weight_bounded(
-            weight,
-            group_size=group_size,
-            row_tile_size=config.weight_row_tile_size,
-            quantization_device=quantization_device,
-            scale_method=config.adaln_scale,
-        )
+        with current_gpu(quantization_device or weight.device):
+            packed, scales = _quantize_adaln_weight_bounded(
+                weight,
+                group_size=group_size,
+                row_tile_size=config.weight_row_tile_size,
+                quantization_device=quantization_device,
+                scale_method=config.adaln_scale,
+            )
         return cls(
             in_features=in_features,
             out_features=out_features,
@@ -373,6 +375,7 @@ class RTNInt4Linear(nn.Module):
             )
         return self._forward_impl(x)
 
+    @on_input_gpu
     def _forward_impl(self, x: torch.Tensor) -> torch.Tensor:
         activation = x.to(torch.bfloat16)
         uses_hip = bool(getattr(torch.version, "hip", None))

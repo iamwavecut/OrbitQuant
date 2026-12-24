@@ -420,3 +420,41 @@ def test_cuda_forward_takes_every_input_type_and_a_layer_left_on_the_host(
     output = layer(x.cuda())
     assert output.dtype == dtype
     assert _relative_error(output.float().cpu(), reference) < 2e-3
+
+
+@pytest.mark.parametrize("weight_quantizer", ["stq", "lloyd_max"])
+def test_quantization_ignores_the_default_device_of_the_user(weight_quantizer):
+    linear = nn.Linear(256, 64)
+    config = OrbitQuantConfig(
+        weight_bits=4, activation_bits=4, weight_quantizer=weight_quantizer
+    )
+    x = torch.randn(3, 256)
+    expected = OrbitQuantLinear.from_linear(linear, config=config, module_name="p")(x)
+    tile_slot_positions.cache_clear()
+    with torch.device("meta"):
+        layer = OrbitQuantLinear.from_linear(linear, config=config, module_name="p")
+        output = layer(x)
+    assert torch.equal(output, expected)
+
+
+@pytest.mark.skipif(
+    not _cuda_triton_available() or torch.cuda.device_count() < 2, reason="two GPUs, Triton"
+)
+@pytest.mark.parametrize("weight_quantizer", ["stq", "lloyd_max"])
+@pytest.mark.parametrize("activation_bits", [4, 8])
+@pytest.mark.parametrize("rows", [2, 40])
+def test_layers_run_on_a_gpu_that_is_not_the_current_one(weight_quantizer, activation_bits, rows):
+    torch.manual_seed(0)
+    config = OrbitQuantConfig(
+        weight_bits=4, activation_bits=activation_bits, weight_quantizer=weight_quantizer
+    )
+    linear = nn.Linear(1024, 512)
+    x = torch.randn(rows, 1024, dtype=torch.bfloat16)
+    outputs = []
+    for device in ("cuda:0", "cuda:1"):
+        layer = OrbitQuantLinear.from_linear(
+            linear, config=config, module_name="p", quantization_device=torch.device(device)
+        )
+        outputs.append(layer.to(device)(x.to(device)).cpu())
+    assert torch.cuda.current_device() == 0
+    torch.testing.assert_close(outputs[1], outputs[0], rtol=1e-2, atol=1e-2)

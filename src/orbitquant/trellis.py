@@ -19,6 +19,7 @@ from orbitquant.codebooks.stq import (
     supports_stq,
     tile_slot_positions,
 )
+from orbitquant.kernels import current_gpu
 
 # Weights on each side of the closing point that the first pass looks at.
 _CLOSING_VALUES = 64
@@ -69,7 +70,8 @@ def search_stq_windows(slots: torch.Tensor, codebook: STQCodebook) -> torch.Tens
         except ImportError:
             pass
         else:
-            return search_stq_windows_with_triton(slots, codebook, _CLOSING_VALUES)
+            with current_gpu(device):
+                return search_stq_windows_with_triton(slots, codebook, _CLOSING_VALUES)
     if device.type == "mps":
         from orbitquant.kernels.mps import mps_metal_available
 
