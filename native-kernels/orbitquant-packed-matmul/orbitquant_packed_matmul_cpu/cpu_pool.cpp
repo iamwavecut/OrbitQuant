@@ -7,8 +7,20 @@
 #include <mutex>
 #include <thread>
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 namespace orbitquant::cpu {
 namespace {
+
+int process_id() {
+#if defined(_WIN32)
+  return 0;  // Windows has no fork
+#else
+  return static_cast<int>(getpid());
+#endif
+}
 
 struct Job {
   std::vector<std::pair<std::int64_t, std::int64_t>> const *ranges;
@@ -21,8 +33,17 @@ class WorkerPool {
  public:
   static WorkerPool &instance() {
     // Intentionally leaked: joining workers during static destruction can
-    // deadlock interpreter teardown, so the pool lives for the process.
-    static WorkerPool *pool = new WorkerPool(requested_threads() - 1);
+    // deadlock interpreter teardown, so the pool lives for the process. A
+    // forked process has none of the workers and starts its own pool.
+    static std::mutex mutex;
+    static WorkerPool *pool = nullptr;
+    static int owner = 0;
+    const int process = process_id();
+    std::lock_guard<std::mutex> lock(mutex);
+    if (pool == nullptr || owner != process) {
+      pool = new WorkerPool(requested_threads() - 1);
+      owner = process;
+    }
     return *pool;
   }
 
@@ -31,6 +52,8 @@ class WorkerPool {
   }
 
   void run(Job &job) {
+    // The workers serve one job at a time; threads that come together take turns.
+    std::lock_guard<std::mutex> turn(turn_);
     {
       std::lock_guard<std::mutex> lock(mutex_);
       job.pending_workers.store(worker_count_, std::memory_order_relaxed);
@@ -91,6 +114,7 @@ class WorkerPool {
   }
 
   const int worker_count_;
+  std::mutex turn_;
   std::mutex mutex_;
   std::condition_variable wake_cv_;
   std::condition_variable done_cv_;

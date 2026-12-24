@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sample: [1, 2, 3, 4, 5, 6, 7, 8]
+        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v8.3.0
@@ -24,7 +24,9 @@ jobs:
           github-token: ${{ github.token }}
       - shell: bash {0}
         run: |
-          powershell -Command "(Get-CimInstance Win32_Processor).Name"
+          cpu="$(powershell -Command "(Get-CimInstance Win32_Processor).Name")"
+          echo "CPU: $cpu"
+          [[ "$cpu" == *AMD* ]] && exit 0
           export UV_PYTHON="$RUNNER_TEMP/v"
           uv venv --python 3.12 "$UV_PYTHON"
           python="$UV_PYTHON/Scripts/python"
@@ -40,7 +42,8 @@ jobs:
                   print(f"PURE rows {r} in {i} out {o}: exit code {code & 0xffffffff:#x}", flush=True)
           PY
           cd "$RUNNER_TEMP"
-          "$python" probe.py || true
+          "$python" probe.py
+          "$python" -X faulthandler -c "import torch; torch.nn.functional.linear(torch.randn(1, 32).bfloat16(), torch.randn(32, 32).bfloat16())"; echo "ONE exit $?"
           git -C "$GITHUB_WORKSPACE" show 743246a:native-kernels/orbitquant-packed-matmul/tests/test_packed_matmul.py > test_old.py || curl -fsSL -o test_old.py https://raw.githubusercontent.com/$GITHUB_REPOSITORY/743246a/native-kernels/orbitquant-packed-matmul/tests/test_packed_matmul.py
           "$python" -m pytest -q -p no:cacheprovider test_old.py -k short_sequence 2>&1 | head -20
           echo "TEST exit ${PIPESTATUS[0]}"
