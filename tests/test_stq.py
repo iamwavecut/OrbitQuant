@@ -636,7 +636,18 @@ def test_the_cuda_search_compiles_without_a_gpu(bits, architecture):
     assert b"encode_kernel" in name
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("mps", marks=_devices()[0].marks)])
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param(
+            "cpu",
+            marks=pytest.mark.skipif(
+                not native_stq_available(), reason="native CPU library required"
+            ),
+        ),
+        pytest.param("mps", marks=_devices()[0].marks),
+    ],
+)
 def test_layers_off_cuda_decode_their_weight_for_each_forward(device):
     layer = _quantized(nn.Linear(64, 32))
     assert layer.weight_quantizer == "stq"
