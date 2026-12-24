@@ -97,6 +97,14 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
 
+      # In the same job: GitHub has few of these runners and drops jobs that wait for one too long.
+      - name: Test the installed wheel with the oldest supported PyTorch
+        run: scripts/test_installed_wheel.sh "==2.10.0"
+
+      - name: Test the installed wheel with the newest PyTorch
+        if: success() || failure()
+        run: scripts/test_installed_wheel.sh
+
   windows:
     name: Windows x86_64
     # Visual Studio 2022: CUDA 12.8 does not support the compiler of Visual Studio 2026.
@@ -160,26 +168,31 @@ jobs:
 
   installed:
     name: ${{ matrix.wheel }}, torch ${{ matrix.torch || 'latest' }}
-    needs: [linux, macos, windows]
+    needs: [linux, windows]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         # The oldest supported PyTorch and the newest one; "" installs the latest release.
         torch: ["==2.10.0", ""]
-        wheel: [linux-x86_64, linux-aarch64, macos-arm64, windows-x86_64]
+        wheel: [linux-x86_64, linux-aarch64, windows-x86_64]
         include:
           - wheel: linux-x86_64
             runner: ubuntu-24.04
           - wheel: linux-aarch64
             runner: ubuntu-24.04-arm
-          - wheel: macos-arm64
-            runner: macos-26
+          # PyPI has only a CPU build of this release for ARM.
+          - wheel: linux-aarch64
+            torch: "==2.10.0"
+            index: https://download.pytorch.org/whl/cu128
           - wheel: windows-x86_64
             runner: windows-2025
-    defaults:
-      run:
-        shell: bash
+          - wheel: windows-x86_64
+            torch: "==2.10.0"
+            index: https://download.pytorch.org/whl/cu128
+          - wheel: windows-x86_64
+            torch: ""
+            index: https://download.pytorch.org/whl/cu132
     steps:
       - uses: actions/checkout@v7
 
@@ -195,31 +208,5 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
 
       - name: Test the installed wheel
-        run: |
-          export UV_PYTHON="$RUNNER_TEMP/installed"
-          uv venv --python 3.12 "$UV_PYTHON"
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            uv pip install "torch${{ matrix.torch }}" --index-url \
-              "https://download.pytorch.org/whl/${{ matrix.torch && 'cu128' || 'cu132' }}"
-            python="$UV_PYTHON/Scripts/python"
-            # PyTorch 2.16 crashes in its own BF16 products on some runners whose CPU has AMX.
-            export ONEDNN_MAX_CPU_ISA=AVX512_CORE
-          elif [[ "${{ matrix.wheel }}${{ matrix.torch }}" == "linux-aarch64==2.10.0" ]]; then
-            # PyPI has only a CPU build of this release for ARM.
-            uv pip install "torch==2.10.0" --index-url https://download.pytorch.org/whl/cu128
-            python="$UV_PYTHON/bin/python"
-          else
-            uv pip install "torch${{ matrix.torch }}"
-            python="$UV_PYTHON/bin/python"
-          fi
-          uv pip install dist/*.whl pytest psutil
-          # Away from the checkout, so that only the installed package is importable.
-          mkdir "$RUNNER_TEMP/work"
-          cp -r native-kernels/orbitquant-packed-matmul/tests scripts/check_installed_wheel.py \
-            "$RUNNER_TEMP/work"
-          mkdir "$RUNNER_TEMP/work/integration"
-          cp tests/{conftest,test_stq,test_adaln_rtn,test_orbit_linear,test_paper_reference_oracle}.py \
-            "$RUNNER_TEMP/work/integration"
-          cd "$RUNNER_TEMP/work"
-          "$python" check_installed_wheel.py
-          "$python" -m pytest -q -ra -p no:cacheprovider tests integration
+        shell: bash
+        run: scripts/test_installed_wheel.sh "${{ matrix.torch }}" "${{ matrix.index }}"

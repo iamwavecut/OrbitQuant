@@ -75,7 +75,8 @@ jobs:
           ls "$prefix.tar.gz" "$prefix"-py3-none-any.whl "$prefix"-py3-none-*manylinux*_x86_64.whl \
             "$prefix"-py3-none-*manylinux*_aarch64.whl "$prefix"-py3-none-macosx_*_arm64.whl \
             "$prefix"-py3-none-win_amd64.whl
-          test "$(ls dist | wc -l)" -eq 6
+          files=(dist/*)
+          test "${#files[@]}" -eq 6
 
       - name: Publish package distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1

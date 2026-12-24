@@ -1,51 +1,55 @@
 # OrbitQuant Kernel Support
 
-OrbitQuant uses packed low-bit weights directly in optimized runtime modes. The
-reference path materializes a floating-point weight matrix and is available only
-when explicitly selected.
-
-The runtime contract below reflects the current source tree. Benchmark tables
-retain the exact software and hardware of each recorded run rather than
-implying that those versions are current installation requirements. Binary
-platform support is only marked verified where build, install, and forward
-evidence exists.
+The runtime contract below describes the current source tree. Benchmark tables
+name the software and the hardware of each run; these versions are not
+installation requirements.
 
 ## Runtime Contract
 
-`runtime_mode="auto_fused"` is the default.
+`runtime_mode="auto_fused"` is the default. STQ weights are the default at 2 to 4 bits; projections
+with a dimension that is not divisible by 16, other widths and artifacts without a
+`weight_quantizer` field have Lloyd-Max weights.
 
-| Device | Default dispatch | Required support |
+| Device | STQ weights | Lloyd-Max weights |
 | --- | --- | --- |
-| CUDA | Native activation kernel plus packed W4A4 GEMV/decode and tensor-core paths; native or Triton packed fallback | The native CUDA library for the fastest path; Triton for the CUTLASS epilogue and generic packed fallback |
-| MPS | Native packed matmul | A PyTorch with `torch.mps.compile_shader` |
-| CPU | Native exact activation, packed low-bit matmul, and packed INT4 AdaLN; reference fallback otherwise | The native CPU library for packed execution |
+| CUDA | Triton decode of the tiles to a transient INT8 matrix, then the Triton INT8 GEMM. Up to 8 rows: `matmul_stq_rows` of the CUDA library on the tiles | Native activation kernel, chunked decode to INT8 and `torch._int_mm` for W4A4; packed MMA kernels for the other widths; packed GEMV kernels for up to 8 rows |
+| MPS | Metal decode of the tiles to a transient dense weight, then a dense product | Metal shader on the packed codes |
+| CPU | Native decode of the tiles to a transient dense weight, then a dense product. Up to 8 rows: a native product with the tiles | Native product with the packed codes |
 
-CUDA and MPS raise an actionable error when no packed backend is available.
-They do not silently fall back to full weight dequantization. CPU keeps a
-compatibility fallback when the native CPU library is absent. Use
-`runtime_mode="dequant_bf16"` explicitly for compatibility, debugging, or
+Conditions for the INT8 path of STQ weights: an NVIDIA GPU, Triton, BF16, FP16 or FP32 input, and
+absmax INT8 or up to 6-bit Lloyd-Max activations. FP32 input does not use the kernel for up to
+8 rows. Other cases decode a transient dense weight with the CUDA library, or with PyTorch
+operations without it, and one warning gives the reason; explicit `triton_packed_matmul` raises an
+error instead.
+
+| Missing part | STQ weights | Lloyd-Max weights |
+| --- | --- | --- |
+| Tensor cores (compute capability below 8.0), more than 8 rows | Transient dense weight | Transient dense weight up to `ORBITQUANT_TRANSIENT_DEQUANT_MAX_MB` (512) of BF16 weight, packed kernels above |
+| Triton | Transient dense weight | Packed BF16 kernels of the CUDA library instead of the INT8 GEMM |
+| CUDA library | Triton decode and GEMM for every row count | Transient dense weight up to the same limit, the generic Triton GEMM above, an error without Triton |
+| CPU library | Dense weight kept in memory | Dense weight kept in memory |
+| `torch.mps.compile_shader` | PyTorch decode to a transient dense weight | Error |
+
+`ORBITQUANT_STRICT_PACKED=1` forbids the transient dense weight for Lloyd-Max layers. It does not
+apply to STQ weights. Use `runtime_mode="dequant_bf16"` explicitly for compatibility, debugging, or
 numerical comparison.
 
-STQ weights (`weight_quantizer="stq"`, the default at 2 to 4 bits) have their own dispatch under
-`auto_fused`, `native_packed_matmul` and `triton_packed_matmul`:
+One W4A4 projection with 12288 inputs, 4096 outputs and BF16 input on an RTX 3090 (PyTorch 2.12.1,
+medians, activation quantization included):
 
-| Device | STQ dispatch | Status |
-| --- | --- | --- |
-| CUDA with Triton, BF16 or FP16 input, absmax INT8 or up to 6-bit Lloyd-Max activations | Triton decode of the tiles to a transient INT8 matrix, then the Triton INT8 GEMM | Checked on an RTX 3090 (driver 620.70, PyTorch 2.10, CUDA 13.0) |
-| MPS | Metal decode of the tiles to a transient dense weight, then a dense product | Checked on an M2 Max |
-| CPU | Decode to a transient dense weight, with the native package or PyTorch, then a dense product | Checked on ARM64 |
-| Other inputs and devices | PyTorch decode to a transient dense weight; explicit `triton_packed_matmul` raises an error instead | Reference path |
+| Rows | Lloyd-Max | STQ |
+| ---: | ---: | ---: |
+| 1 | 0.115 ms | 0.159 ms |
+| 8 | 0.250 ms | 0.201 ms |
+| 16 | 0.755 ms | 0.529 ms |
+| 64 | 0.178 ms | 0.535 ms |
+| 4096 | 3.56 ms | 3.55 ms |
 
-On that RTX 3090 the decode of a 6144x4096 weight takes 0.11 ms at 4 bits and 0.12 ms at 2 bits,
-against 0.07 ms and 0.20 ms for Lloyd-Max codes; the INT8 GEMM of 4096 tokens that follows takes
-2.0 ms.
+Without Triton the STQ row takes 1.60 ms.
 
 Quantization searches the trellis with the first of these that works: on CUDA the kernels of
 `orbitquant_stq` compiled by NVRTC (10-18 million weights per second on the RTX 3090), Triton
-(about 2 million), PyTorch; on MPS a Metal shader; on the CPU the native package, then PyTorch.
-
-These paths keep no dense weight between forwards. `ORBITQUANT_STRICT_PACKED` and
-`ORBITQUANT_TRANSIENT_DEQUANT_MAX_MB` apply to Lloyd-Max weights only.
+(about 2 million), PyTorch; on MPS a Metal shader; on the CPU the native library, then PyTorch.
 
 Other explicit modes are `native_packed_matmul`, `triton_packed_matmul`,
 `debug_no_quant`, and `debug_no_activation_quant`.
@@ -54,9 +58,9 @@ Other explicit modes are `native_packed_matmul`, `triton_packed_matmul`,
 
 | Backend | Status | Implemented path |
 | --- | --- | --- |
-| CUDA | Optimized packed inference | Native RPBH/quantization, chunked packed-weight decode plus CUTLASS INT8 matmul, direct packed CUDA MMA fallback, and generic Triton packed fallback |
-| MPS/Metal | Optimized packed inference | Native Metal packed matmul and Metal activation quantization stages |
-| CPU | Hardware-verified native source and CI wheel builds; wheel publication pending | Runtime ISA dispatch across scalar, AVX2/FMA, AVX-512/BF16, and ARM64 NEON; exact packed activation, packed low-bit matmul, and packed INT4 group-64 AdaLN |
+| CUDA | Optimized packed inference | Native RPBH/quantization, decode of the packed weights (Lloyd-Max codes in chunks, STQ tiles) plus INT8 matmul, direct packed CUDA MMA fallback, and generic Triton packed fallback |
+| MPS/Metal | Optimized inference | Metal matmul on packed Lloyd-Max codes, Metal decode of STQ tiles, and Metal activation quantization stages |
+| CPU | Optimized packed inference with the native library | Runtime ISA dispatch across scalar, AVX2/FMA, AVX-512/BF16, and ARM64 NEON; exact packed activation, packed low-bit matmul, STQ decode and row product, and packed INT4 group-64 AdaLN |
 | Vulkan | Experimental source path; W4A4 hardware-verified on AMD Cezanne/RADV Linux, W4A8 verified on Mesa lavapipe only, Windows unverified | ExecuTorch whole-graph delegate adapter with exact packed W4A4 Lloyd-Max and W4A8 absmax INT8 activation and matmul shaders |
 | ROCm | Experimental source candidate; supported-hardware proof pending | Exact Triton activation, low-bit pack/unpack, packed matmul, weight quantization, and packed INT4 AdaLN; explicit-only |
 | XPU | Experimental source candidate; Intel hardware proof pending | Exact Triton activation, low-bit pack/unpack, packed matmul, weight quantization, and packed INT4 AdaLN on `torch.xpu`; explicit-only |
@@ -163,14 +167,15 @@ cmake --build .local-artifacts/orbitquant-vulkan-build \
 ```
 
 `prepare_executorch_vulkan_w4a4_model()` converts already-loaded
-`OrbitQuantLinear` modules without requantizing or changing the artifact; it
-selects `ExecuTorchVulkanW4A4Linear` for A4 Lloyd-Max layers and
+`OrbitQuantLinear` modules without requantizing or changing the artifact. The
+shaders read Lloyd-Max weights, so quantize the model with
+`weight_quantizer="lloyd_max"`. It selects `ExecuTorchVulkanW4A4Linear` for A4 Lloyd-Max layers and
 `ExecuTorchVulkanW4A8Linear` for A8 absmax INT8 layers, and refuses other
 activation quantizers. `register_executorch_vulkan_w4a4()` and
 `register_executorch_vulkan_w4a8()` in `orbitquant.kernels.executorch_vulkan`
 provide the Python export boundary. A two-round artifact exports its
 pre-rotation, up to 1024-wide blocks, as a dense block-Hadamard matmul in
-front of the custom operator. For W4A4 the native package supplies token norm,
+front of the custom operator. For W4A4 the shader library supplies token norm,
 RPBH/FWHT plus exact code assignment, and direct packed pair-LUT matmul
 dispatches. For W4A8 it supplies RPBH/FWHT with per-block absmax, per-token
 scale and INT8 packing, and a packed W4 by INT8 matmul with FP32 accumulation.
@@ -278,7 +283,9 @@ requires the same evidence on a real Intel GPU before its status can change.
 
 ## Verified Devices And Shapes
 
-The native CPU package was built and executed on two independent Secure Cloud
+The measurements in this section use Lloyd-Max weights.
+
+The native CPU kernels ran on two independent Secure Cloud
 placements of an AMD EPYC 4564P (Zen 4), using GCC 13.x and Torch 2.12.1 or
 2.13.0+cpu. Each hosted cpuset exposed the two SMT threads of one physical
 core. These results are single-physical-core ISA and latency evidence, not a
@@ -464,29 +471,6 @@ rows=32 result documents the crossover where oneDNN's resident BF16 GEMM is
 faster; AdaLN conditioning normally uses batch-sized row counts rather than
 spatial-token row counts.
 
-The same x86_64 stable-ABI 2.11 binary built against Torch 2.13 loaded and ran
-under Torch 2.12.1. This verifies the current LibTorch Stable ABI boundary for
-those two runtimes; it does not make the wheel independent of the platform
-GLIBC, C++ runtime, or CPU ISA.
-
-CI run `29162460269` separately verified installable Python 3.9 ABI3 wheels on
-Linux and Windows at source commit `769c9b8`. The 101,455-byte Linux wheel has
-both `manylinux_2_24_x86_64` and `manylinux_2_28_x86_64` tags, passed strict
-`abi3audit` with a computed Python 3.9 baseline, and has SHA-256
-`5458d49de7cb6b15db7f88313d96cb34827dea2b3d4cc21a39c9574f3c928b16`.
-Inside the manylinux container, 73 native tests passed and 33 CUDA/MPS tests
-were skipped; a separate clean environment with OrbitQuant 0.4.0 and Torch
-2.12.1+cpu passed 33 integration/oracle tests with two CUDA/Triton skips.
-
-The 52,805-byte Windows wheel has the `cp39-abi3-win_amd64` tag and SHA-256
-`832aa3e89836c3ec8de44a0ec3bd160fe90e162d8a89c7cdca76c657df2e6728`.
-It was built with MSVC 14.51 on Windows Server 2025 and executed on an AMD EPYC
-9V74 runner with two cores and four logical processors. Its clean native suite
-passed 73 tests with 33 CUDA/MPS skips, and the OrbitQuant integration/oracle
-suite passed 33 tests with two CUDA/Triton skips. Both wheels include only the
-extension, Python loader, and metadata rather than bundled LibTorch libraries.
-They are verified CI artifacts, not yet published platform packages.
-
 The ARM64 native CPU path was separately built on an Apple M2 Max. At 32 rows
 and dimension 1536, the full native W4A4 layer measured about 1.20 ms versus
 1.84 ms for explicit BF16 dequantization; the packed matmul itself was about
@@ -494,11 +478,9 @@ and dimension 1536, the full native W4A4 layer measured about 1.20 ms versus
 both exercised against the independent reference. These CPU measurements are
 separate from the preferred Metal GPU path on Apple Silicon.
 
-CUDA native-package verification passed on an NVIDIA RTX PRO 4500 Blackwell
-with Torch 2.13.0+cu130 using the
-`torch213-cxx11-cu130-x86_64-linux` ABI3 variant. Native-resolution generation
-used `native_packed_matmul` for every OrbitQuant linear in all release model
-families:
+Native-resolution generation on an NVIDIA RTX PRO 4500 Blackwell with Torch
+2.13.0+cu130 used `native_packed_matmul` for every OrbitQuant linear of these
+models with Lloyd-Max weights:
 
 | Model | Packed OrbitQuant linears |
 | --- | ---: |
@@ -507,30 +489,8 @@ families:
 | Z-Image-Turbo | 238/238 |
 | Wan2.1-T2V-1.3B | 300/300 |
 
-The activation path used Triton CUDA. No tested layer reached full-weight
-dequantization or `F.linear` fallback in optimized mode.
-
-OrbitQuant 0.3.1 MPS verification passed on an Apple M2 Max with Torch 2.12.1.
-It covered the native Metal package, inline shader stages, `auto_fused`
-dispatch, and a real 3072x3072 projection restored from the published FLUX.2
-W4A4 artifact. The current native package suite passed 74 tests on the MPS
-host; 23 CUDA-only cases were skipped. The macOS 15 deployment-target build
-passed `kernel-builder check-abi` for the Python 3.9 stable ABI, and the packed
-and reference outputs were finite and numerically close.
-
-The Metal package also passed an ABI3 build matrix for Torch 2.11, 2.12, and
-2.13. A quantized tiny GPT-2 run exercised all eight wrapped projections during
-prefill and cached decode through `native_packed_matmul`, with finite outputs.
-
-The CUDA W4A4 stack released in OrbitQuant 0.3.0 was built and tested on an
-NVIDIA L40S (`sm_89`) with Torch 2.9.1+cu128 and CUDA 12.8. That recorded native
-package suite passed 49 CUDA tests; the ten skipped cases were Metal-only.
-Coverage includes W2/W3/W4/W6 generic packed matmul, FP16/BF16, bias and
-no-bias paths, partial output tiles, direct packed W4A4 MMA, native packed-A4
-activation quantization, and native INT8 activation quantization for full-block
-dimensions and the 12288/4096 blocked RPBH case.
-
-For W4A4 on compute capability 8.0 or newer, the selected path is:
+For W4A4 with Lloyd-Max weights on compute capability 8.0 or newer, the
+selected path is:
 
 1. A native CUDA launch computes token norms, applies RPBH/FWHT, selects the
    fixed Lloyd-Max bins, and emits INT8 surrogate codes.
@@ -546,24 +506,18 @@ selection. The checkpoint keeps the original row-major four-bit payload; no
 repacked duplicate weights are stored.
 
 The W3 MMA64 path stages each 64-value packed row segment as three aligned
-8-byte `cp.async` copies. Dispatch keeps the legacy kernel below 128 activation
-rows and selects the pipeline from 128 rows upward. On an RTX 6000 Ada
+8-byte `cp.async` copies. Dispatch uses it from 128 activation rows upward and
+the kernel without staging below. On an RTX 6000 Ada
 (`sm_89`), Torch 2.9.1+cu128, two 50-iteration A/B runs at 4,608 activation
 rows measured the following mean-of-medians:
 
-| Input x output | Legacy W3 | Pipelined W3 | Improvement |
+| Input x output | Without staging | Staged | Improvement |
 | ---: | ---: | ---: | ---: |
 | 4608 x 4608 | 1.6784 ms | 1.6776 ms | 0.05% |
 | 4608 x 12288 | 4.6943 ms | 4.6135 ms | 1.72% |
 | 12288 x 4608 | 5.0496 ms | 4.8302 ms | 4.35% |
 
-The native package suite passed 88 tests with 30 non-CUDA cases skipped. A
-34-block Ideogram V4 Instant W2/W3/W4 run retained zero full dequantized weight
-caches, produced ten outputs byte-identical to the validated pre-dispatch
-recipe, and improved hot-generation median from 13.5034 to 13.2596 seconds at
-the same 12.524 GiB peak allocated memory.
-
-The selected production dispatch was also profiled on an NVIDIA GeForce RTX
+The W4A4 path was profiled on an NVIDIA GeForce RTX
 4090 (`sm_89`) with Torch 2.9.1+cu128 and CUDA 12.8. For a representative
 FLUX.2 fused-input projection with 4608 activation rows, 4096 input channels,
 and 36864 output channels, ten post-warmup calls measured 4.317 ms median,
@@ -591,8 +545,7 @@ across the transformer and Qwen3 text encoder. The controlled native run used
 OrbitQuant was within 0.11% of SDNQ hot mean while using 0.902 GB less CUDA
 allocated memory and 1.833 GB less reserved/NVML memory. Every projection
 reported `native_cuda_int8_surrogate`; no full-weight dequantization path was
-entered. The ten deterministic outputs were finite and matched the separately
-validated cumulative W4A4 run byte for byte.
+entered.
 
 Measured W4 BF16 operator latency for `in_features=768` and
 `out_features=2304`:
@@ -676,7 +629,7 @@ Verify a published artifact projection with:
 
 ```bash
 python scripts/verify_hf_kernel_model_artifact.py \
-  --repo-id WaveCut/FLUX.2-klein-4B-OrbitQuant-W4A4 \
+  --artifact-repo WaveCut/FLUX.2-klein-4B-OrbitQuant-W4A4 \
   --runtime-mode native_packed_matmul
 ```
 
@@ -697,28 +650,31 @@ must use native model settings and report the reference configuration beside
 the packed configuration.
 
 
-## Packed W4A4 decode GEMV
+## One to eight rows on CUDA
 
-OrbitQuant 0.9.3 adds a CUDA DP4A path to the existing native W4A4 API for
-1–8 activation rows, row-major packed weights, and input widths up to 16384.
-It reads packed bytes directly, decodes INT8 surrogate codes in registers,
-and preserves the existing norm/scale/bias epilogue. No persistent unpacked
-weight cache is added. Unaligned contiguous slices use scalar byte loads;
-other row counts and K-major layouts retain the Tensor Core path.
+A matrix product with a few input rows reads the packed weight once and computes
+little, so tensor-core kernels waste most of their time there. The CUDA library
+has separate kernels for 1 to 8 rows. They decode the weight in registers and
+keep no unpacked copy.
 
-Set `ORBITQUANT_W4A4_DISABLE_GEMV=1` before starting the process to force the
-previous path. Existing installed native binaries remain compatible but do
-not gain this optimization until rebuilt or replaced with an updated binary.
-The Python package version alone does not identify the loaded native binary.
+- STQ weights: `matmul_stq_rows`, for every tile shape.
+- Lloyd-Max W4A4 with row-major packed weights and input widths up to 16384: a
+  DP4A kernel. With 1024 or more inputs and 2048 or more outputs two rows share
+  each decoded weight vector, and on compute capability 8.9 and 12.0 the codebook
+  lookup uses register byte permutations. Unaligned contiguous slices use byte
+  loads.
+
+`ORBITQUANT_W4A4_DISABLE_GEMV=1`, set before the process starts, sends Lloyd-Max
+W4A4 through the tensor-core kernels for every row count.
 
 Measured on RTX PRO 6000 Blackwell Server Edition, PyTorch 2.10.0+cu128,
-CUDA 12.8, SM120. CUDA graph measurements use 16 calls per graph, 50 replays,
-and the median of five repeats; these are operator timings, not model speedups.
-The benchmark is `native-kernels/orbitquant-packed-matmul/benchmarks/benchmark_decode.py`.
-Run once with the environment override above and once without it, in separate
-processes with the updated native package importable.
+CUDA 12.8, SM120, with Lloyd-Max weights. CUDA graph measurements use 16 calls
+per graph, 50 replays, and the median of five repeats; these are operator
+timings, not model speedups. The benchmark is
+`native-kernels/orbitquant-packed-matmul/benchmarks/benchmark_decode.py`, run
+once with the variable above and once without it.
 
-| Rows | Output | Input | Previous (µs) | GEMV (µs) | Ratio |
+| Rows | Output | Input | Tensor cores (µs) | GEMV (µs) | Ratio |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 1024 | 2048 | 150.26 | 3.74 | 40.14x |
 | 1 | 2048 | 2048 | 149.67 | 3.97 | 37.69x |
@@ -729,87 +685,12 @@ processes with the updated native package importable.
 | 8 | 8192 | 8192 | 592.52 | 174.64 | 3.39x |
 | 16 | 2048 | 2048 | 151.85 | 152.00 | 1.00x (unchanged dispatch) |
 
-All eight benchmark output hashes matched. Forty GPU cases cover BF16/FP16,
-bias, integer-oracle comparison, unaligned storage, K-major fallback, row-count
-fallback, and CUDA graph replay. Hardware performance on other GPUs is not
-established by this measurement.
-
-### Paired-row dispatch
-
-Native 1.0.3 reuses packed-weight loads and byte-pair lookup results across two
-activation rows per warp. It applies to row-major W4A4, 2–8 rows, input widths
-1024–16384, and output widths at least 2048. Smaller outputs retain the
-single-row kernel because pairing removes too much parallelism. Odd rows and
-unaligned contiguous byte storage are supported. The existing environment
-override, K-major path, and larger-batch dispatch are unchanged.
-
-The new epilogue explicitly uses FP32 fused multiply-add when bias is present,
-matching the native integer-oracle tests. Compared with older compiler-generated
-epilogues, a biased result can differ by a rounding unit. The unbiased YuE2
-validation below was exact; this is not a universal bitwise-parity claim.
-
-On RTX PRO 4500 Blackwell, Torch 2.10.0+cu128, the integrated native package
-passed 208 GPU tests, with 30 unrelated backend cases skipped. Coverage includes
-the output threshold, odd rows, short input fallback, bias, FP16/BF16,
-misaligned storage, K-major layouts, current streams, and CUDA graph replay.
-A fixed 512-token YuE2 CFG2 probe measured 3.9533 ms per step for native 1.0.2
-and 3.6541 ms for the paired kernel, excluding the first 64 steps. All 128 saved
-logit vectors on both branches matched exactly.
-
-Five complete Russian-song runs (warmup, baseline, paired, paired, baseline)
-used CFG 1.5, combined decode/sampling graphs, and fused RMS quantization. Both
-paths produced identical 183.9587 s PCM; the two timed means were:
-
-| Phase | Native 1.0.2 | Paired rows |
-| --- | ---: | ---: |
-| Whole generation | 33.3960 s | 31.7818 s |
-| Semantic generation | 21.3650 s | 19.9003 s |
-
-The shared-process runs establish latency and output equivalence, not a fresh
-process memory comparison. The kernel adds no persistent weight cache. The
-existing `benchmarks/benchmark_decode.py` can compare native wheel versions;
-its two-row and eight-row cases exercise the new dispatch.
-
-### SM120 register-codebook dispatch
-
-Native 1.0.4 uses register byte permutations instead of shared byte-pair tables
-for SM120 row-major W4A4 calls with 1–8 rows, input width 1024–16384, and
-output width at least 2048. Each codebook remains an arbitrary 16-entry signed
-INT8 table; no symmetry assumption or new quantization is introduced. Two-row
-warps reuse each decoded weight vector, including guarded odd-row tails.
-Unaligned contiguous storage uses byte loads. Other architectures and shapes,
-K-major weights, larger batches, and the explicit GEMV override retain their
-previous dispatch. The kernel adds no persistent state or dense weight copy.
-
-The integrated CUDA package passed 258 tests on RTX PRO 4500 Blackwell with
-Torch 2.10.0+cu128; 30 cases for other backends were skipped. The integer oracle
-covers signed INT8 extremes, BF16/FP16 outputs, aligned and unaligned bias
-cases, output thresholds, odd rows, K-major fallback, and graph replay. Bias
-checks accept exactly the contracted or separate FP32 multiply/add result,
-since both epilogues exist in the established dispatch; replay must match
-the eager result exactly.
-
-In full YuE2 runtime-v8 interleaves on that device, source revision
-`c7a8520621db157e99a57a755fb509ccaf8799c8`, the native 1.0.3 control used
-binary SHA-256 `acf88118b2cd6087494420ee3c8b98fa8d25427ba67699cd0fc6ce77887c03db`.
-Each CFG setting used warmup, control, candidate, candidate, control within
-one pipeline. The default Russian prompt used seed 12300, INT8 KV cache,
-fused RMS quantization, eight ODE steps, FP16 VAE, and expandable allocator
-segments. Means exclude warmup:
-
-| CFG | Native 1.0.3 | Register codebook | Audio duration |
-| ---: | ---: | ---: | ---: |
-| 1 | 22.6111 s | 22.1628 s | 166.4387 s |
-| 1.5 | 26.0375 s | 24.5738 s | 164.9187 s |
-
-All ten complete PCM arrays matched their corresponding archived control,
-without truncation or non-finite samples. These results measure generation
-latency after loading; shared-process NVML does not establish fresh-profile
-memory use, and other architectures have no performance claim from this run.
+Both paths return identical values for these shapes. With a bias a result can
+differ by one rounding unit, because the GEMV kernels use fused multiply-add.
 
 ## INT8 row-quantized output heads
 
-Native 1.0.5 adds two CUDA operators for output heads kept outside the W4A4
+The CUDA library has two operators for output heads kept outside the W4A4
 packed format: `quantize_rows_int8` (per-token absmax INT8 activations of a
 BF16 `[rows, K]` tensor) and `matmul_int8_rows` (one warp per output row,
 four rows per block, DP4A accumulation over per-row absmax INT8 weights,

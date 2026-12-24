@@ -37,10 +37,15 @@ def test_wheels_workflow_builds_and_tests_every_platform():
         assert f"name: distribution-{artifact}" in text
     # Each wheel must work with the oldest supported and the newest PyTorch.
     assert 'torch: ["==2.10.0", ""]' in text
-    assert "check_installed_wheel.py" in text
+    assert 'test_installed_wheel.sh "${{ matrix.torch }}" "${{ matrix.index }}"' in text
+    macos = text[text.index("  macos:") : text.index("  windows:")]
+    assert 'test_installed_wheel.sh "==2.10.0"\n' in macos
+    assert "test_installed_wheel.sh\n" in macos
     linux = Path("scripts/build_linux_wheel.sh")
-    assert os.access(linux, os.X_OK)
     assert "auditwheel repair" in linux.read_text(encoding="utf-8")
+    installed = Path("scripts/test_installed_wheel.sh")
+    assert "check_installed_wheel.py" in installed.read_text(encoding="utf-8")
+    assert all(os.access(script, os.X_OK) for script in (linux, installed))
 
 
 def test_package_version_matches_import_version():
