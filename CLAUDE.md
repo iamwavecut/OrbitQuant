@@ -40,30 +40,15 @@ The MPS gate requires bash >= 4; on macOS use `/opt/homebrew/bin/bash`.
 
 ## Native Kernels
 
-The native package lives in `native-kernels/orbitquant-packed-matmul` and uses the
-Hugging Face kernel-builder, pinned to rev
-`d43de01d0b43285d8e5061ca4380c2bd1c40ae3b` (see `.github/workflows/ci.yml`).
+The sources live in `native-kernels/orbitquant-packed-matmul`. CMake builds two libraries from
+them, `orbitquant_cpu` and `orbitquant_cuda`, which ship inside the platform wheels of `orbitquant`
+(`hatch_build.py`, `.github/workflows/wheels.yml`). The Metal shader is compiled at run time.
 
-Local build:
-
-```bash
-cd native-kernels/orbitquant-packed-matmul
-kernel-builder create-pyproject -f .
-CMAKE_ARGS=-DGPU_LANG=CPU python setup.py build_kernel
-```
-
-or via Nix:
-
-```bash
-nix --option sandbox relaxed run .#build-and-copy -L
-```
-
-Build artifacts inside the kernel directory are GENERATED — never commit them:
-`CMakeLists.txt`, `cmake/`, `compat.py`, `metadata-*.json`, `pyproject.toml`,
-`setup.py`, `build/`, `torch-ext/registration.h`,
-`torch-ext/orbitquant_packed_matmul/_ops.py`, and `uv.lock` inside the kernel
-directory. Delete them before running the repo test suite: two ABI3 lint tests
-scan the kernel directory and fail on leftover generated files.
+- Use only the LibTorch stable ABI (`torch/csrc/stable`, `torch/headeronly`): one binary must
+  work with every PyTorch from 2.10 on. `tests/test_native_kernel_package.py` checks the headers.
+- Local build into the user's cache: `uv run orbitquant kernels-install`.
+- Linux wheel: `scripts/build_linux_wheel.sh` inside the `manylinux_2_28` image.
+- Never commit build output (`build/`, `dist/`, libraries).
 
 ## Documentation Policy
 

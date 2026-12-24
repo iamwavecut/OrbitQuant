@@ -54,12 +54,13 @@ def _mps_metal_available() -> bool:
 
 def _native_packed_matmul_available() -> bool:
     try:
-        from orbitquant.kernels.native_packed_matmul import load_native_packed_matmul_kernel
+        from orbitquant.kernels.native_packed_matmul import (
+            native_packed_matmul_device_available,
+        )
 
-        load_native_packed_matmul_kernel()
+        return native_packed_matmul_device_available("mps")
     except Exception:
         return False
-    return True
 
 
 def _native_cpu_packed_matmul_available() -> bool:
@@ -339,7 +340,8 @@ _TRITON_SPECS: dict[str, _TritonBackendSpec] = {
             "dequant, and packed matmul. "
             "The default auto_fused runtime prefers packed low-bit matmul when a "
             "native or Triton packed kernel is available; full-model speedup claims "
-            "still require separate benchmark artifacts."
+            "still require separate benchmark artifacts. "
+            "STQ weights decode to a transient INT8 matrix for the Triton INT8 GEMM."
         ),
     ),
     "triton_rocm": _TritonBackendSpec(

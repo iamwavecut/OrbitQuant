@@ -70,6 +70,7 @@ def repair_artifact_metadata(
         block_size_policy=manifest.block_size_policy,
         rotation_rounds=manifest.rotation_rounds,
         activation_quantizer=manifest.activation_quantizer,
+        weight_quantizer=manifest.weight_quantizer,
         codebook_version=manifest.codebook_version,
         target_policy=manifest.target_policy,
         runtime_mode=manifest.runtime_mode,

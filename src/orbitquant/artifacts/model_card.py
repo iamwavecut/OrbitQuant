@@ -598,6 +598,7 @@ def render_model_card(
             f"- Rotation seed: `{data['rotation_seed']}`",
             f"- Block size: `{data['block_size']}`",
             f"- Block size policy: `{data['block_size_policy']}`",
+            f"- Weight quantizer: `{data.get('weight_quantizer', 'lloyd_max')}`",
             f"- Codebook: `{data['codebook']}`",
             f"- Codebook version: `{data['codebook_version']}`",
             f"- Quantized transformer modules: `{len(data['quantized_modules'])}`",
@@ -621,7 +622,7 @@ def render_model_card(
             "- `quantization_config.json`: serialized OrbitQuant runtime settings.",
             "- `orbitquant_manifest.json`: source provenance, policies, module lists, "
             "and checksums.",
-            "- `orbitquant_codebooks.safetensors`: Lloyd-Max codebooks.",
+            "- `orbitquant_codebooks.safetensors`: Lloyd-Max codebooks (STQ weights use none).",
             "- `orbitquant_rotations.safetensors`: deterministic RPBH rotation metadata.",
             "",
             "## Limitations",

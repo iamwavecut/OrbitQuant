@@ -4,7 +4,8 @@ import platform
 
 import pytest
 import torch
-from orbitquant_packed_matmul import (
+
+from orbitquant.kernels.native_ops import (
     matmul_packed_adaln_int4_cpu,
     matmul_packed_w4a4_int8,
     matmul_packed_weight,
@@ -378,6 +379,7 @@ def test_matmul_packed_weight_matches_dequantized_reference(
     bits: int, in_features: int, with_bias: bool
 ) -> None:
     device = _device()
+    torch.manual_seed(61 + bits + in_features)
     dtype = torch.float16 if device == "mps" else torch.bfloat16
     rows = 9
     out_features = 7
@@ -875,3 +877,19 @@ def test_quantize_activations_int8_matches_blocked_rpbh_reference() -> None:
 
     assert torch.equal(quantized, expected)
     assert torch.allclose(norms, expected_norms, atol=1e-5, rtol=1e-6)
+
+
+@pytest.mark.kernels_ci
+def test_large_block_k_does_not_change_the_result() -> None:
+    device = _device()
+    torch.manual_seed(67)
+    x = torch.randn(9, 512, device=device, dtype=torch.float32 if device == "mps" else None)
+    if device == "cuda":
+        x = x.bfloat16()
+    packed = _pack(torch.randint(0, 16, (7, 512), dtype=torch.uint8), 4).to(device)
+    centroids = torch.linspace(-1.0, 1.0, 16, device=device)
+    args = (x, packed, _row_norms(device, 7), centroids)
+    sizes = {"bits": 4, "out_features": 7, "in_features": 512}
+    expected = matmul_packed_weight(*args, **sizes, block_k=128)
+    actual = matmul_packed_weight(*args, **sizes, block_k=512)
+    torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-3)

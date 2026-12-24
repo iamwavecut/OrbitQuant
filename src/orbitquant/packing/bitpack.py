@@ -52,8 +52,8 @@ def pack_lowbit(values: torch.Tensor, bits: int, *, validate: bool = True) -> to
     if values.is_cuda:
         try:
             from orbitquant.kernels.triton_cuda import pack_lowbit_with_triton
-        except Exception as exc:
-            raise RuntimeError("CUDA low-bit pack requires the Triton CUDA backend") from exc
+        except Exception:
+            pass
         else:
             return pack_lowbit_with_triton(values, bits=bits, validate=validate)
 
@@ -68,8 +68,8 @@ def unpack_lowbit(packed: torch.Tensor, bits: int, length: int) -> torch.Tensor:
     if packed.is_cuda:
         try:
             from orbitquant.kernels.triton_cuda import unpack_lowbit_with_triton
-        except Exception as exc:
-            raise RuntimeError("CUDA low-bit unpack requires the Triton CUDA backend") from exc
+        except Exception:
+            pass
         else:
             return unpack_lowbit_with_triton(packed, bits=bits, length=length)
 

@@ -10,6 +10,8 @@ import torch
 from orbitquant.adaln import RTNInt4Linear
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.kernels import available_backends
+from orbitquant.kernels.cuda_stq import cuda_stq_available
+from orbitquant.kernels.mps import mps_metal_available
 from orbitquant.layers import OrbitQuantLinear
 from orbitquant.linear_adapters import (
     is_linear_module,
@@ -167,9 +169,23 @@ def _apply_dtype_override(module: torch.nn.Module, decision: PolicyDecision) -> 
     module.to(dtype=_TORCH_DTYPE_BY_NAME[decision.dtype])
 
 
+def _cuda_quantization_backend() -> str | None:
+    """Triton where it is installed; else, on NVIDIA GPUs, PyTorch with the NVRTC-compiled STQ
+    search, which also runs on Windows."""
+    hip = getattr(torch.version, "hip", None)
+    backend = "triton_rocm" if hip else "triton_cuda"
+    if available_backends().get(backend, False):
+        return backend
+    return None if hip or not cuda_stq_available(torch.device("cuda")) else "torch_cuda"
+
+
 def _auto_quantization_device() -> torch.device:
-    if torch.cuda.is_available():
+    """The GPU of this machine that can quantize weights: NVIDIA or AMD, then Apple; else the
+    CPU."""
+    if torch.cuda.is_available() and _cuda_quantization_backend() is not None:
         return torch.device("cuda")
+    if mps_metal_available():
+        return torch.device("mps")
     return torch.device("cpu")
 
 
@@ -194,10 +210,11 @@ def _weight_quantization_backend(device: torch.device | None) -> str:
     if device is None:
         return "module_device"
     if device.type == "cuda":
-        backend = "triton_rocm" if getattr(torch.version, "hip", None) else "triton_cuda"
-        if not available_backends().get(backend, False):
+        backend = _cuda_quantization_backend()
+        if backend is None:
+            missing = "triton_rocm" if getattr(torch.version, "hip", None) else "triton_cuda"
             raise RuntimeError(
-                f"GPU quantization requires the {backend} backend. Install the "
+                f"GPU quantization requires the {missing} backend. Install the "
                 "matching PyTorch Triton package or use --device cpu for the "
                 "reference quantization path."
             )
@@ -262,6 +279,11 @@ def _move_module_to_device(
     summary.module_device_transfer_count += 1
 
 
+def _work_device(module: torch.nn.Module, device: torch.device | None) -> torch.device | None:
+    # MPS has no FP64.
+    return None if module.weight.dtype == torch.float64 else device
+
+
 def quantize_linear_modules(
     model: torch.nn.Module,
     config: OrbitQuantConfig,
@@ -282,6 +304,11 @@ def quantize_linear_modules(
         synchronize_per_module=synchronize_per_module,
     )
     started_at = time.perf_counter()
+    # The Apple GPU works on row tiles and the result stays on the device of its module: a model
+    # that ran on the CPU still does. An explicit device moves the modules.
+    borrowed_device = None
+    if quantization_device == "auto" and target_device.type == "mps":
+        borrowed_device, target_device = target_device, None
 
     for name in decisions:
         module = model.get_submodule(name)
@@ -307,7 +334,10 @@ def quantize_linear_modules(
             if decision.weight_bits is not None and decision.weight_bits != config.weight_bits:
                 module_config = dataclasses.replace(config, weight_bits=decision.weight_bits)
             replacement = OrbitQuantLinear.from_linear(
-                module, config=module_config, module_name=name
+                module,
+                config=module_config,
+                module_name=name,
+                quantization_device=_work_device(module, borrowed_device),
             )
             if synchronize_per_module:
                 _synchronize_if_needed(_first_tensor_device(replacement))
@@ -322,7 +352,12 @@ def quantize_linear_modules(
                     module, target_device, summary, synchronize=synchronize_per_module
                 )
             module_started_at = time.perf_counter()
-            replacement = RTNInt4Linear.from_linear(module, config=config, module_name=name)
+            replacement = RTNInt4Linear.from_linear(
+                module,
+                config=config,
+                module_name=name,
+                quantization_device=_work_device(module, borrowed_device),
+            )
             if synchronize_per_module:
                 _synchronize_if_needed(_first_tensor_device(replacement))
             summary.adaln_seconds += time.perf_counter() - module_started_at

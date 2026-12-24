@@ -742,20 +742,15 @@ def main(argv: list[str] | None = None) -> int:
     subparsers.add_parser("native-suites", help="list native eval suites")
     subparsers.add_parser("kernel-info", help="print activation kernel backend capabilities")
     subparsers.add_parser(
-        "kernels-status", help="describe native kernel package provisioning state"
+        "kernels-status", help="show where the native kernel libraries come from"
     )
     kernels_install_parser = subparsers.add_parser(
-        "kernels-install", help="provision the native kernel package for this runtime"
+        "kernels-install", help="compile the native kernel libraries from the bundled sources"
     )
     kernels_install_parser.add_argument(
-        "--build",
+        "--cpu-only",
         action="store_true",
-        help="allow a local JIT build from bundled sources when no prebuilt variant fits",
-    )
-    kernels_install_parser.add_argument(
-        "--no-fetch",
-        action="store_true",
-        help="do not download prebuilt variants from GitHub releases",
+        help="skip the CUDA library",
     )
     kernel_bench_parser = subparsers.add_parser(
         "kernel-bench", help="benchmark OrbitQuantLinear kernel stages"
@@ -1399,12 +1394,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "kernels-install":
         from orbitquant.kernels import provision
 
-        report = provision.provision_native_kernel_package(
-            allow_fetch=not args.no_fetch,
-            allow_build=True if args.build else None,
-        )
-        print(json.dumps(report.to_dict(), indent=2))
-        return 0 if report.source != "unavailable" else 1
+        try:
+            provision.build_libraries(cuda=False if args.cpu_only else None)
+        except RuntimeError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        print(json.dumps(provision.provision_status(), indent=2))
+        return 0
     if args.command == "kernel-bench":
         print(
             json.dumps(

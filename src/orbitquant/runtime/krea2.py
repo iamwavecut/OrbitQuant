@@ -40,11 +40,13 @@ from safetensors.torch import save_file
 from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from orbitquant.codebooks.stq import get_stq_codebook
 from orbitquant.int8_head import quantize_int8_rows
 from orbitquant.kernels import triton_activation as act
 from orbitquant.kernels import triton_int8_gemm as gemm
 from orbitquant.kernels.triton_attention import int8_attention_with_triton
 from orbitquant.kernels.triton_cuda import fit_int8_centroid_surrogate
+from orbitquant.kernels.triton_stq import decode_stq_to_int8_with_triton
 from orbitquant.layers import OrbitQuantLinear
 
 __all__ = ["FusedKrea2Blocks", "Krea2FastRunner", "install", "save_fused"]
@@ -75,13 +77,17 @@ _ATTENTION_BACKENDS = {
 }
 
 
-def _codes_and_alpha(layer: OrbitQuantLinear) -> tuple[torch.Tensor, float]:
+def _codes_and_alpha(layer: OrbitQuantLinear) -> tuple[torch.Tensor | None, float]:
+    """INT8 codes of the weight codebook (None for STQ tiles) and the GEMM scale."""
     if layer.outlier_channels is not None:
         raise ValueError("outlier_channels run on the per-layer OrbitQuantLinear path")
     # Absmax INT8 activations carry their absolute scale per token: a_scale = 1.
     act_scale = 1.0
     if layer.activation_codebook is not None:
         _, act_scale = fit_int8_centroid_surrogate(layer.activation_codebook.centroids)
+    if layer.weight_quantizer == "stq":
+        w_scale = get_stq_codebook(layer.weight_bits).int8_scale * layer.in_features**-0.5
+        return None, float(act_scale * w_scale)
     codes, w_scale = fit_int8_centroid_surrogate(layer.weight_codebook.centroids)
     return codes, float(act_scale * w_scale)
 
@@ -93,7 +99,7 @@ class FusedGroup(nn.Module):
         self,
         packed: torch.Tensor,
         row_norms: torch.Tensor,
-        codes: torch.Tensor,
+        codes: torch.Tensor | None,
         alpha: float,
         in_features: int,
     ):
@@ -102,7 +108,7 @@ class FusedGroup(nn.Module):
         self.alpha = float(alpha)
         self.register_buffer("packed", packed)
         self.register_buffer("row_norms", row_norms)
-        self.register_buffer("codes", codes.to(torch.int8))
+        self.register_buffer("codes", None if codes is None else codes.to(torch.int8))
         self.out_features = int(packed.shape[0])
 
     @classmethod
@@ -144,12 +150,20 @@ class FusedGroup(nn.Module):
         view = buffer[: self.out_features * self.in_features].view(
             self.out_features, self.in_features
         )
+        if self.codes is None:
+            return decode_stq_to_int8_with_triton(
+                self.packed,
+                bits=4,
+                out_features=self.out_features,
+                in_features=self.in_features,
+                out=view,
+            )
         return act.decode_w4_to_int8_with_triton(
             self.packed, self.codes, self.out_features, self.in_features, out=view
         )
 
 
-def _group_constants(layers: list[OrbitQuantLinear]) -> tuple[torch.Tensor, float]:
+def _group_constants(layers: list[OrbitQuantLinear]) -> tuple[torch.Tensor | None, float]:
     codes, alpha = _codes_and_alpha(layers[0])
     for layer in layers:
         other_codes, other_alpha = _codes_and_alpha(layer)
@@ -158,7 +172,8 @@ def _group_constants(layers: list[OrbitQuantLinear]) -> tuple[torch.Tensor, floa
             or layer.weight_bits != 4
             or layer.bias is not None
             or other_alpha != alpha
-            or not torch.equal(other_codes, codes)
+            or (other_codes is None) != (codes is None)
+            or (codes is not None and not torch.equal(other_codes, codes))
         ):
             raise ValueError("fused groups need bias-free W4 OrbitQuant layers sharing codebooks")
     return codes, alpha
@@ -470,7 +485,8 @@ def install(
     """
     stored = None
     if fused_path is not None:
-        stored = _open_fused(fused_path, down, len(transformer.transformer_blocks))
+        blocks = transformer.transformer_blocks
+        stored = _open_fused(fused_path, down, len(blocks), blocks[0].attn.to_q.weight_quantizer)
     fused = FusedKrea2Blocks(
         transformer, down=down, attention=attention, prefetch=prefetch, stored=stored
     )
@@ -491,25 +507,31 @@ def save_fused(fused: FusedKrea2Blocks, path: str | os.PathLike) -> None:
         for name, tensor in block.state_dict().items()
         if not name.endswith(".codes")
     }
+    stq = any(isinstance(m, FusedGroup) and m.codes is None for m in fused.modules())
     metadata = {
         "format": FUSED_FORMAT,
         "format_version": FUSED_FORMAT_VERSION,
         "down": fused.down_mode,
         "blocks": str(len(fused.fused)),
         "swiglu_interleave": str(gemm.SWIGLU_INTERLEAVE),
+        "weight_quantizer": "stq" if stq else "lloyd_max",
     }
     save_file(tensors, str(path), metadata=metadata)
 
 
-def _open_fused(path, down: str, blocks: int) -> Callable[[str], torch.Tensor]:
+def _open_fused(
+    path, down: str, blocks: int, weight_quantizer: str
+) -> Callable[[str], torch.Tensor]:
     handle = safe_open(str(path), framework="pt", device="cpu")
-    metadata = handle.metadata() or {}
+    # Files without the key predate STQ.
+    metadata = {"weight_quantizer": "lloyd_max", **(handle.metadata() or {})}
     expected = {
         "format": FUSED_FORMAT,
         "format_version": FUSED_FORMAT_VERSION,
         "down": down,
         "blocks": str(blocks),
         "swiglu_interleave": str(gemm.SWIGLU_INTERLEAVE),
+        "weight_quantizer": weight_quantizer,
     }
     mismatched = {k: metadata.get(k) for k, v in expected.items() if metadata.get(k) != v}
     if mismatched:

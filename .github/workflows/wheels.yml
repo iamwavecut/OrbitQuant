@@ -1,0 +1,223 @@
+name: Wheels
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pure:
+    name: Source distribution and pure wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v8.3.0
+
+      - name: Build
+        run: uv run --no-project --python 3.12 --with build python -m build
+
+      - name: Check package metadata
+        run: uv run --no-project --with twine python -m twine check dist/*
+
+      - name: Test both without native libraries
+        run: |
+          mkdir "$RUNNER_TEMP/work"
+          cp tests/{conftest,test_orbit_linear}.py "$RUNNER_TEMP/work"
+          for file in "$PWD"/dist/*; do
+            for torch in "torch==2.10.0" torch; do
+              uv venv --clear --python 3.12 "$RUNNER_TEMP/installed"
+              python="$RUNNER_TEMP/installed/bin/python"
+              uv pip install --python "$python" "$torch" --index-url \
+                https://download.pytorch.org/whl/cpu
+              uv pip install --python "$python" "$file" pytest
+              (cd "$RUNNER_TEMP/work" && "$RUNNER_TEMP/installed/bin/orbitquant" --version &&
+                "$python" -m pytest -q -p no:cacheprovider .)
+            done
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: distribution-pure
+          path: dist/*
+          if-no-files-found: error
+
+  linux:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        run: |
+          docker run --rm -e ORBITQUANT_BUILD_JOBS=4 -v "$PWD:/src" -w /src \
+            "quay.io/pypa/manylinux_2_28_${{ matrix.arch }}" scripts/build_linux_wheel.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: distribution-linux-${{ matrix.arch }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  macos:
+    name: macOS arm64
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      ORBITQUANT_WHEEL_LIBRARIES: ${{ github.workspace }}/libraries
+      ORBITQUANT_WHEEL_PLATFORM: macosx_11_0_arm64
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v8.3.0
+
+      - name: Build
+        run: |
+          uv venv --python 3.12
+          uv pip install torch==2.10.0 cmake ninja build
+          source .venv/bin/activate
+          cmake -G Ninja -S native-kernels/orbitquant-packed-matmul -B "$RUNNER_TEMP/native"
+          cmake --build "$RUNNER_TEMP/native"
+          cmake --install "$RUNNER_TEMP/native" --prefix "$ORBITQUANT_WHEEL_LIBRARIES"
+          python -m build --wheel
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: distribution-macos-arm64
+          path: dist/*.whl
+          if-no-files-found: error
+
+  windows:
+    name: Windows x86_64
+    # Visual Studio 2022: CUDA 12.8 does not support the compiler of Visual Studio 2026.
+    runs-on: windows-2022
+    env:
+      CUDA_FEATURE: "12.8"
+      CUDA_RELEASE: "12.8.1"
+      ORBITQUANT_WHEEL_LIBRARIES: ${{ github.workspace }}\libraries
+      ORBITQUANT_WHEEL_PLATFORM: win_amd64
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v8.3.0
+
+      - name: Install the CUDA toolkit
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\cuda.exe"
+          $url = "https://developer.download.nvidia.com/compute/cuda/$env:CUDA_RELEASE/network_installers/cuda_$($env:CUDA_RELEASE)_windows_network.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $components = "nvcc", "cudart", "thrust", "visual_studio_integration" |
+            ForEach-Object { "$($_)_$env:CUDA_FEATURE" }
+          $process = Start-Process -Wait -PassThru -FilePath $installer `
+            -ArgumentList (@("-s") + $components)
+          if ($process.ExitCode -ne 0) {
+            throw "the CUDA installer failed with exit code $($process.ExitCode)"
+          }
+          $cuda = "$env:ProgramFiles\NVIDIA GPU Computing Toolkit\CUDA\v$env:CUDA_FEATURE"
+          Add-Content $env:GITHUB_PATH "$cuda\bin"
+          Add-Content $env:GITHUB_ENV "CUDA_PATH=$cuda"
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsRoot = & $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vsDevCmd = Join-Path $vsRoot "Common7\Tools\VsDevCmd.bat"
+          foreach ($line in cmd.exe /d /s /c "call `"$vsDevCmd`" -arch=x64 -host_arch=x64 >nul && set") {
+            $name, $value = $line -split "=", 2
+            if ($value) { Set-Item -Path "Env:$name" -Value $value }
+          }
+          # The CUDA build of PyTorch brings the import library torch_cuda.lib.
+          uv venv --python 3.12
+          uv pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cu128
+          uv pip install cmake build
+          .venv\Scripts\Activate.ps1
+          cmake -G "NMake Makefiles" -S native-kernels/orbitquant-packed-matmul `
+            -B "$env:RUNNER_TEMP\native" -DORBITQUANT_CUDA=ON
+          cmake --build "$env:RUNNER_TEMP\native"
+          cmake --install "$env:RUNNER_TEMP\native" --prefix $env:ORBITQUANT_WHEEL_LIBRARIES
+          python -m build --wheel
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: distribution-windows-x86_64
+          path: dist/*.whl
+          if-no-files-found: error
+
+  installed:
+    name: ${{ matrix.wheel }}, torch ${{ matrix.torch || 'latest' }}
+    needs: [linux, macos, windows]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest supported PyTorch and the newest one; "" installs the latest release.
+        torch: ["==2.10.0", ""]
+        wheel: [linux-x86_64, linux-aarch64, macos-arm64, windows-x86_64]
+        include:
+          - wheel: linux-x86_64
+            runner: ubuntu-24.04
+          - wheel: linux-aarch64
+            runner: ubuntu-24.04-arm
+          - wheel: macos-arm64
+            runner: macos-15
+          - wheel: windows-x86_64
+            runner: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v8.3.0
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: distribution-${{ matrix.wheel }}
+          path: dist
+
+      - name: Free disk space
+        if: runner.os == 'Linux'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
+      - name: Test the installed wheel
+        run: |
+          export UV_PYTHON="$RUNNER_TEMP/installed"
+          uv venv --python 3.12 "$UV_PYTHON"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            uv pip install "torch${{ matrix.torch }}" --index-url \
+              "https://download.pytorch.org/whl/${{ matrix.torch && 'cu128' || 'cu132' }}"
+            python="$UV_PYTHON/Scripts/python"
+          elif [[ "${{ matrix.wheel }}${{ matrix.torch }}" == "linux-aarch64==2.10.0" ]]; then
+            # PyPI has only a CPU build of this release for ARM.
+            uv pip install "torch==2.10.0" --index-url https://download.pytorch.org/whl/cu128
+            python="$UV_PYTHON/bin/python"
+          else
+            uv pip install "torch${{ matrix.torch }}"
+            python="$UV_PYTHON/bin/python"
+          fi
+          uv pip install dist/*.whl pytest psutil
+          # Away from the checkout, so that only the installed package is importable.
+          mkdir "$RUNNER_TEMP/work"
+          cp -r native-kernels/orbitquant-packed-matmul/tests scripts/check_installed_wheel.py \
+            "$RUNNER_TEMP/work"
+          mkdir "$RUNNER_TEMP/work/integration"
+          cp tests/{conftest,test_stq,test_adaln_rtn,test_orbit_linear,test_paper_reference_oracle}.py \
+            "$RUNNER_TEMP/work/integration"
+          cd "$RUNNER_TEMP/work"
+          "$python" check_installed_wheel.py
+          "$python" -m pytest -q -ra -p no:cacheprovider tests integration

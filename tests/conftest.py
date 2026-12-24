@@ -5,13 +5,7 @@ import pytest
 
 import orbitquant.kernels.dispatch as _dispatch_module
 
-# The test run must never download kernel variants from the GitHub release:
-# native probes would otherwise provision a real package mid-suite (network
-# flakiness plus an importable orbitquant_packed_matmul leaking into every
-# later test). Provision tests mock the transport explicitly. The cache is
-# also redirected so the suite neither reads nor pollutes the user-level
-# ~/.cache/orbitquant/kernels directory.
-os.environ.setdefault("ORBITQUANT_KERNELS_AUTOFETCH", "0")
+# The suite must neither read nor change the libraries in the user's cache.
 os.environ.setdefault(
     "ORBITQUANT_KERNELS_CACHE", tempfile.mkdtemp(prefix="orbitquant-test-kernels-")
 )

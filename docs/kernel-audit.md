@@ -16,15 +16,36 @@ evidence exists.
 
 | Device | Default dispatch | Required support |
 | --- | --- | --- |
-| CUDA | Native activation kernel plus packed W4A4 GEMV/decode and tensor-core paths; native or Triton packed fallback | A matching native package for the fastest path; Triton for the CUTLASS epilogue and generic packed fallback |
-| MPS | Native packed matmul | An importable local Metal package |
-| CPU | Native exact activation, packed low-bit matmul, and packed INT4 AdaLN when the CPU variant is importable; reference fallback otherwise | A matching native CPU package for packed execution |
+| CUDA | Native activation kernel plus packed W4A4 GEMV/decode and tensor-core paths; native or Triton packed fallback | The native CUDA library for the fastest path; Triton for the CUTLASS epilogue and generic packed fallback |
+| MPS | Native packed matmul | A PyTorch with `torch.mps.compile_shader` |
+| CPU | Native exact activation, packed low-bit matmul, and packed INT4 AdaLN; reference fallback otherwise | The native CPU library for packed execution |
 
 CUDA and MPS raise an actionable error when no packed backend is available.
 They do not silently fall back to full weight dequantization. CPU keeps a
-compatibility fallback when the optional native package is absent. Use
+compatibility fallback when the native CPU library is absent. Use
 `runtime_mode="dequant_bf16"` explicitly for compatibility, debugging, or
 numerical comparison.
+
+STQ weights (`weight_quantizer="stq"`, the default at 2 to 4 bits) have their own dispatch under
+`auto_fused`, `native_packed_matmul` and `triton_packed_matmul`:
+
+| Device | STQ dispatch | Status |
+| --- | --- | --- |
+| CUDA with Triton, BF16 or FP16 input, absmax INT8 or up to 6-bit Lloyd-Max activations | Triton decode of the tiles to a transient INT8 matrix, then the Triton INT8 GEMM | Checked on an RTX 3090 (driver 620.70, PyTorch 2.10, CUDA 13.0) |
+| MPS | Metal decode of the tiles to a transient dense weight, then a dense product | Checked on an M2 Max |
+| CPU | Decode to a transient dense weight, with the native package or PyTorch, then a dense product | Checked on ARM64 |
+| Other inputs and devices | PyTorch decode to a transient dense weight; explicit `triton_packed_matmul` raises an error instead | Reference path |
+
+On that RTX 3090 the decode of a 6144x4096 weight takes 0.11 ms at 4 bits and 0.12 ms at 2 bits,
+against 0.07 ms and 0.20 ms for Lloyd-Max codes; the INT8 GEMM of 4096 tokens that follows takes
+2.0 ms.
+
+Quantization searches the trellis with the first of these that works: on CUDA the kernels of
+`orbitquant_stq` compiled by NVRTC (10-18 million weights per second on the RTX 3090), Triton
+(about 2 million), PyTorch; on MPS a Metal shader; on the CPU the native package, then PyTorch.
+
+These paths keep no dense weight between forwards. `ORBITQUANT_STRICT_PACKED` and
+`ORBITQUANT_TRANSIENT_DEQUANT_MAX_MB` apply to Lloyd-Max weights only.
 
 Other explicit modes are `native_packed_matmul`, `triton_packed_matmul`,
 `debug_no_quant`, and `debug_no_activation_quant`.
@@ -40,111 +61,56 @@ Other explicit modes are `native_packed_matmul`, `triton_packed_matmul`,
 | ROCm | Experimental source candidate; supported-hardware proof pending | Exact Triton activation, low-bit pack/unpack, packed matmul, weight quantization, and packed INT4 AdaLN; explicit-only |
 | XPU | Experimental source candidate; Intel hardware proof pending | Exact Triton activation, low-bit pack/unpack, packed matmul, weight quantization, and packed INT4 AdaLN on `torch.xpu`; explicit-only |
 
-## Native Package Provisioning
+## Native Libraries
 
-The runtime resolves the native `orbitquant_packed_matmul` package through
-`orbitquant.kernels.provision` in this order:
+Platform wheels of OrbitQuant contain `orbitquant/_native/orbitquant_cpu` and, except on macOS,
+`orbitquant/_native/orbitquant_cuda`. The Metal shader ships as source and is compiled through
+`torch.mps.compile_shader`.
 
-1. an already importable `orbitquant_packed_matmul` package (an installed
-   wheel);
-2. variant directories named by `LOCAL_KERNELS`
-   (`WaveCut/orbitquant-packed-matmul=/path/to/build/<variant>`);
-3. previously provisioned variants in the cache
-   (`~/.cache/orbitquant/kernels`, override with `ORBITQUANT_KERNELS_CACHE`);
-4. a prebuilt variant wheel downloaded from the `kernels-v1` GitHub release of
-   this repository, checksum-verified against the release `manifest.json`
-   (disable with `ORBITQUANT_KERNELS_AUTOFETCH=0`, redirect with
-   `ORBITQUANT_KERNELS_RELEASE_BASE`);
-5. an opt-in JIT build from the kernel sources bundled inside the `orbitquant`
-   wheel (enable with `ORBITQUANT_KERNELS_AUTOBUILD=1` or
-   `orbitquant kernels-install --build`; CPU builds need torch>=2.11, CUDA
-   builds need a matching `nvcc`; the Metal variant is prebuilt-only because
-   its shader library is embedded at build time).
+| Wheel | CPU | CUDA |
+| --- | --- | --- |
+| `manylinux_2_28_x86_64`, `manylinux_2_28_aarch64` | yes | yes |
+| `win_amd64` | yes | yes |
+| `macosx_11_0_arm64` | yes | no |
+| `none-any` | no | no |
 
-OrbitQuant 0.9.7 partitions managed prebuilt and JIT caches under
-`v1/1.0.4/`, where `1.0.4` is the minimum native release required by this
-Python version. It preserves older directories but does not select them.
-Release wheels below that version floor are rejected before downloading;
-newer API-compatible wheels are accepted. Cached current variants work offline.
-Upgraded offline installations must provision the new variant first or select
-an explicit installed/local package. `kernels-status` reports
-`native_release_minimum`; explicit importable packages and `LOCAL_KERNELS`
-continue to take priority.
+Both libraries bind through the
+[LibTorch stable ABI](https://docs.pytorch.org/docs/stable/notes/libtorch_stable_abi.html) with
+`TORCH_TARGET_VERSION` 2.10: one binary works with every PyTorch release from 2.10 on. They do not
+use the Python API. The CUDA library links the CUDA runtime statically, so it does not depend on
+the CUDA version of PyTorch. It holds machine code for compute capabilities 7.0, 7.5, 8.0, 8.6,
+8.9, 9.0, 10.0 and 12.0, and PTX of 12.0 for the driver to translate on newer GPUs.
 
-Accelerator variants are preferred over the CPU variant. The resolver runs at
-most once per process, only when a packed runtime path first needs the native
-package, and never inside the forward path. `orbitquant kernels-status` prints
-the resolution state; `orbitquant kernels-install` performs it explicitly and
-is safe to run from installer hooks. Variant wheels are built by the
-`build-kernels.yml` workflow; CUDA and Metal wheels pin the torch minor they
-were built against in `Requires-Dist`, the CPU wheel binds the torch stable
-ABI (`torch>=2.11`) and the Python stable ABI (`cp39-abi3`).
+`orbitquant.kernels.provision` looks a library up in this order:
 
-## Local Native Package
+1. the directory named by `ORBITQUANT_NATIVE_DIR`;
+2. `orbitquant/_native` of the installed wheel;
+3. the cache (`~/.cache/orbitquant/kernels`, override with `ORBITQUANT_KERNELS_CACHE`), where
+   `orbitquant kernels-install` puts libraries compiled from the bundled sources. Its directories
+   are named by a digest of the sources, so an upgrade never picks up an outdated library.
 
-Kernel Hub publication is not required. Build the native package locally from
-`native-kernels/orbitquant-packed-matmul`:
+Nothing is downloaded at run time. For a device
+type without native kernels, an importable `orbitquant_packed_matmul` package of OrbitQuant 0.19 or
+older is used, which still serves PyTorch before 2.10.
+`orbitquant kernels-status` prints the paths and the reason why a library is missing.
+
+### Building
+
+`scripts/build_linux_wheel.sh` builds a Linux wheel inside the `manylinux_2_28` image, and the
+`wheels.yml` workflow builds every wheel and tests each one with PyTorch 2.10 and the latest
+release. To build the libraries by hand:
 
 ```bash
-cd native-kernels/orbitquant-packed-matmul
-nix --option sandbox relaxed run .#build-and-copy -L
+cmake -S native-kernels/orbitquant-packed-matmul -B build/native -DORBITQUANT_CUDA=ON
+cmake --build build/native --parallel 2
+cmake --install build/native --prefix build/libraries
+export ORBITQUANT_NATIVE_DIR="$PWD/build/libraries"
 ```
 
-Expose the matching generated variant directly:
-
-```bash
-export PYTHONPATH="$PWD/build/<matching-variant>:$PYTHONPATH"
-```
-
-For a fast machine-local CUDA build without Nix:
-
-```bash
-cargo install --git https://github.com/huggingface/kernels hf-kernel-builder
-cd native-kernels/orbitquant-packed-matmul
-kernel-builder check-config .
-kernel-builder create-pyproject -f .
-TORCH_CUDA_ARCH_LIST="8.9" CUDACXX=/usr/local/cuda/bin/nvcc \
-  python setup.py build_kernel
-export PYTHONPATH="$PWD/build/<matching-cuda-variant>:$PYTHONPATH"
-```
-
-For a locally built Metal variant that remains loadable on macOS 15 and newer:
-
-```bash
-cargo install --git https://github.com/huggingface/kernels hf-kernel-builder
-cd native-kernels/orbitquant-packed-matmul
-kernel-builder check-config .
-kernel-builder create-pyproject -f .
-MACOSX_DEPLOYMENT_TARGET=15.0 \
-  CMAKE_ARGS="-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0" \
-  python setup.py build_kernel
-kernel-builder check-abi --macos 15.0 --python-abi 3.9 .
-export PYTHONPATH="$PWD/build/<matching-metal-variant>:$PYTHONPATH"
-```
-
-For PyTorch 2.9 CUDA workloads, enable expandable allocator segments before the
-Python process starts to minimize reserved/NVML memory:
-
-```bash
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python generate.py
-```
-
-The generated `setup.py` and CMake files come from `kernel-builder` and must not
-be committed. This development build targets the current host toolchain. Use the
-Nix build for a redistributable variant and run `kernel-builder check-abi` before
-distributing it. The Linux wheel CI builds inside `manylinux_2_28`, repairs the
-result with `auditwheel`, and runs strict `abi3audit`; an ordinary local Ubuntu
-build can still depend on a newer GLIBC.
-
-To let the OrbitQuant provisioner attach the local build instead of exporting
-`PYTHONPATH`, map the kernel repository id to the generated variant directory:
-
-```bash
-export LOCAL_KERNELS="WaveCut/orbitquant-packed-matmul=$PWD/build/<matching-variant>"
-```
-
-The variant must match the active Torch, CUDA or Metal, platform, and C++ ABI
-tuple. OrbitQuant rejects incompatible packages instead of loading them.
+`-DORBITQUANT_CUDA_ARCHITECTURES=89` limits the build to one GPU generation. The sources may use
+only `torch/csrc/stable`, `torch/headeronly` and the C headers of the stable ABI. The C++ runtime
+must stay shared: with a static one an error in a kernel ends the process instead of raising a
+Python exception.
 
 ### Experimental Vulkan source build
 

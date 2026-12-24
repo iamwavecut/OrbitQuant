@@ -9,8 +9,8 @@ on:
         default: "0.4.0"
 
 jobs:
-  build:
-    name: Build distributions
+  check:
+    name: Check the release
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -49,32 +49,14 @@ jobs:
       - name: Test
         run: uv run pytest
 
-      - name: Build package
-        run: uv run --with build python -m build
-
-      - name: Check package metadata
-        run: uv run --with twine python -m twine check dist/*
-
-      - name: Smoke test wheel
-        shell: bash
-        run: |
-          tmpdir="$(mktemp -d)"
-          uv venv "$tmpdir/.venv"
-          uv pip install --python "$tmpdir/.venv/bin/python" dist/*.whl
-          source "$tmpdir/.venv/bin/activate"
-          "$tmpdir/.venv/bin/python" -c "import orbitquant; print(orbitquant.__version__)"
-          orbitquant --version
-
-      - name: Upload distributions
-        uses: actions/upload-artifact@v7
-        with:
-          name: python-distributions
-          path: dist/*
-          if-no-files-found: error
+  wheels:
+    name: Build distributions
+    needs: check
+    uses: ./.github/workflows/wheels.yml
 
   publish:
     name: Publish distributions
-    needs: build
+    needs: wheels
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -86,8 +68,21 @@ jobs:
       - name: Download distributions
         uses: actions/download-artifact@v8
         with:
-          name: python-distributions
+          pattern: distribution-*
+          merge-multiple: true
           path: dist
+
+      - name: Check that the set is complete
+        run: |
+          prefix="dist/orbitquant-${{ inputs.version }}"
+          ls -l dist
+          ls "$prefix.tar.gz" "$prefix"-py3-none-any.whl "$prefix"-py3-none-*manylinux*_x86_64.whl \
+            "$prefix"-py3-none-*manylinux*_aarch64.whl "$prefix"-py3-none-macosx_*_arm64.whl \
+            "$prefix"-py3-none-win_amd64.whl
+          test "$(ls dist | wc -l)" -eq 6
 
       - name: Publish package distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # PyPI takes the files one by one: a repeated run adds the ones that are missing.
+          skip-existing: true

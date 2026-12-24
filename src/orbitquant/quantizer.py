@@ -222,19 +222,22 @@ class OrbitQuantizer(*_hf_base_classes()):
         self.released_source_tensor_bytes = 0
         self.source_page_release_failures = 0
         self.quantization_device = quantization_device
+        self._auto_quantization_device = quantization_device_arg in (_MISSING, "auto")
 
     def release_source_tensor(self, tensor: torch.Tensor) -> None:
         if tensor.device.type == "cpu":
             self.released_source_tensor_bytes += tensor.numel() * tensor.element_size()
 
-    def _quantization_device_from_kwargs(self, kwargs: dict[str, Any]) -> torch.device | None:
+    def _quantization_device_from_kwargs(
+        self, kwargs: dict[str, Any]
+    ) -> str | torch.device | None:
         explicit_device = _normalise_quantization_device(kwargs.get("quantization_device"))
         if explicit_device is not None:
             return explicit_device
         target_device = _normalise_quantization_device(kwargs.get("target_device"))
         if target_device is not None:
             return target_device
-        return self.quantization_device
+        return "auto" if self._auto_quantization_device else self.quantization_device
 
     def move_tensor_for_quantization(self, tensor: torch.Tensor) -> torch.Tensor:
         if self.quantization_device is None:

@@ -4,8 +4,9 @@ import os
 import statistics
 from pathlib import Path
 
-import orbitquant_packed_matmul as kernel
 import torch
+
+from orbitquant.kernels import native_ops as kernel
 
 results = []
 torch.manual_seed(0)

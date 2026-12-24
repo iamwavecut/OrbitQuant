@@ -214,7 +214,9 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
                                  'auto_fused runtime prefers packed low-bit matmul when a native '
                                  'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts.'},
+                                 'claims still require separate benchmark artifacts. STQ '
+                                 'weights decode to a transient INT8 matrix for the Triton '
+                                 'INT8 GEMM.'},
         "triton_rocm": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -327,7 +329,9 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
                                  'auto_fused runtime prefers packed low-bit matmul when a native '
                                  'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts.'},
+                                 'claims still require separate benchmark artifacts. STQ '
+                                 'weights decode to a transient INT8 matrix for the Triton '
+                                 'INT8 GEMM.'},
         "triton_rocm": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -439,7 +443,9 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
                                  'auto_fused runtime prefers packed low-bit matmul when a native '
                                  'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts.'},
+                                 'claims still require separate benchmark artifacts. STQ '
+                                 'weights decode to a transient INT8 matrix for the Triton '
+                                 'INT8 GEMM.'},
         "triton_rocm": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -551,7 +557,9 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
                                  'auto_fused runtime prefers packed low-bit matmul when a native '
                                  'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts.'},
+                                 'claims still require separate benchmark artifacts. STQ '
+                                 'weights decode to a transient INT8 matrix for the Triton '
+                                 'INT8 GEMM.'},
         "triton_rocm": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -662,7 +670,9 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
                                  'auto_fused runtime prefers packed low-bit matmul when a native '
                                  'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts.'},
+                                 'claims still require separate benchmark artifacts. STQ '
+                                 'weights decode to a transient INT8 matrix for the Triton '
+                                 'INT8 GEMM.'},
         "triton_rocm": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -773,7 +783,9 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
                                  'auto_fused runtime prefers packed low-bit matmul when a native '
                                  'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts.'},
+                                 'claims still require separate benchmark artifacts. STQ '
+                                 'weights decode to a transient INT8 matrix for the Triton '
+                                 'INT8 GEMM.'},
         "triton_rocm": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -884,7 +896,9 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
                                  'auto_fused runtime prefers packed low-bit matmul when a native '
                                  'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts.'},
+                                 'claims still require separate benchmark artifacts. STQ '
+                                 'weights decode to a transient INT8 matrix for the Triton '
+                                 'INT8 GEMM.'},
         "triton_rocm": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -995,7 +1009,9 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
                                  'auto_fused runtime prefers packed low-bit matmul when a native '
                                  'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts.'},
+                                 'claims still require separate benchmark artifacts. STQ '
+                                 'weights decode to a transient INT8 matrix for the Triton '
+                                 'INT8 GEMM.'},
         "triton_rocm": {'available': True,
                         'claim_status': 'experimental_unverified',
                         'optimized': False,
@@ -1106,7 +1122,9 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
                                  'auto_fused runtime prefers packed low-bit matmul when a native '
                                  'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts.'},
+                                 'claims still require separate benchmark artifacts. STQ '
+                                 'weights decode to a transient INT8 matrix for the Triton '
+                                 'INT8 GEMM.'},
         "triton_rocm": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -1218,7 +1236,9 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
                                  'auto_fused runtime prefers packed low-bit matmul when a native '
                                  'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts.'},
+                                 'claims still require separate benchmark artifacts. STQ '
+                                 'weights decode to a transient INT8 matrix for the Triton '
+                                 'INT8 GEMM.'},
         "triton_rocm": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,

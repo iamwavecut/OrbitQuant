@@ -102,11 +102,9 @@ def test_int4_rtn_explicit_reference_mode_materializes_debug_cache():
 
 
 def test_int4_rtn_native_cpu_matches_independent_reference_without_dense_cache():
-    try:
-        import orbitquant_packed_matmul
-    except Exception:
-        pytest.skip("native packed matmul kernel package is not importable")
-    if not orbitquant_packed_matmul.supports_cpu_adaln():
+    from orbitquant.kernels import native_ops
+
+    if not native_ops.supports_cpu_adaln():
         pytest.skip("the importable native package has no CPU AdaLN kernel")
 
     torch.manual_seed(5)

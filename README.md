@@ -15,13 +15,14 @@ The implementation is clean-room and Apache-2.0 licensed.
 - Built-in support for `torch.nn.Linear` and Hugging Face `Conv1D` projections.
 - Public adapters for custom `F.linear`-equivalent module types and transposed
   weight layouts.
-- RPBH rotation, exact unit-sphere Lloyd-Max codebooks, packed 2/3/4/6/8-bit
-  weights, and online activation quantization without calibration data.
+- RPBH rotation, STQ trellis codes for 2/3/4-bit weights, exact unit-sphere Lloyd-Max
+  codebooks for the other widths, and online activation quantization without calibration data.
 - Model-specific policies for paper-sensitive AdaLN and output-layer handling.
 - Optional GPTQ rounding (`orbitquant.gptq`): calibrated codes in the same codebook and
-  artifact format, for models that lose too much with nearest rounding.
+  artifact format, for models that lose too much without calibration.
 - Measured defaults on top of the paper recipe: a second RPBH round where the paper's
-  Hadamard block is narrower than 512, and per-token absmax INT8 activations at 8 bits;
+  Hadamard block is narrower than 512, per-token absmax INT8 activations at 8 bits, and STQ
+  weights at 2 to 4 bits;
   `recipe(name, paper=True)` restores the paper fields. Opt-in knobs: MSE-fitted AdaLN
   scales, a Lloyd-Max gain correction, and BF16 side columns for massive activation
   channels (see [Quality options](#quality-options)).
@@ -68,12 +69,12 @@ adopting it for a model.
 
 ## GPTQ rounding (opt-in calibration)
 
-Plain OrbitQuant rounds every rotated weight to its nearest Lloyd-Max centroid and uses no
-data. At 4 bits some models lose too much this way. `orbitquant.gptq` keeps the codebook,
-rotation, bit width, BF16 row-norm scale and packed layout, and chooses the codes against the
-Hessian `X^T X` of each projection's rotated calibration inputs: columns are rounded one at a
-time (largest Hessian diagonal first) and each rounding error is compensated in the columns not
-yet rounded. The result is an ordinary OrbitQuant artifact that loads and runs through every
+Plain OrbitQuant codes every rotated weight without data. Some models lose too much this way.
+`orbitquant.gptq` keeps the codebook, rotation, bit width and packed layout, and chooses the
+codes against the Hessian `X^T X` of each projection's rotated calibration inputs: each rounding
+error is compensated in the columns not yet rounded. STQ tiles are searched 16 columns at a time
+and their row scales are refit to the result. Lloyd-Max codes are rounded one column at a time
+(largest Hessian diagonal first) and keep the row norm as their scale. The result is an ordinary OrbitQuant artifact that loads and runs through every
 runtime path unchanged.
 
 ```python
@@ -90,16 +91,28 @@ load_rounded_codes(model, codes)
 ```
 
 - Projections in one group read the same input and share one Hessian.
-- `update_state_dict(state, codes)` rewrites the tensors of an existing artifact's state dict.
+- `update_state_dict(state, codes, config)` rewrites the tensors of an existing artifact's state
+  dict; `config` is the config of that artifact.
 - For a large model, collect and round a few blocks at a time. Groups of the same shape round
   together on the GPU (`batch`, `memory_budget`). `sequential=True` writes the rounded weights
   back, so later blocks are calibrated on rounded inputs.
 - Hessians and updates run in full FP32 (TF32 is disabled inside). A Hessian that does not
   factorize gets 10x more damping, up to six times; `RoundedCodes.damping` reports the value
-  used, and `rtn_error` / `gptq_error` report the Hessian-weighted output error of nearest and
-  GPTQ rounding.
+  used, and `rtn_error` / `gptq_error` report the Hessian-weighted output error of the codes
+  chosen without data and of GPTQ rounding.
 
-On the MOSS-Image 4-bit transformer, calibrated on 10 prompts at 12 sampling steps, the mean
+On four MLP blocks of Qwen3-0.6B (weights only), the KL divergence from the original model was:
+
+| Weights | No calibration | Calibrated |
+| --- | ---: | ---: |
+| STQ, 2 bits | 0.123 | 0.042 |
+| Lloyd-Max, 2 bits | 0.189 | 0.073 |
+| STQ, 4 bits | 0.010 | 0.004 |
+| Lloyd-Max, 4 bits | 0.020 | 0.007 |
+
+This run rotated both sides of each weight with a Hadamard transform instead of RPBH.
+
+On the MOSS-Image 4-bit transformer with Lloyd-Max weights, calibrated on 10 prompts at 12 sampling steps, the mean
 LPIPS of 8 generated images against BF16 fell from 0.371 (nearest rounding) to 0.209; 6-bit
 nearest rounding gives 0.166.
 
@@ -108,18 +121,22 @@ nearest rounding gives 0.166.
 The paper recipe is the baseline. A field defaults to another value only where that value
 measured better in quality, speed or memory; every value is stored in the artifact config.
 `recipe(name, paper=True)` and `orbitquant.recipes.PAPER_FIELDS` restore the paper fields
-(`rotation_rounds=1`, `activation_quantizer="lloyd_max"`, `output_gain_correction=False`).
+(`rotation_rounds=1`, `activation_quantizer="lloyd_max"`, `weight_quantizer="lloyd_max"`,
+`output_gain_correction=False`).
 Artifacts saved before a default changed load with the value they were quantized with.
 
 | Field | Values | Effect | Runtime cost |
 | --- | --- | --- | --- |
 | `rotation_rounds` | `"auto"` (default), `1` (paper), `2` | An independent first RPBH round in front of the paper round. The paper block `h` is the largest power of two dividing `d`: `d = 3360` gets `h = 32`, `d = 3840` and `d = 8960` get `h = 256`, so one round spreads an outlier over few coordinates. `"auto"` adds the round where `h < 512`. | One extra RPBH round per activation, shared across the projections of one input. On CUDA the absmax INT8 activation kernel applies it in the same pass for inputs up to 16384 wide: on an RTX 5090 at 4096-9216 tokens the two-round quantizer takes 0.22-0.49 ms at `d = 9536` and 0.05-0.10 ms at `d = 3840`, at most 4% longer than the one-round quantizer of 0.16.0 (0.16.0 ran the round as a separate kernel: 0.57-1.31 ms and 0.12-0.28 ms). At `d = 3360` (`h = 32`) and 9216 tokens it takes 16-19% longer. A norm or modulation prologue keeps its own kernel: with one, the two-round quantizer takes 15-22% longer than the 0.16.0 one-round quantizer at `d = 9536` and `d = 13568`. Lloyd-Max activations get the round from a separate Triton kernel: +0.03-0.06 ms per call at `d = 3840` and +0.07-0.19 ms at `d = 9536` on the same GPU and token counts. MPS runs it as a Metal kernel (+0.06-0.18 ms at 256 tokens, +1.4-1.6 ms at 4096 on an M2 Max). The fused runtime, Krea 2 and the ExecuTorch Vulkan export (blocks up to 1024) support it. |
 | `activation_quantizer` | `"auto"` (default), `"lloyd_max"` (paper), `"absmax_int8"` | `"auto"` resolves to `"absmax_int8"` at `activation_bits=8` and to `"lloyd_max"` below. `"absmax_int8"` is per-token absmax INT8 of the rotated input, the numerics of the fused runtime's 8-bit activations; the artifact stores no activation codebook. On Z-Image W4A8 it matched 8-bit Lloyd-Max under the same rotation (LPIPS 0.331 against 0.330, paired difference -0.007 to +0.007). Codebook version 3 builds 8-bit Lloyd-Max tables in about 0.1 s per width, including `d >= 7680`, where version 2 does not converge. | CUDA runs absmax A8 as an INT8 GEMM against the packed W2/W4 weights, the same GEMM class as W4A4. On an RTX 4090 at 4096 tokens an absmax W4A8 projection takes 3.4-6.6x less time than Lloyd-Max A8 (for example 1.01 ms against 6.71 ms with 12288 inputs and 3072 outputs). |
+| `weight_quantizer` | `"auto"` (default), `"lloyd_max"` (paper), `"stq"` | `"auto"` resolves to `"stq"` at 2, 3 and 4 weight bits and to `"lloyd_max"` above. STQ codes 16x16 tiles of the rotated weights as trellis paths. The packed size and the tensor shapes are those of Lloyd-Max codes. The squared error on Gaussian weights is 0.069 / 0.018 / 0.0046 of the weight energy at 2 / 3 / 4 bits, against 0.117 / 0.035 / 0.0095. Projections with a dimension not divisible by 16 keep Lloyd-Max codes, and a fused group cannot mix the two formats: quantize such a model with `"lloyd_max"`. OrbitQuant 0.19 and older cannot load STQ artifacts. | Quantization runs a trellis search instead of rounding (see [STQ weights](#stq-weights)). On CUDA each forward decodes the tiles to INT8 with a Triton kernel and runs the same INT8 GEMM as the fused runtime. On MPS and CPU each forward decodes the weight for one dense product. |
 | `adaln_scale` | `"absmax"` (paper implementation), `"mse"` | Per INT4 group, the BF16 scale with the lowest squared error from `absmax x [0.6, 1.15] / {7, 7.5, 8}`. | None: offline only, same packed format. Not recommended: it lowers the weight error but raised the AdaLN output error on 59 of 60 CogVideoX-2B projections (median 10x) and 17 of 32 Z-Image projections. |
 | `output_gain_correction` | `False` (default, paper), `True` | Divides the BF16 row norms by `E<u,Q(u)>` of the weight and activation codebooks (`0.9905` per side at 4 bits, `0.8826` at 2). This helps outputs whose weight rows and inputs are aligned and hurts uncorrelated ones. On Z-Image it raised LPIPS against BF16 at W2A4 (+0.016, 95% interval +0.004 to +0.029, worse on 24 of 30 pairs) and did not lower it at W4A4, W4A8 or W3A3, so no setting enables it by default. | None. |
 | `outlier_channels` | `{module name: [channels]}` | Input channels kept out of the quantizer and applied as a BF16 side GEMM over their weight columns. `orbitquant.outliers.find_outlier_channels(model, run)` finds channels above `ratio x` the median token RMS from calibration forwards. | A `k`-column BF16 GEMM per projection; not available on the fused block runtime or in checkpoint-streaming conversion. |
 
 `outlier_channels` uses calibration forwards; the other options use no data.
+
+The measurements below predate STQ: their defaults use Lloyd-Max weights.
 
 Measured on Z-Image-Turbo (1024², 10 steps, 10 prompts x 3 seeds, LPIPS against BF16 with the
 `dequant_bf16` reference runtime on an RTX 4090, 2026-10-29; intervals are 95% paired
@@ -150,6 +167,35 @@ on all eight custom-input dimensions and on frame LPIPS against BF16 (0.339 agai
 -0.022 to +0.052), while the default took 7% longer with 0.16.0 (1656 s against 1547 s) and peaked
 1.2 GiB higher. Use `rotation_rounds=1` for such models when speed matters.
 
+## STQ weights
+
+STQ is the weight format of [sushi](https://github.com/beamivalice/sushi), applied here to
+RPBH-rotated rows with one BF16 scale per row. New artifacts at 2 to 4 bits use it. Artifacts
+without a `weight_quantizer` field contain Lloyd-Max codes and load as before. To write the old
+format, set it explicitly:
+
+```python
+config = OrbitQuantConfig(weight_bits=4, weight_quantizer="lloyd_max")
+```
+
+The trellis search dominates quantization time, so `quantization_device="auto"` (the default)
+runs it on the GPU of the machine:
+
+| Machine | Device | Time for one billion weights |
+| --- | --- | --- |
+| NVIDIA GPU, Linux or Windows | `cuda` | 1-2 minutes (RTX 3090 shared with a running model) |
+| Apple GPU | `mps` | 8 minutes at 3 and 4 bits, 29 minutes at 2 bits (M2 Max shared with other programs) |
+| No supported GPU | `cpu` | About 50 minutes with the native package (M2 Max); more than ten times longer without it |
+
+The CUDA search needs neither Triton nor nvcc: NVRTC, which PyTorch ships, compiles it at first
+use. Windows has not been tested; the same path was checked on Linux with Triton hidden. If the
+kernels do not compile, Triton takes over, and `auto` without Triton continues on the CPU. Every
+device writes the same tiles up to floating-point ties. With `auto` on a Mac the quantized modules
+stay on the device of the source model. An explicit `quantization_device` is always used.
+
+The codec is also a C++ library without PyTorch, with CPU and CUDA targets. See its
+[README](native-kernels/orbitquant-packed-matmul/orbitquant_stq/README.md).
+
 ## Install
 
 ```bash
@@ -165,32 +211,26 @@ command compatibility, so this is also valid:
 pip install "orbitquant[hf,kernels]"
 ```
 
-The optimized native kernel package (`orbitquant_packed_matmul`) is provisioned
-automatically the first time a packed runtime path needs it. How it works: the
-kernel binary must match the runtime exactly — torch minor and CUDA version
-for CUDA builds, torch stable ABI (any torch>=2.11) for CPU builds, and the OS
-and architecture everywhere — so OrbitQuant derives that variant name from the
-running process and resolves it in order: an installed
-`orbitquant_packed_matmul` package, a locally built variant (`LOCAL_KERNELS`),
-the on-disk cache, and finally the matching prebuilt variant wheel from this
-repository's `kernels-v1` GitHub release (checksum-verified against the
-release manifest, then cached). Everything happens once per process at model
-load, never inside the forward path, and any failure falls back to the Triton
-(CUDA) or reference paths with an actionable message. Provision explicitly
-(or offline) with:
+The wheels for Linux (x86_64 and ARM64), macOS (Apple silicon) and Windows (x86_64) contain the
+native kernels, so nothing is compiled or downloaded later. One wheel serves every PyTorch from
+2.10 on, whatever CUDA version it comes with, and every Python from 3.11 on:
+
+| Device | Kernels in the wheel |
+| --- | --- |
+| CUDA | A library for GPUs from the Volta generation on (compute capability 7.0) |
+| Apple GPU | A Metal shader that PyTorch compiles on first use |
+| CPU | A library that picks AVX2, AVX-512 or NEON at run time (at most AVX2 on Windows) |
+
+On other platforms, with an older PyTorch or in a repository checkout, OrbitQuant works through
+Triton (CUDA) or PyTorch and says so. There you can compile the kernels for your machine with
+CMake, a C++17 compiler and, for CUDA, `nvcc` (PyTorch 2.10 or newer is still required):
 
 ```bash
-orbitquant kernels-install          # download the matching prebuilt variant
-orbitquant kernels-install --build  # or compile from bundled sources (needs a toolchain)
-orbitquant kernels-status           # inspect what the resolver would do
+orbitquant kernels-install   # compile into ~/.cache/orbitquant/kernels
+orbitquant kernels-status    # show which libraries are used
 ```
 
-Set `ORBITQUANT_KERNELS_AUTOFETCH=0` to forbid downloads,
-`ORBITQUANT_KERNELS_AUTOBUILD=1` to allow automatic source builds, and
-`ORBITQUANT_KERNELS_CACHE` to relocate the cache (default
-`~/.cache/orbitquant/kernels`). Runtimes without a matching variant fall back
-to Triton (CUDA) or the reference paths; see
-[`docs/kernel-audit.md`](docs/kernel-audit.md) for the full contract.
+See [`docs/kernel-audit.md`](docs/kernel-audit.md) for the full contract.
 
 ## Quantize A Transformers Model
 
@@ -474,18 +514,8 @@ FP16 VAE. All ten PCM outputs matched their corresponding control song.
 These are warm-generation measurements on one GPU, not a universal gain or
 a fresh-process memory comparison.
 
-The Python package and native kernel are separate installations. Managed
-caches are partitioned by the minimum native release (currently 1.0.5), so an
-upgrade does not silently reuse an older managed binary. Older cache directories
-are preserved. Downloaded wheels must satisfy that version floor and match the
-release checksum; a current cached variant remains usable offline. Provision the
-new variant before taking an upgraded installation offline.
-
-Explicitly installed packages and `LOCAL_KERNELS` retain priority. Upgrade an
-explicit installation with the matching wheel from the
-[`kernels-v1` release](https://github.com/iamwavecut/OrbitQuant/releases/tag/kernels-v1),
-or build the bundled source with kernel-builder. `orbitquant kernels-status`
-reports the native version floor and managed cache selection.
+The native kernels are part of the platform wheel and always match the Python code.
+`orbitquant kernels-status` prints the libraries in use.
 `ORBITQUANT_W4A4_DISABLE_GEMV=1` selects the Tensor Core fallback.
 
 ## Reproduce Load Memory
@@ -530,13 +560,13 @@ when CUDA and NVML are available; they were unavailable for this Mac run.
 | Device | Dispatch |
 | --- | --- |
 | CUDA | Native activation kernel plus packed W4A4 tensor-core path; native or Triton packed fallback |
-| MPS | Native packed Metal package |
-| CPU | Native exact activation, packed low-bit matmul, and packed INT4 AdaLN when the CPU package is importable; PyTorch reference fallback otherwise |
+| MPS | Native packed Metal shader |
+| CPU | Native exact activation, packed low-bit matmul, and packed INT4 AdaLN with the native CPU library; PyTorch reference fallback otherwise |
 
 CUDA and MPS do not silently materialize a full BF16/FP16 weight matrix in
 `auto_fused`. If no packed backend is available, the error includes the missing
 backend and installation guidance. CPU retains a compatibility fallback when
-the optional native package is absent.
+the native CPU library is absent.
 
 End-to-end FLUX.2 Klein 9B numbers for the released package are recorded in
 [docs/flux2-klein-9b-sdnq-vs-orbitquant.md](docs/flux2-klein-9b-sdnq-vs-orbitquant.md):
@@ -562,14 +592,6 @@ surrogate plus one scalar per codebook. Packed checkpoint indices and artifact
 size are unchanged. Use `dequant_bf16` when exact Lloyd-Max centroid evaluation
 is required.
 
-Build the ABI3 native package locally without Kernel Hub:
-
-```bash
-cd native-kernels/orbitquant-packed-matmul
-nix --option sandbox relaxed run .#build-and-copy -L
-export PYTHONPATH="$PWD/build/<matching-torch-backend-platform-variant>:$PYTHONPATH"
-```
-
 PyTorch 2.9 CUDA users can reduce allocator reservation during native diffusion
 inference by setting the allocator before Python starts:
 
@@ -577,11 +599,8 @@ inference by setting the allocator before Python starts:
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python generate.py
 ```
 
-CUDA and Metal variants must match the Torch/backend tuple. The CPU variant
-targets the LibTorch Stable ABI 2.11, but remains specific to its operating
-system, C++ runtime, and architecture. See
-[`docs/kernel-audit.md`](docs/kernel-audit.md) for tested shapes, benchmark
-methodology, and local package verification.
+See [`docs/kernel-audit.md`](docs/kernel-audit.md) for tested shapes, benchmark methodology, and
+the build of the native libraries.
 
 ## Fused Transformers
 

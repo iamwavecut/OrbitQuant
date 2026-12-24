@@ -8,6 +8,7 @@ import torch
 from orbitquant.adaln import RTNInt4Linear
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.layers import OrbitQuantLinear
+from orbitquant.modeling import _auto_quantization_device
 from orbitquant.quantizer import register_hf_quantizers
 
 transformers = pytest.importorskip("transformers")
@@ -87,6 +88,8 @@ def test_transformers_pretrained_streams_full_precision_weight_into_packed_tenso
         model.transformer_blocks[0]["attn"]["to_q"],
         config=config,
         module_name="transformer_blocks.0.attn.to_q",
+        # The device of the loader: FP32 sums of a GPU and a CPU differ in the last bit.
+        quantization_device=_auto_quantization_device(),
     )
     model.save_pretrained(tmp_path)
 

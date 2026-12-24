@@ -70,3 +70,15 @@ def test_fused_file_must_match_the_down_mode(tmp_path):
     krea2.save_fused(krea2.FusedKrea2Blocks(_transformer(), down="int8"), path)
     with pytest.raises(ValueError, match="down"):
         krea2.install(_transformer(), down="bf16", fused_path=path)
+
+
+def test_fused_file_must_match_the_weight_format(tmp_path):
+    from orbitquant.runtime import krea2
+
+    path = tmp_path / "fused.safetensors"
+    krea2.save_fused(krea2.FusedKrea2Blocks(_transformer()), path)
+    target = _transformer()
+    for block in target.transformer_blocks:
+        block.attn.to_q.weight_quantizer = "lloyd_max"
+    with pytest.raises(ValueError, match="weight_quantizer"):
+        krea2.install(target, fused_path=path)

@@ -1,9 +1,12 @@
+from dataclasses import replace
+
 import pytest
 import torch
 
 from orbitquant.adaln import RTNInt4Linear, _quantize_adaln_weight_reference
 from orbitquant.codebooks import get_codebook
 from orbitquant.codebooks.lloyd_max import codebook_retained_energy
+from orbitquant.codebooks.stq import get_stq_codebook
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.gptq import HessianCollector, load_rounded_codes, round_groups
 from orbitquant.layers import OrbitQuantLinear, output_gain
@@ -28,24 +31,27 @@ def test_retained_energy_matches_a_monte_carlo_estimate():
     assert codebook_retained_energy(codebook) == pytest.approx(estimate, abs=2e-3)
 
 
-def test_gain_correction_scales_row_norms_and_keeps_codes():
+@pytest.mark.parametrize("weight_quantizer", ["lloyd_max", "stq"])
+def test_gain_correction_scales_row_norms_and_keeps_codes(weight_quantizer):
     torch.manual_seed(0)
     linear = torch.nn.Linear(128, 16)
-    plain = OrbitQuantConfig(weight_bits=2, activation_bits=4, runtime_mode="dequant_bf16")
-    corrected = OrbitQuantConfig(
+    plain = OrbitQuantConfig(
         weight_bits=2,
         activation_bits=4,
         runtime_mode="dequant_bf16",
-        output_gain_correction=True,
+        weight_quantizer=weight_quantizer,
     )
+    corrected = replace(plain, output_gain_correction=True)
 
     base = OrbitQuantLinear.from_linear(linear, config=plain, module_name="proj")
     gained = OrbitQuantLinear.from_linear(linear, config=corrected, module_name="proj")
 
-    gain = 1.0 / (
-        codebook_retained_energy(get_codebook(128, 2, 2))
-        * codebook_retained_energy(get_codebook(128, 4, 2))
+    weight_energy = (
+        1.0 - get_stq_codebook(2).gaussian_nmse
+        if weight_quantizer == "stq"
+        else codebook_retained_energy(get_codebook(128, 2, 2))
     )
+    gain = 1.0 / (weight_energy * codebook_retained_energy(get_codebook(128, 4, 2)))
     assert gained.output_gain == pytest.approx(gain)
     assert output_gain(plain, 128) == 1.0
     assert torch.equal(gained.packed_weight_indices, base.packed_weight_indices)

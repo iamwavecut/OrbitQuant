@@ -21,10 +21,11 @@ _RECIPE_FIELDS: dict[str, dict[str, Any]] = {
 
 
 # The paper's method (arXiv 2607.02461) where the defaults go beyond it: one RPBH round,
-# Lloyd-Max activation codes at every width, no output gain correction.
+# Lloyd-Max weight and activation codes at every width, no output gain correction.
 PAPER_FIELDS: dict[str, Any] = {
     "rotation_rounds": 1,
     "activation_quantizer": "lloyd_max",
+    "weight_quantizer": "lloyd_max",
     "output_gain_correction": False,
 }
 

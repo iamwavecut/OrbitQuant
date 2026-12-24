@@ -46,6 +46,7 @@ eval = [
   "pillow>=11.0",
 ]
 dev = [
+  "hatchling>=1.26",
   "psutil>=7.0",
   "pytest>=8.4",
   "pytest-xdist>=3.8",
@@ -64,15 +65,32 @@ Paper = "https://arxiv.org/abs/2607.02461"
 [tool.hatch.build.targets.wheel]
 packages = ["src/orbitquant"]
 
-# Bundle the native kernel sources so the runtime JIT fallback can build the
-# packed matmul package outside a repository checkout.
+# hatch_build.py adds the compiled libraries to platform wheels.
+[tool.hatch.build.targets.wheel.hooks.custom]
+
+# The Metal shader and the STQ search are compiled at run time, and `orbitquant kernels-install`
+# compiles the libraries where no platform wheel fits, so every wheel carries the sources.
 [tool.hatch.build.targets.wheel.force-include]
+"native-kernels/orbitquant-packed-matmul/CMakeLists.txt" = "orbitquant/_kernel_src/CMakeLists.txt"
 "native-kernels/orbitquant-packed-matmul/torch-ext" = "orbitquant/_kernel_src/torch-ext"
 "native-kernels/orbitquant-packed-matmul/orbitquant_packed_matmul_cpu" = "orbitquant/_kernel_src/orbitquant_packed_matmul_cpu"
 "native-kernels/orbitquant-packed-matmul/orbitquant_packed_matmul_cuda" = "orbitquant/_kernel_src/orbitquant_packed_matmul_cuda"
+"native-kernels/orbitquant-packed-matmul/orbitquant_packed_matmul_metal" = "orbitquant/_kernel_src/orbitquant_packed_matmul_metal"
+"native-kernels/orbitquant-packed-matmul/orbitquant_stq/include" = "orbitquant/_kernel_src/orbitquant_stq/include"
+"native-kernels/orbitquant-packed-matmul/orbitquant_stq/src" = "orbitquant/_kernel_src/orbitquant_stq/src"
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "native-kernels", "tests", "docs", "scripts", "examples", "README.md", "LICENSE"]
+include = [
+  "src",
+  "native-kernels",
+  "tests",
+  "docs",
+  "scripts",
+  "examples",
+  "hatch_build.py",
+  "README.md",
+  "LICENSE",
+]
 
 [tool.ruff]
 line-length = 100

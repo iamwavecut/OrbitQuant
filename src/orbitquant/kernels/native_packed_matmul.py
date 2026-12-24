@@ -1,21 +1,19 @@
 from __future__ import annotations
 
-import platform
-import re
-import sys
 from typing import Any
 
 import torch
 
 from orbitquant.codebooks import LloydMaxCodebook
-from orbitquant.kernels import provision
+from orbitquant.kernels import native_ops, provision
 
-_KERNEL_REPO_ID = provision.KERNEL_REPO_ID
-_KERNEL_VERSION = provision.KERNEL_VERSION
-_NATIVE_KERNEL: Any | None = None
+_DEVICE_TYPES = ("cpu", "cuda", "mps")
+# The provider of each device type that was asked for.
+_KERNELS: dict[str, Any] = {}
 
 
 def _load_importable_packed_matmul_kernel() -> Any | None:
+    """The separate package of OrbitQuant 0.19 and older: it still serves PyTorch before 2.10."""
     try:
         import orbitquant_packed_matmul
     except Exception:
@@ -23,75 +21,56 @@ def _load_importable_packed_matmul_kernel() -> Any | None:
     return orbitquant_packed_matmul
 
 
-def _runtime_variant_hint() -> str:
-    cuda_version = torch.version.cuda
-    accelerator = f"CUDA {cuda_version}" if cuda_version is not None else "non-CUDA"
-    hint = (
-        "Current runtime is "
-        f"torch {torch.__version__}, {accelerator}, "
-        f"{platform.system().lower()} {platform.machine()}. "
-        "The built kernel variant must match this runtime."
-    )
-    torch_match = re.match(r"^(\d+)\.(\d+)", torch.__version__)
-    if cuda_version is not None and sys.platform == "linux" and torch_match is not None:
-        expected_variant = (
-            f"torch{torch_match.group(1)}{torch_match.group(2)}-cxx11-"
-            f"cu{cuda_version.replace('.', '')}-{platform.machine()}-linux"
-        )
-        hint = f"{hint} Expected kernel-builder CUDA variant: {expected_variant}."
-    return hint
+def _native_unavailable_detail() -> str:
+    details = [f"{name}: {provision.library_detail(name)}" for name in provision.BACKENDS]
+    return "; ".join(details)
 
 
-def _load_native_packed_matmul_kernel() -> Any:
-    global _NATIVE_KERNEL
-    if _NATIVE_KERNEL is not None:
-        return _NATIVE_KERNEL
-
-    _NATIVE_KERNEL = _load_importable_packed_matmul_kernel()
-    if _NATIVE_KERNEL is not None:
-        return _NATIVE_KERNEL
-
-    report = provision.provision_native_kernel_package()
-    if report.sys_path_entry is not None:
-        _NATIVE_KERNEL = _load_importable_packed_matmul_kernel()
-        if _NATIVE_KERNEL is not None:
-            return _NATIVE_KERNEL
-
-    raise RuntimeError(
-        "native_packed_matmul runtime could not provision the "
-        "orbitquant_packed_matmul package. Install the prebuilt CPU wheel with "
-        "`pip install orbitquant-packed-matmul`, run `orbitquant kernels-install` "
-        "(add --build to compile locally, or set ORBITQUANT_KERNELS_AUTOBUILD=1), "
-        "point LOCAL_KERNELS=WaveCut/orbitquant-packed-matmul=/absolute/path/to/a/"
-        "built kernel variant directory, or use runtime_mode='dequant_bf16'. "
-        f"Provisioning detail: {report.detail}. {_runtime_variant_hint()}"
-    )
-
-
-def load_native_packed_matmul_kernel() -> Any:
-    return _load_native_packed_matmul_kernel()
-
-
-def native_packed_matmul_device_available(device_type: str) -> bool:
-    if device_type not in {"cpu", "cuda", "mps"}:
-        raise ValueError(f"unknown device type {device_type!r}")
-    kernel = _load_native_packed_matmul_kernel()
-    supports_device = getattr(kernel, "supports_device", None)
+def _package_supports(package: Any, device_type: str) -> bool:
+    supports_device = getattr(package, "supports_device", None)
     if callable(supports_device):
         return bool(supports_device(device_type))
-    # Kernel variants built before CPU support did not expose capability
-    # introspection. They were CUDA- or Metal-only, never CPU variants.
+    # Packages built before CPU support had no such function. They were for CUDA or Metal only.
     return device_type in {"cuda", "mps"}
 
 
+def _find_kernel(device_type: str) -> Any | None:
+    """The kernels for one device type. The others are not touched: asking about CUDA creates a
+    CUDA context, which work on the CPU must not do."""
+    if device_type not in _DEVICE_TYPES:
+        raise ValueError(f"unknown device type {device_type!r}")
+    if device_type not in _KERNELS:
+        kernel = native_ops if native_ops.supports_device(device_type) else None
+        if kernel is None:
+            package = _load_importable_packed_matmul_kernel()
+            if package is not None and _package_supports(package, device_type):
+                kernel = package
+        _KERNELS[device_type] = kernel
+    return _KERNELS[device_type]
+
+
+def load_native_packed_matmul_kernel(device_type: str) -> Any:
+    kernel = _find_kernel(device_type)
+    if kernel is None:
+        raise RuntimeError(
+            f"OrbitQuant has no native {device_type.upper()} kernels here "
+            f"({_native_unavailable_detail()}). runtime_mode='dequant_bf16' works without them."
+        )
+    return kernel
+
+
+def native_packed_matmul_device_available(device_type: str) -> bool:
+    return _find_kernel(device_type) is not None
+
+
 def native_cpu_activation_available() -> bool:
-    kernel = _load_native_packed_matmul_kernel()
+    kernel = _find_kernel("cpu")
     supports_cpu_activation = getattr(kernel, "supports_cpu_activation", None)
     return callable(supports_cpu_activation) and bool(supports_cpu_activation())
 
 
 def native_cpu_adaln_available() -> bool:
-    kernel = _load_native_packed_matmul_kernel()
+    kernel = _find_kernel("cpu")
     supports_cpu_adaln = getattr(kernel, "supports_cpu_adaln", None)
     return callable(supports_cpu_adaln) and bool(supports_cpu_adaln())
 
@@ -109,12 +88,12 @@ def quantize_activations_with_native_cpu_kernel(
 ) -> torch.Tensor:
     if x.device.type != "cpu":
         raise RuntimeError("native CPU activation quantization requires CPU tensors")
-    kernel = _load_native_packed_matmul_kernel()
+    kernel = load_native_packed_matmul_kernel("cpu")
     operation = getattr(kernel, "quantize_activations_cpu", None)
     if not callable(operation) or not native_cpu_activation_available():
         raise RuntimeError(
             "the loaded native packed matmul package does not provide the CPU "
-            "activation pipeline. Build a current CPU variant or use the reference "
+            "activation pipeline. Install a current OrbitQuant wheel or use the reference "
             "activation backend."
         )
     return operation(
@@ -141,12 +120,12 @@ def matmul_packed_adaln_int4_with_native_cpu_kernel(
 ) -> torch.Tensor:
     if x.device.type != "cpu":
         raise RuntimeError("native packed AdaLN requires CPU tensors")
-    kernel = _load_native_packed_matmul_kernel()
+    kernel = load_native_packed_matmul_kernel("cpu")
     operation = getattr(kernel, "matmul_packed_adaln_int4_cpu", None)
     if not callable(operation) or not native_cpu_adaln_available():
         raise RuntimeError(
             "the loaded native packed matmul package does not provide the CPU "
-            "AdaLN INT4 group kernel. Build a current CPU variant or use "
+            "AdaLN INT4 group kernel. Install a current OrbitQuant wheel or use "
             "runtime_mode='dequant_bf16'."
         )
     return operation(
@@ -160,19 +139,49 @@ def matmul_packed_adaln_int4_with_native_cpu_kernel(
     )
 
 
+def native_stq_available() -> bool:
+    """Whether the native CPU kernels have the codec of STQ tiles."""
+    supports_cpu_stq = getattr(_find_kernel("cpu"), "supports_cpu_stq", None)
+    return callable(supports_cpu_stq) and bool(supports_cpu_stq())
+
+
+def encode_stq_with_native_kernel(weight: torch.Tensor, *, bits: int) -> torch.Tensor:
+    """``orbitquant.trellis.encode_stq`` on the CPU."""
+    kernel = load_native_packed_matmul_kernel("cpu")
+    return kernel.stq_encode_cpu(weight.to(torch.float32).contiguous(), bits)
+
+
+def decode_stq_with_native_kernel(
+    packed: torch.Tensor,
+    row_scales: torch.Tensor,
+    *,
+    bits: int,
+    out_features: int,
+    in_features: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Packed STQ tiles -> ``[out, in]`` weights, each row times its scale."""
+    kernel = load_native_packed_matmul_kernel("cpu")
+    return kernel.stq_decode_cpu(
+        packed.contiguous(), row_scales.contiguous(), out_features, in_features, bits, dtype
+    )
+
+
+def native_cuda_operation_available(name: str) -> bool:
+    kernel = _find_kernel("cuda")
+    return callable(getattr(kernel, name, None))
+
+
 def native_packed_w4a4_available() -> bool:
-    kernel = _load_native_packed_matmul_kernel()
-    return callable(getattr(kernel, "matmul_packed_w4a4_int8", None))
+    return native_cuda_operation_available("matmul_packed_w4a4_int8")
 
 
 def native_packed_w4_activation_available() -> bool:
-    kernel = _load_native_packed_matmul_kernel()
-    return callable(getattr(kernel, "quantize_activations_packed_w4", None))
+    return native_cuda_operation_available("quantize_activations_packed_w4")
 
 
 def native_int8_activation_available() -> bool:
-    kernel = _load_native_packed_matmul_kernel()
-    return callable(getattr(kernel, "quantize_activations_int8", None))
+    return native_cuda_operation_available("quantize_activations_int8")
 
 
 def matmul_packed_weight_with_native_kernel(
@@ -197,14 +206,7 @@ def matmul_packed_weight_with_native_kernel(
     if x.shape[-1] != in_features:
         raise ValueError(f"expected input last dimension {in_features}, got {x.shape[-1]}")
 
-    kernel = _load_native_packed_matmul_kernel()
-    if not native_packed_matmul_device_available(x.device.type):
-        raise RuntimeError(
-            "the loaded native packed matmul package does not contain a "
-            f"{x.device.type.upper()} backend. Install or build a compatible variant, "
-            "or use runtime_mode='dequant_bf16'. "
-            f"{_runtime_variant_hint()}"
-        )
+    kernel = load_native_packed_matmul_kernel(x.device.type)
     centroids = codebook if isinstance(codebook, torch.Tensor) else codebook.centroids
     return kernel.matmul_packed_weight(
         x,
@@ -242,7 +244,7 @@ def matmul_packed_w4a4_int8_with_native_kernel(
 ) -> torch.Tensor:
     if not packed_activations.is_cuda:
         raise RuntimeError("native packed W4A4 INT8 matmul requires CUDA tensors")
-    kernel = _load_native_packed_matmul_kernel()
+    kernel = load_native_packed_matmul_kernel("cuda")
     operation = getattr(kernel, "matmul_packed_w4a4_int8", None)
     if not callable(operation):
         raise RuntimeError(
@@ -280,7 +282,7 @@ def quantize_activations_packed_w4_with_native_kernel(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if not x.is_cuda:
         raise RuntimeError("native packed W4 activation quantization requires CUDA tensors")
-    kernel = _load_native_packed_matmul_kernel()
+    kernel = load_native_packed_matmul_kernel("cuda")
     operation = getattr(kernel, "quantize_activations_packed_w4", None)
     if not callable(operation):
         raise RuntimeError(
@@ -311,7 +313,7 @@ def quantize_activations_int8_with_native_kernel(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if not x.is_cuda:
         raise RuntimeError("native INT8 activation quantization requires CUDA tensors")
-    kernel = _load_native_packed_matmul_kernel()
+    kernel = load_native_packed_matmul_kernel("cuda")
     operation = getattr(kernel, "quantize_activations_int8", None)
     if not callable(operation):
         raise RuntimeError(

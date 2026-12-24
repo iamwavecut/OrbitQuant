@@ -4,7 +4,8 @@ import json
 
 import pytest
 import torch
-from orbitquant_packed_matmul import matmul_packed_w4a4_int8, supports_device
+
+from orbitquant.kernels.native_ops import matmul_packed_w4a4_int8, supports_device
 
 
 @pytest.mark.kernels_ci

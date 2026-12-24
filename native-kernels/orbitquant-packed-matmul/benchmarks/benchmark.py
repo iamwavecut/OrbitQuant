@@ -8,7 +8,8 @@ import statistics
 import time
 
 import torch
-from orbitquant_packed_matmul import matmul_packed_weight
+
+from orbitquant.kernels.native_ops import matmul_packed_weight
 
 
 def _pack(values: torch.Tensor, bits: int) -> torch.Tensor:

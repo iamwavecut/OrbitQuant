@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import pytest
 import torch
-from orbitquant_packed_matmul import matmul_int8_rows, quantize_rows_int8, supports_device
+
+from orbitquant.kernels.native_ops import matmul_int8_rows, quantize_rows_int8, supports_device
 
 
 def _absmax_scale(values):
@@ -38,14 +39,8 @@ def test_int8_rows_matches_int_mm(rows, n, k, dtype, bias_enabled):
     torch.testing.assert_close(xs, xs_ref, rtol=0, atol=0)
     x8_ref = (xf / xs_ref[:, None]).round().clamp(-127, 127).to(torch.int8)
     assert (x8 != x8_ref).sum().item() <= rows * 2  # rintf vs round on exact ties only
-    pad_rows = 32
-    xpad = torch.zeros((pad_rows, k), device="cuda", dtype=torch.int8)
-    xpad[:rows] = x8
-    npad = (-n) % 8
-    wpad = w8
-    if npad:
-        wpad = torch.cat([w8, torch.zeros((npad, k), device="cuda", dtype=torch.int8)], 0)
-    acc = torch._int_mm(xpad, wpad.t())[:rows, :n]
+    # Doubles hold these sums exactly. cuBLAS of CUDA 13 rejects small shapes in torch._int_mm.
+    acc = x8.double() @ w8.double().t()
     bias = torch.randn(n, device="cuda").to(dtype) if bias_enabled else None
     ref = acc.float() * (xs[:, None] * ws[None, :])
     if bias is not None:

@@ -1,20 +1,9 @@
 import os
-import re
 import subprocess
 import tomllib
 from pathlib import Path
 
 import orbitquant
-
-
-def _tracked_native_kernel_files(package_root: Path) -> list[Path]:
-    result = subprocess.run(
-        ["git", "ls-files", str(package_root)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return [Path(line) for line in result.stdout.splitlines() if line]
 
 
 def test_github_actions_cpu_unit_workflow_exists():
@@ -33,33 +22,25 @@ def test_github_actions_cpu_unit_workflow_exists():
     assert "uv run --with build python -m build" in text
     assert "uv run --with twine python -m twine check dist/*" in text
     assert "uv pip install --python" in text
-    assert "cmake==4.4.2 ninja setuptools wheel" in text
     assert "dist/*.whl" in text
     assert "orbitquant-0.1.0-py3-none-any.whl" not in text
     assert "orbitquant --version" in text
-    assert "windows-native-cpu:" in text
-    assert "runs-on: windows-2025" in text
-    assert "--rev d43de01d0b43285d8e5061ca4380c2bd1c40ae3b" in text
-    assert "--debug" in text
-    assert "prepare_wheel_project.py" in text
-    assert "uses: actions/cache/restore@v6" in text
-    assert "uses: actions/cache/save@v6" in text
-    assert "vswhere.exe" in text
-    assert "VsDevCmd.bat" in text
-    assert "Get-Command nmake.exe -ErrorAction Stop" in text
-    assert "ORBITQUANT_CMAKE_MAKE_PROGRAM = $nmake.Source" in text
-    assert 'ORBITQUANT_BUILD_TEMP = "$env:RUNNER_TEMP\\orbitquant-native-build"' in text
-    assert 'CMAKE_GENERATOR = "NMake Makefiles"' in text
-    assert "Get-CimInstance Win32_Processor" in text
-    assert '$venvScripts = "$env:GITHUB_WORKSPACE\\.venv\\Scripts"' in text
-    assert '$env:PATH = "$venvScripts;$env:PATH"' in text
-    assert '& "$venvScripts\\cmake.exe" --version' in text
-    assert 'if ($cmakeVersion -ne "cmake version 4.4.2")' in text
-    assert "setup.py build_ext bdist_wheel" in text
-    assert "bdist_wheel --py-limited-api=cp39" in text
-    assert '"-cp39-abi3-win_amd64\\.whl$"' in text
-    assert "torch==2.12.1 pytest" in text
-    assert "-m kernels_ci" in text
+    assert "uses: ./.github/workflows/wheels.yml" in text
+
+
+def test_wheels_workflow_builds_and_tests_every_platform():
+    text = Path(".github/workflows/wheels.yml").read_text(encoding="utf-8")
+
+    assert "workflow_call:" in text
+    assert "scripts/build_linux_wheel.sh" in text
+    for artifact in ("pure", "linux-${{ matrix.arch }}", "macos-arm64", "windows-x86_64"):
+        assert f"name: distribution-{artifact}" in text
+    # Each wheel must work with the oldest supported and the newest PyTorch.
+    assert 'torch: ["==2.10.0", ""]' in text
+    assert "check_installed_wheel.py" in text
+    linux = Path("scripts/build_linux_wheel.sh")
+    assert os.access(linux, os.X_OK)
+    assert "auditwheel repair" in linux.read_text(encoding="utf-8")
 
 
 def test_package_version_matches_import_version():
@@ -79,9 +60,7 @@ def test_github_actions_pypi_publish_workflow_uses_trusted_publishing():
     assert "test \"$version\" = \"${{ inputs.version }}\"" in text
     assert "uv run pytest" in text
     assert "uv run ruff check ." in text
-    assert "uv run --with build python -m build" in text
-    assert "uv run --with twine python -m twine check dist/*" in text
-    assert "uses: actions/upload-artifact@v7" in text
+    assert "uses: ./.github/workflows/wheels.yml" in text
     assert "uses: actions/download-artifact@v8" in text
     assert "environment:" in text
     assert "name: pypi" in text
@@ -100,87 +79,24 @@ def test_kernel_check_scripts_are_executable_and_stage_logged():
         text = script.read_text(encoding="utf-8")
         assert "REMOTE_STAGE" in text
         assert "orbitquant kernel-info" in text
+        assert "activation_norm_rpbh_quant_rescale" in text
+        assert "packed_weight_matmul" in text
+        assert "hf_kernel_builder_compliant" in text
+        assert "--runtime-mode native_packed_matmul" in text
+        assert text.index("kernel-tests-start") < text.index("native-packed-matmul-bench-start")
 
     cuda_script = Path("scripts/run_cuda_kernel_checks.sh").read_text(encoding="utf-8")
     assert "triton-cuda-kernel-contract-ok" in cuda_script
-    assert "native-kernel-package-ci-start" in cuda_script
-    assert "native-kernel-runtime-variant expected=$native_kernel_variant" in cuda_script
-    assert "native-kernel-package-prebuilt-load-start" in cuda_script
-    assert "native-kernel-package-prebuilt-load-done" in cuda_script
-    assert "native-kernel-package-prebuilt-load-unavailable" in cuda_script
-    assert "native_kernel_runtime_variant_name" in cuda_script
-    assert "native_kernel_build_variant_dir" in cuda_script
-    assert "ensure_native_kernel_source_git" in cuda_script
-    assert "native-kernel-package-source-git-init-start" in cuda_script
-    assert "Prepare source archive for kernel-builder" in cuda_script
-    assert (
-        'nix --extra-experimental-features "nix-command flakes" '
-        '--option sandbox relaxed build --no-link --json ".#redistributable.$variant"'
-        in cuda_script
-    )
-    assert "kernels>=0.16" in cuda_script
     assert "triton>=3.5" in cuda_script
-    assert "ORBITQUANT_ALLOW_NATIVE_KERNEL_BUILD" in cuda_script
-    assert "uncached CUDA builds can compile the CUDA/NCCL stack" in cuda_script
-    assert "will not start a kernel-builder/Nix source build" in cuda_script
-    assert "LOCAL_KERNELS=\"$NATIVE_KERNEL_REPO_ID=$native_kernel_variant_dir\"" in cuda_script
-    assert (
-        'nix --extra-experimental-features "nix-command flakes" '
-        "--option sandbox relaxed eval --json .#variants"
-        in cuda_script
-    )
-    assert "native kernel runtime variant is not exported by this flake" in cuda_script
-    assert "torch.version.cuda" in cuda_script
-    assert "expected_variant" in cuda_script
-    assert "native-packed-matmul-variant-ok" in cuda_script
-    assert "native-kernel-package-tests-start" in cuda_script
-    assert "tests/test_packed_matmul.py" in cuda_script
-    assert "native-packed-matmul-bench-skipped-no-local-kernel" in cuda_script
-    assert "native-packed-matmul-kernel-ok" in cuda_script
-    assert "NATIVE_PACKED_MATMUL_READY=1" in cuda_script
-    assert "--runtime-mode native_packed_matmul" in cuda_script
-    assert "activation_norm_rpbh_quant_rescale" in cuda_script
-    assert "packed_weight_matmul" in cuda_script
-    assert "hf_kernel_builder_compliant" in cuda_script
-    assert cuda_script.index("kernel-tests-start") < cuda_script.index(
-        "native-kernel-package-ci-start"
-    )
-    assert cuda_script.index("kernel-info-start") < cuda_script.index(
-        "native-kernel-package-ci-start"
-    )
-    assert cuda_script.index("kernel-bench-start") < cuda_script.index(
-        "native-kernel-package-ci-start"
-    )
-    assert cuda_script.index("ALLOW_NATIVE_KERNEL_BUILD") < cuda_script.index(
-        "command -v nix"
-    )
-    assert cuda_script.index("ALLOW_NATIVE_KERNEL_BUILD") < cuda_script.index(
-        "native-kernel-package-build-start"
-    )
-    assert cuda_script.index("native-kernel-package-ci-done") < cuda_script.index(
-        "native-packed-matmul-bench-start"
-    )
+    assert "orbitquant kernels-install" in cuda_script
+    assert "native-cuda-library-ok" in cuda_script
+    assert 'pytest "$NATIVE_KERNEL_SOURCE_DIR/tests" -q' in cuda_script
 
     mps_script = Path("scripts/run_mps_kernel_checks.sh").read_text(encoding="utf-8")
     assert "MPS Metal compile_shader is not available" in mps_script
     assert "mps-kernel-contract-ok" in mps_script
-    assert "activation_norm_rpbh_quant_rescale" in mps_script
     assert "--dtype bfloat16" in mps_script
     assert "upstream_native_mps_op" in mps_script
-    assert "kernels>=0.16" in mps_script
-    assert "ORBITQUANT_RUN_NATIVE_KERNEL_PACKAGE_CI" in mps_script
-    assert "native_kernel_local_variant_dir" in mps_script
-    assert 'if machine == "arm64":' in mps_script
-    assert 'machine = "aarch64"' in mps_script
-    assert "native-packed-matmul-local-variant-selected" in mps_script
-    assert "native-packed-matmul-local-variant-missing" in mps_script
-    assert "metadata.json" in mps_script
-    assert "LOCAL_KERNELS=\"$NATIVE_KERNEL_REPO_ID=$native_kernel_variant_dir\"" in mps_script
-    assert "native-packed-matmul-kernel-ok" in mps_script
-    assert "native-packed-matmul-load-skipped" in mps_script
-    assert "native-packed-matmul-bench-skipped" in mps_script
-    assert "BENCH_RUNTIME_ARGS=(--runtime-mode dequant_bf16)" in mps_script
-    assert "--runtime-mode native_packed_matmul" in mps_script
 
 
 def test_runpod_ssh_health_script_uses_sterile_ssh_probe():
@@ -288,69 +204,21 @@ def test_runpod_ssh_health_script_accepts_runpod_pty_control_sequences(tmp_path)
     assert "RUNPOD_SSH_HEALTH_READY target=pod-user@ssh.runpod.io" in result.stdout
 
 
-def test_native_packed_matmul_kernel_package_stays_kernel_builder_abi3_compliant():
+def test_native_kernels_have_no_package_of_their_own():
     package_root = Path("native-kernels/orbitquant-packed-matmul")
-    tracked_files = _tracked_native_kernel_files(package_root)
-
-    forbidden_patterns = {
-        "pybind11": re.compile(r"pybind11|PYBIND11|py::"),
-        "torch extension header": re.compile(r"torch/extension\.h"),
-        "hardcoded torch op namespace": re.compile(
-            r"TORCH_LIBRARY\(|TORCH_LIBRARY_FRAGMENT|"
-            r"(?<!STABLE_)TORCH_LIBRARY_IMPL|PyInit"
-        ),
-        "setuptools extension build": re.compile(
-            r"CUDAExtension|BuildExtension|cpp_extension\.load|load_inline"
-        ),
-        "hardcoded Python torch.ops lookup": re.compile(r"torch\.ops\."),
-    }
-    violations: list[str] = []
-    for path in tracked_files:
-        if path.suffix not in {".cpp", ".h", ".cu", ".mm", ".metal", ".py"}:
-            continue
-        text = path.read_text(encoding="utf-8")
-        for label, pattern in forbidden_patterns.items():
-            if pattern.search(text):
-                violations.append(f"{path}: {label}")
 
     assert not (package_root / "setup.py").exists()
     assert not (package_root / "pyproject.toml").exists()
-    assert not violations
-
-    build_config = tomllib.loads((package_root / "build.toml").read_text(encoding="utf-8"))
-    assert build_config["general"]["name"] == "orbitquant-packed-matmul"
-    assert "_" not in build_config["general"]["name"]
-    assert build_config["general"]["license"] == "Apache-2.0"
-    assert build_config["general"]["backends"] == ["cpu", "cuda", "metal"]
-    assert build_config["torch"]["stable-abi"] == {"cpu": "2.11"}
-    assert build_config["general"]["upstream"] == "https://github.com/iamwavecut/OrbitQuant"
-    assert (
-        build_config["general"]["source"]
-        == "https://huggingface.co/WaveCut/orbitquant-packed-matmul"
-    )
-
-    binding = (package_root / "torch-ext/torch_binding.cpp").read_text(encoding="utf-8")
-    assert "#include <torch/library.h>" in binding
-    assert "#include \"registration.h\"" in binding
-    assert "TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops)" in binding
-    assert "REGISTER_EXTENSION(TORCH_EXTENSION_NAME)" in binding
 
     cuda_source = (
         package_root / "orbitquant_packed_matmul_cuda/packed_matmul.cu"
     ).read_text(encoding="utf-8")
-    assert "#include <c10/cuda/CUDAException.h>" in cuda_source
-    assert cuda_source.count("C10_CUDA_KERNEL_LAUNCH_CHECK();") == 14
+    assert cuda_source.count("STD_CUDA_KERNEL_LAUNCH_CHECK();") == 14
     assert "orbitquant_packed_matmul_small_rows_kernel" in cuda_source
     assert "orbitquant_rpbh_quantize_pack_w4_kernel" in cuda_source
     assert "orbitquant_rpbh_quantize_int8_kernel" in cuda_source
     assert "orbitquant_quantize_rows_int8_kernel" in cuda_source
     assert "orbitquant_int8_rows_gemv_kernel" in cuda_source
-
-    package_api = (
-        package_root / "torch-ext/orbitquant_packed_matmul/__init__.py"
-    ).read_text(encoding="utf-8")
-    assert "from ._ops import ops" in package_api
-    assert "from orbitquant_packed_matmul" not in package_api
 
 
 def test_hf_compatibility_script_is_executable_and_release_dev_aware():

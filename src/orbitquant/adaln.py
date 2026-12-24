@@ -227,7 +227,12 @@ class RTNInt4Linear(nn.Module):
 
     @classmethod
     def from_linear(
-        cls, layer: nn.Module, *, config: OrbitQuantConfig, module_name: str
+        cls,
+        layer: nn.Module,
+        *,
+        config: OrbitQuantConfig,
+        module_name: str,
+        quantization_device: torch.device | None = None,
     ) -> RTNInt4Linear:
         spec = linear_module_spec(layer)
         if spec is None:
@@ -243,6 +248,7 @@ class RTNInt4Linear(nn.Module):
             source_weight_layout=spec.weight_layout,
             config=config,
             module_name=module_name,
+            quantization_device=quantization_device,
         )
 
     @classmethod
@@ -448,9 +454,9 @@ class RTNInt4Linear(nn.Module):
             except Exception as exc:
                 if self.runtime_mode == "native_packed_matmul":
                     raise RuntimeError(
-                        "native_packed_matmul AdaLN on CPU requires a current "
-                        "orbitquant_packed_matmul CPU package with the INT4 group "
-                        "kernel; install/build it or use runtime_mode='dequant_bf16'."
+                        "native_packed_matmul AdaLN on CPU requires the native CPU "
+                        "library of OrbitQuant; install a platform wheel, run `orbitquant "
+                        "kernels-install`, or use runtime_mode='dequant_bf16'."
                     ) from exc
                 native_available = False
             if native_available:
@@ -466,8 +472,8 @@ class RTNInt4Linear(nn.Module):
                 )
             if self.runtime_mode == "native_packed_matmul":
                 raise RuntimeError(
-                    "the loaded orbitquant_packed_matmul CPU package has no packed "
-                    "AdaLN INT4 kernel; build a current variant or use "
+                    "the native CPU library has no packed AdaLN INT4 kernel; "
+                    "install a current OrbitQuant wheel or use "
                     "runtime_mode='dequant_bf16'."
                 )
 

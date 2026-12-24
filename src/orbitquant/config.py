@@ -5,6 +5,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from orbitquant.codebooks.stq import STQ_BITS
+
 try:
     from diffusers.quantizers.quantization_config import QuantizationConfigMixin
 except Exception:
@@ -53,6 +55,7 @@ _SUPPORTED_ACTIVATION_NORM_DTYPES = {"float32", "fp32"}
 _SUPPORTED_WEIGHT_PACK_DTYPES = {"uint8"}
 _SUPPORTED_ADALN_POLICIES = {"int4_rtn"}
 _SUPPORTED_ACTIVATION_QUANTIZERS = {"lloyd_max", "absmax_int8"}
+_SUPPORTED_WEIGHT_QUANTIZERS = {"lloyd_max", "stq"}
 _SUPPORTED_ADALN_SCALES = {"absmax", "mse"}
 _MAX_OUTLIER_CHANNELS = 64
 
@@ -98,6 +101,14 @@ class OrbitQuantConfig(QuantizationConfigMixin):
     # INT8 GEMM, and to "lloyd_max" below. Loaded artifacts without the field
     # are read as "lloyd_max".
     activation_quantizer: str = "auto"
+    # "lloyd_max" is the paper's weight codebook: every weight rounds to the nearest
+    # centroid. "stq" codes 16x16 tiles of the same rotated weights as trellis paths
+    # (orbitquant.codebooks.stq): the packed size is the same and the squared weight error
+    # is 1.7 to 2.1 times lower at 2 to 4 bits, but quantization runs a trellis search. "auto"
+    # (default) resolves to "stq" when weight_bits is 2, 3 or 4 and to "lloyd_max" above.
+    # Projections of other widths or with a dimension not divisible by 16 keep Lloyd-Max
+    # codes. Loaded artifacts without the field are read as "lloyd_max".
+    weight_quantizer: str = "auto"
     weight_pack_dtype: str = "uint8"
     target_policy: str = "auto"
     # Layer-classification revision. 1 detects AdaLN projections by module-name
@@ -195,6 +206,12 @@ class OrbitQuantConfig(QuantizationConfigMixin):
             )
         if self.activation_quantizer == "absmax_int8" and self.activation_bits != 8:
             raise ValueError("activation_quantizer='absmax_int8' requires activation_bits=8")
+        if self.weight_quantizer == "auto":
+            self.weight_quantizer = "stq" if self.weight_bits in STQ_BITS else "lloyd_max"
+        if self.weight_quantizer not in _SUPPORTED_WEIGHT_QUANTIZERS:
+            raise ValueError(
+                f"weight_quantizer must be one of {sorted(_SUPPORTED_WEIGHT_QUANTIZERS)}"
+            )
         if self.weight_pack_dtype.lower() not in _SUPPORTED_WEIGHT_PACK_DTYPES:
             raise ValueError("weight_pack_dtype must be 'uint8'")
         if self.adaln_policy not in _SUPPORTED_ADALN_POLICIES:
@@ -297,4 +314,5 @@ class OrbitQuantConfig(QuantizationConfigMixin):
         # RPBH round and Lloyd-Max activation codes.
         values.setdefault("rotation_rounds", 1)
         values.setdefault("activation_quantizer", "lloyd_max")
+        values.setdefault("weight_quantizer", "lloyd_max")
         return cls(**values)

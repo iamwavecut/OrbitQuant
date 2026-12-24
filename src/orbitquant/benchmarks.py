@@ -148,6 +148,7 @@ def _weight_quantization_backend_label(device: torch.device) -> str:
         backend = "triton_rocm" if getattr(torch.version, "hip", None) else "triton_cuda"
         if backend_capabilities()[backend]["available"]:
             return backend
+        return "torch_cuda"
     if device.type == "mps":
         return "torch_reference_mps"
     if device.type == "xpu" and backend_capabilities()["triton_xpu"]["available"]:

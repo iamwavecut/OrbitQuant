@@ -10,6 +10,7 @@ from safetensors.torch import save_file
 from orbitquant.artifacts.checksums import sha256_file, write_sha256sums
 from orbitquant.artifacts.manifest import OrbitQuantManifest
 from orbitquant.artifacts.model_card import render_model_card
+from orbitquant.codebooks import LloydMaxCodebook
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.eval.prompts import default_prompt_payload
 from orbitquant.layers import OrbitQuantLinear
@@ -54,7 +55,8 @@ def _codebook_tensors(model: torch.nn.Module) -> dict[str, torch.Tensor]:
         if not isinstance(module, OrbitQuantLinear):
             continue
         for codebook in (module.weight_codebook, module.activation_codebook):
-            if codebook is None:  # absmax INT8 activations carry no codebook
+            # Absmax INT8 activations and STQ weights carry no Lloyd-Max codebook.
+            if not isinstance(codebook, LloydMaxCodebook):
                 continue
             prefix = f"dim{codebook.dim}_bits{codebook.bits}"
             tensors[f"{prefix}.centroids"] = codebook.centroids.detach().cpu()

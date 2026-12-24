@@ -259,7 +259,7 @@ def main() -> None:
         _stage("native-kernel-load-start")
         from orbitquant.kernels.native_packed_matmul import load_native_packed_matmul_kernel
 
-        kernel = load_native_packed_matmul_kernel()
+        kernel = load_native_packed_matmul_kernel(torch.device(target_device).type)
         if not hasattr(kernel, "matmul_packed_weight"):
             raise RuntimeError("native kernel package is missing matmul_packed_weight")
         _stage(f"native-kernel-load-done kernel={kernel}")
