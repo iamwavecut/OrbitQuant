@@ -178,6 +178,10 @@ format, set it explicitly:
 config = OrbitQuantConfig(weight_bits=4, weight_quantizer="lloyd_max")
 ```
 
+Set it also where your own code builds the model and then loads the tensors of an older artifact.
+The tensors of both formats have the same names and shapes: with the wrong format a safetensors
+file loads without an error and the outputs are wrong.
+
 The trellis search dominates quantization time, so `quantization_device="auto"` (the default)
 runs it on the GPU of the machine:
 
@@ -548,7 +552,8 @@ Exceptions:
 - Without Triton, as on Windows, the CUDA library decodes STQ weights to a dense
   weight for each forward, and INT4 AdaLN layers keep a dense BF16 weight.
 - NVIDIA GPUs before Ampere have no tensor cores for the INT8 GEMM. More than 8 rows
-  use a dense weight, decoded for each forward.
+  use a dense weight, decoded for each forward. Lloyd-Max layers without Triton or above
+  the limit below use packed kernels that need no tensor cores.
 - Without the native CPU library, CPU layers keep a dense copy of their weight.
 - Without the native CUDA library, Lloyd-Max layers decode a dense weight for each
   forward up to `ORBITQUANT_TRANSIENT_DEQUANT_MAX_MB` (512) of BF16 weight, and larger

@@ -123,6 +123,7 @@ def _quantize_adaln_weight_bounded(
     row_tile_size: int,
     quantization_device: torch.device | None = None,
     scale_method: str = "absmax",
+    module_name: str = "the weight",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if weight.ndim != 2:
         raise ValueError("weight must be a matrix")
@@ -150,6 +151,10 @@ def _quantize_adaln_weight_bounded(
         row_tile_size,
     ):
         tile = tile_to_device(weight[row_start:row_end], work_device)
+        if not torch.isfinite(tile).all():
+            raise ValueError(
+                f"{module_name} has NaN or infinite values in rows {row_start} to {row_end - 1}"
+            )
         packed_tile, scales = _quantize_adaln_weight(
             tile, group_size=group_size, scale_method=scale_method
         )
@@ -238,7 +243,7 @@ class RTNInt4Linear(nn.Module):
         key = (str(device), dtype)
         if self._bias_cache is not None and self._bias_cache[0] == key:
             return self._bias_cache[1]
-        value = self.bias.to(device=device, dtype=dtype)
+        value = cast_then_move(self.bias, device, dtype)
         self._bias_cache = (key, value)
         return value
 
@@ -308,6 +313,7 @@ class RTNInt4Linear(nn.Module):
                 row_tile_size=config.weight_row_tile_size,
                 quantization_device=quantization_device,
                 scale_method=config.adaln_scale,
+                module_name=module_name,
             )
         return cls(
             in_features=in_features,
@@ -504,7 +510,7 @@ class RTNInt4Linear(nn.Module):
                     out_features=self.out_features,
                     in_features=self.in_features,
                     group_size=self.group_size,
-                    bias=self.bias,
+                    bias=self._bias_for(x.device, torch.bfloat16),
                 )
             if self.runtime_mode == "native_packed_matmul":
                 raise RuntimeError(

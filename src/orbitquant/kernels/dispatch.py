@@ -41,7 +41,8 @@ def dense_product(
     of GitHub, lose the bias of that call, so it is added on its own there."""
     if bias is None or x.device.type != "mps":
         return F.linear(x, weight, bias)
-    return F.linear(x, weight) + bias
+    output = F.linear(x, weight)
+    return output + bias.to(output.dtype)
 
 
 def current_gpu(device: torch.device):

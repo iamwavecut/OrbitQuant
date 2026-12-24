@@ -366,11 +366,13 @@ def round_groups(
         quantizers = {uses_stq(config, width, size, cols) for size in sizes}
         if len(quantizers) != 1:
             raise ValueError(f"group {group} mixes STQ and Lloyd-Max projections")
-        if not hessians.tokens[group[0]]:
+        if not hessians[group[0]].any():
             logger.warning(
-                "GPTQ: no calibration input reached %s. It keeps its uncalibrated codes.",
+                "GPTQ: no calibration input, or only zeros, reached %s. It keeps its codes.",
                 ", ".join(group),
             )
+            if release:
+                hessians.release(group[0])
             continue
         prepared.append((group, modules, sizes, width, sum(sizes), cols, quantizers.pop()))
     buckets: dict[tuple[int, int, int, bool], list] = {}

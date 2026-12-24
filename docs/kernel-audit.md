@@ -26,7 +26,7 @@ error instead.
 | Missing part | STQ weights | Lloyd-Max weights |
 | --- | --- | --- |
 | Tensor cores (compute capability below 8.0), more than 8 rows | Transient dense weight | Transient dense weight up to `ORBITQUANT_TRANSIENT_DEQUANT_MAX_MB` (512) of BF16 weight, packed kernels above and without Triton |
-| Triton | Transient dense weight; INT4 AdaLN layers keep a dense BF16 weight | Packed BF16 kernels of the CUDA library instead of the INT8 GEMM; the same for AdaLN layers |
+| Triton | Transient dense weight; INT4 AdaLN layers keep a dense BF16 weight | Packed BF16 kernels of the CUDA library instead of the INT8 GEMM; INT4 AdaLN layers keep a dense BF16 weight |
 | CUDA library | Triton decode and GEMM for every row count | Transient dense weight up to the same limit, the generic Triton GEMM above, an error without Triton |
 | CPU library | Dense weight kept in memory | Dense weight kept in memory |
 | `torch.mps.compile_shader` | PyTorch decode to a transient dense weight | Error |

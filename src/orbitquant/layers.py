@@ -392,12 +392,11 @@ def _quantize_weight_bounded(
         else:
             quantization_weight = tile.to(torch.float32)
             row_norms = quantization_weight.norm(dim=-1)
+        if not torch.isfinite(row_norms).all():
+            raise ValueError(
+                f"{module_name} has NaN or infinite values in rows {row_start} to {row_end - 1}"
+            )
         if stq:
-            if not torch.isfinite(row_norms).all():
-                raise ValueError(
-                    f"{module_name} has NaN or infinite values in rows {row_start} to "
-                    f"{row_end - 1}: STQ cannot encode it"
-                )
             packed_tile, row_norms = _quantize_weight_stq(
                 quantization_weight, row_norms, rotation=rotation, bits=bits, eps=eps
             )
@@ -550,7 +549,9 @@ class OrbitQuantLinear(nn.Module):
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args) -> None:
         version = local_metadata.get("version")
-        if version is not None and version != self._version:
+        # Modules of other classes, such as the nn.Linear of the source model, have version 1 too.
+        packed = f"{prefix}packed_weight_indices" in state_dict
+        if packed and version not in (None, self._version):
             stored = "stq" if version == 2 else "lloyd_max"
             error_msgs = args[-1]
             error_msgs.append(
@@ -986,7 +987,7 @@ class OrbitQuantLinear(nn.Module):
         key = (str(device), dtype)
         if self._bias_cache is not None and self._bias_cache[0] == key:
             return self._bias_cache[1]
-        value = self.bias.to(device=device, dtype=dtype)
+        value = cast_then_move(self.bias, device, dtype)
         self._bias_cache = (key, value)
         return value
 
@@ -1425,7 +1426,7 @@ class OrbitQuantLinear(nn.Module):
             return weight
 
         if self.debug_weight is not None:
-            weight = self.debug_weight.to(device=device, dtype=dtype)
+            weight = cast_then_move(self.debug_weight, device, dtype)
             return _finish(weight)
         if self.packed_weight_indices is None or self.row_norms is None:
             raise RuntimeError("OrbitQuantLinear is missing quantized weight buffers")
@@ -1812,7 +1813,7 @@ class OrbitQuantLinear(nn.Module):
         channels = self.outlier_channels.to(device=x.device)
         side = F.linear(
             x.index_select(-1, channels),
-            self.outlier_weight.to(device=x.device, dtype=x.dtype),
+            cast_then_move(self.outlier_weight, x.device, x.dtype),
         )
 
         def factory() -> torch.Tensor:

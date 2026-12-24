@@ -1,3 +1,4 @@
+import io
 import sys
 
 import pytest
@@ -15,7 +16,13 @@ class _Log:
         pass
 
 
-@pytest.mark.parametrize("stream", [_Log(), None])
+def _closed():
+    stream = io.StringIO()
+    stream.close()
+    return stream
+
+
+@pytest.mark.parametrize("stream", [_Log(), _closed(), None])
 def test_the_bar_accepts_every_stderr(monkeypatch, stream):
     monkeypatch.setattr(sys, "stderr", stream)
     with quantization_progress(10, "cpu") as bar:

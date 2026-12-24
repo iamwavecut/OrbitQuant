@@ -113,8 +113,8 @@ def test_rounded_codes_load_into_the_quantized_model():
     )
 
 
-def test_projection_without_input_reports_zero_error():
-    # q and k output zero, so o never sees an input: its Hessian is zero and GPTQ zeroes its weight.
+def test_zero_weights_have_no_error_and_zero_inputs_give_no_codes():
+    # q and k output zero, so o sees only zeros: its codes would erase its weight.
     block = _Block()
     with torch.no_grad():
         block.q.weight.zero_()
@@ -124,8 +124,8 @@ def test_projection_without_input_reports_zero_error():
     with HessianCollector(block, groups, config) as hessians:
         block(_calibration())
     codes = round_groups(block, groups, hessians, config)
-    assert codes["o"].rtn_error == 0.0
-    assert codes["o"].gptq_error == 0.0
+    assert list(codes) == ["q", "k"]
+    assert codes["q"].rtn_error == codes["q"].gptq_error == 0.0
 
 
 def test_sequential_rounding_writes_rounded_weights_back():

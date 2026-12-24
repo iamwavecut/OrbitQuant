@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import hashlib
 from dataclasses import replace
@@ -10,6 +11,7 @@ import torch
 from torch import nn
 
 from orbitquant import layers, trellis
+from orbitquant.adaln import RTNInt4Linear
 from orbitquant.artifacts.manifest import OrbitQuantManifest
 from orbitquant.codebooks.stq import (
     UNIT_SCALE,
@@ -204,11 +206,16 @@ def test_encoders_ignore_the_default_dtype(device, dtype):
 
 @pytest.mark.parametrize("device", ["cpu", *_devices()])
 @pytest.mark.parametrize("value", [float("nan"), float("inf")])
-def test_a_broken_weight_is_an_error_that_names_the_layer(device, value):
+@pytest.mark.parametrize("kind", ["stq", "lloyd_max", "adaln"])
+def test_a_broken_weight_is_an_error_that_names_the_layer(device, value, kind):
     linear = nn.Linear(64, 48)
     linear.weight.data[20, 3] = value
+    linear.to(device)
     with pytest.raises(ValueError, match="^p has NaN or infinite values in rows 0 to 47"):
-        _quantized(linear.to(device))
+        if kind == "adaln":
+            RTNInt4Linear.from_linear(linear, config=OrbitQuantConfig(), module_name="p")
+        else:
+            _quantized(linear, weight_quantizer=kind)
 
 
 @pytest.mark.skipif(not native_stq_available(), reason="native CPU library required")
@@ -452,6 +459,8 @@ def test_state_dicts_of_the_other_format_are_refused():
         # Tensors from safetensors files carry no version: their configuration has the format.
         target.load_state_dict(dict(state))
     tiles.load_state_dict(tiles.state_dict())
+    # The state dict of the source model has no packed weights.
+    tiles.load_state_dict(nn.Linear(32, 32).state_dict(), strict=False)
 
 
 @pytest.mark.parametrize("quantizer", ["stq", "lloyd_max"])
@@ -474,6 +483,35 @@ def test_modules_pickled_before_stq_keep_working():
 
 
 @pytest.mark.skipif(not mps_metal_available(), reason="MPS")
+@pytest.mark.parametrize("cast", [None, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_a_bias_on_an_apple_gpu_keeps_the_type_of_the_product(cast, dtype):
+    linear = nn.Linear(64, 32).to("mps")
+    x = torch.randn(3, 64, device="mps", dtype=dtype)
+    with torch.autocast("mps", dtype=cast, enabled=cast is not None):
+        output = _quantized(linear)(x)
+    assert output.dtype == (cast or dtype)
+
+
+@pytest.mark.skipif(not mps_metal_available(), reason="MPS")
+@pytest.mark.parametrize("kind", ["stq", "lloyd_max", "adaln"])
+def test_an_input_left_on_the_host_does_not_change_a_layer_on_an_apple_gpu(kind):
+    linear = nn.Linear(64, 32)
+    if kind == "adaln":
+        layer = RTNInt4Linear.from_linear(linear, config=OrbitQuantConfig(), module_name="p")
+    else:
+        layer = _quantized(linear, weight_quantizer=kind)
+    layer.to("mps")
+    x = torch.randn(3, 64, dtype=torch.bfloat16)
+    expected = layer(x.to("mps"))
+    for _ in range(5):
+        with contextlib.suppress(Exception):
+            layer(x)
+    assert torch.equal(layer.bias.cpu(), linear.bias)
+    assert torch.equal(layer(x.to("mps")), expected)
+
+
+@pytest.mark.skipif(not mps_metal_available(), reason="MPS")
 @pytest.mark.parametrize("quantizer", ["stq", "lloyd_max"])
 def test_weights_quantized_on_an_apple_gpu_come_back_exact(quantizer):
     """PyTorch before 2.15 spoils tensors that it casts and moves off the GPU in one call."""
@@ -492,15 +530,19 @@ def test_weights_quantized_on_an_apple_gpu_come_back_exact(quantizer):
 
 
 def test_calibration_that_never_reaches_a_projection_keeps_its_codes(caplog):
-    model = nn.Sequential(nn.Linear(32, 32), nn.Linear(32, 32))
-    config = OrbitQuantConfig(target_policy="universal", modules_to_convert=["0", "1"])
-    groups = [["0"], ["1"]]
-    with HessianCollector(model, groups, config) as hessians:
+    names = ["0", "1", "2", "3"]
+    model = nn.Sequential(*(nn.Linear(32, 32) for _ in names))
+    config = OrbitQuantConfig(target_policy="universal", modules_to_convert=names)
+    with HessianCollector(model, [["0", "1"], ["2"], ["3"]], config) as hessians:
         model[0](torch.randn(64, 32))
+        model[2](torch.zeros(64, 32))
     with caplog.at_level("WARNING", logger="orbitquant"):
-        codes = round_groups(model, groups, hessians, config)
-    assert list(codes) == ["0"]
-    assert "no calibration input reached 1" in caplog.text
+        # A group may be rounded in parts.
+        first = round_groups(model, [["0"]], hessians, config, release=False)
+        codes = round_groups(model, [["1"], ["2"], ["3"]], hessians, config)
+    assert [*first, *codes] == ["0", "1"]
+    assert "reached 2." in caplog.text and "reached 3." in caplog.text
+    assert not hessians._hessians
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA GPU")

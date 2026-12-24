@@ -10,7 +10,7 @@ from huggingface_hub.utils import tqdm
 def _is_terminal(stream) -> bool:
     try:
         return stream.isatty()
-    except (AttributeError, ValueError):  # An object that only collects text, a closed stream.
+    except (AttributeError, ValueError):  # An object that only collects text; a closed stream.
         return False
 
 
@@ -27,7 +27,9 @@ def quantization_progress(weights: int, device: torch.device | str | None) -> tq
         desc=f"OrbitQuant on {device or 'cpu'}",
         delay=5,
         mininterval=0.5 if _is_terminal(sys.stderr) else 30,
-        disable=sys.stderr is None or bool(os.environ.get("TQDM_DISABLE")),
+        disable=sys.stderr is None
+        or getattr(sys.stderr, "closed", False)
+        or bool(os.environ.get("TQDM_DISABLE")),
     )
 
 

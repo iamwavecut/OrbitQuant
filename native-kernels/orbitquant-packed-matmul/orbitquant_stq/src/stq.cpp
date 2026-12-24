@@ -189,6 +189,16 @@ const std::vector<float>& codebook(int bits) {
   return books[bits - 2];
 }
 
+// Everything that is computed once is ready when the library is loaded: a fork() during a first use
+// would leave the child waiting for ever.
+[[maybe_unused]] static const bool loaded = [] {
+  search_values(2);
+#if defined(ORBITQUANT_STQ_X86)
+  has_avx2();
+#endif
+  return true;
+}();
+
 void encode(const float* weight, std::int64_t stride, std::int64_t outputs, std::int64_t inputs,
             int bits, TileOrder order, std::uint8_t* packed, const ParallelFor& parallel) {
   check(outputs, inputs, bits);
