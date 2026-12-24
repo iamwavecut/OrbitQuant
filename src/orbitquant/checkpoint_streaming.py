@@ -253,19 +253,27 @@ def build_transformers_streaming_checkpoint(
     base_model_prefix: str,
     quantization_device: torch.device | None,
 ) -> StreamingCheckpoint:
-    directory = tempfile.TemporaryDirectory(prefix="orbitquant-streaming-")
-    conversion = _convert_streaming_checkpoint(
-        model,
-        config,
-        checkpoint_files,
-        orbit_module_names=orbit_module_names,
-        orbit_module_bits=orbit_module_bits,
-        adaln_module_names=adaln_module_names,
-        base_model_prefix=base_model_prefix,
-        quantization_device=quantization_device,
-        apply_transformers_mapping=True,
-        directory=Path(directory.name),
+    # Windows does not delete a file while tensors are mapped to it. That must not cost the model.
+    directory = tempfile.TemporaryDirectory(
+        prefix="orbitquant-streaming-", ignore_cleanup_errors=True
     )
+    try:
+        conversion = _convert_streaming_checkpoint(
+            model,
+            config,
+            checkpoint_files,
+            orbit_module_names=orbit_module_names,
+            orbit_module_bits=orbit_module_bits,
+            adaln_module_names=adaln_module_names,
+            base_model_prefix=base_model_prefix,
+            quantization_device=quantization_device,
+            apply_transformers_mapping=True,
+            directory=Path(directory.name),
+        )
+    except BaseException:
+        # A notebook keeps the exception, and with it this frame and the files.
+        directory.cleanup()
+        raise
     return StreamingCheckpoint(
         directory=directory,
         packed_files=conversion.packed_files,

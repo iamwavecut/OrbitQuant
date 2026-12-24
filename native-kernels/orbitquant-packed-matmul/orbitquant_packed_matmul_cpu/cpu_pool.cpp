@@ -20,31 +20,24 @@ struct Job {
   std::function<void(std::int64_t, std::int64_t)> const *fn;
   std::atomic<std::size_t> next_range{0};
   std::atomic<int> pending_workers{0};
+  std::mutex error_mutex;
+  std::exception_ptr error;
 };
 
 class WorkerPool {
  public:
   static WorkerPool &instance() {
-    // Intentionally leaked: joining workers during static destruction can
-    // deadlock interpreter teardown, so the pool lives for the process.
-    static std::mutex mutex;
-    static WorkerPool *pool = nullptr;
-#if !defined(_WIN32)
-    // A forked process has none of the workers and starts its own pool. fork()
-    // waits for the mutex, so the child never inherits it locked.
-    static const int registered = pthread_atfork(
-        [] { mutex.lock(); }, [] { mutex.unlock(); }, [] {
-          mutex.unlock();
-          pool = nullptr;
-        });
-    static_cast<void>(registered);
-#endif
     std::lock_guard<std::mutex> lock(mutex);
     if (pool == nullptr) {
       pool = new WorkerPool(requested_threads() - 1);
     }
     return *pool;
   }
+
+  // The pool is never deleted: joining workers during static destruction can
+  // deadlock interpreter teardown.
+  static inline std::mutex mutex;
+  static inline WorkerPool *pool = nullptr;
 
   int worker_count() const {
     return worker_count_;
@@ -66,6 +59,10 @@ class WorkerPool {
       return job.pending_workers.load(std::memory_order_acquire) == 0;
     });
     job_ = nullptr;
+    lock.unlock();
+    if (job.error) {
+      std::rethrow_exception(job.error);
+    }
   }
 
  private:
@@ -89,7 +86,14 @@ class WorkerPool {
         return;
       }
       auto const &range = (*job.ranges)[index];
-      (*job.fn)(range.first, range.second);
+      try {
+        (*job.fn)(range.first, range.second);
+      } catch (...) {
+        // The caller rethrows it when no thread uses the job any more.
+        std::lock_guard<std::mutex> lock(job.error_mutex);
+        job.error = std::current_exception();
+        job.next_range.store(range_count, std::memory_order_relaxed);
+      }
     }
   }
 
@@ -124,6 +128,21 @@ class WorkerPool {
   Job *job_ = nullptr;
   std::uint64_t generation_ = 0;
 };
+
+#if !defined(_WIN32)
+// A forked process has none of the workers and starts its own pool. fork()
+// waits for the mutex, so the child never inherits it locked. This runs when
+// the library loads: a fork() during the first use of a function-local static
+// would leave the child with a static that never gets ready.
+[[maybe_unused]] const int registered = [] {
+  requested_threads();
+  return pthread_atfork(
+      [] { WorkerPool::mutex.lock(); }, [] { WorkerPool::mutex.unlock(); }, [] {
+        WorkerPool::mutex.unlock();
+        WorkerPool::pool = nullptr;
+      });
+}();
+#endif
 
 }  // namespace
 

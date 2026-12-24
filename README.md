@@ -60,9 +60,9 @@ quantize_output_heads(model, names=("lm_head",))   # in-place Int8RowLinear repl
 ```
 
 `Int8RowLinear` stores per-row absmax INT8 weights plus FP32 scales (2x smaller than BF16),
-quantizes activations per token at forward time, and serves 1 to 8 rows with the native
-`matmul_int8_rows` DP4A kernel. Larger batches, and systems without the CUDA library, use
-`torch._int_mm`. All paths share the epilogue
+and quantizes activations per token at forward time. On CUDA it serves 1 to 8 rows of BF16 input
+with the native `matmul_int8_rows` DP4A kernel and everything else with `torch._int_mm`. On other
+devices each call multiplies with a temporary FP32 copy of the weight. All paths share the epilogue
 `float(sum) * (x_scale * w_scale)`, so results are identical across them. Head quantization
 changes logits at the INT8 rounding level (~0.4% relative); measure sampled outputs before
 adopting it for a model.
@@ -129,7 +129,7 @@ Artifacts saved before a default changed load with the value they were quantized
 | --- | --- | --- | --- |
 | `rotation_rounds` | `"auto"` (default), `1` (paper), `2` | An independent first RPBH round in front of the paper round. The paper block `h` is the largest power of two dividing `d`: `d = 3360` gets `h = 32`, `d = 3840` and `d = 8960` get `h = 256`, so one round spreads an outlier over few coordinates. `"auto"` adds the round where `h < 512`. | One extra RPBH round per activation, shared across the projections of one input. On CUDA the absmax INT8 activation kernel applies it in the same pass for inputs up to 16384 wide: on an RTX 5090 at 4096-9216 tokens the two-round quantizer takes 0.22-0.49 ms at `d = 9536` and 0.05-0.10 ms at `d = 3840`, at most 4% longer than the one-round quantizer of 0.16.0 (0.16.0 ran the round as a separate kernel: 0.57-1.31 ms and 0.12-0.28 ms). At `d = 3360` (`h = 32`) and 9216 tokens it takes 16-19% longer. A norm or modulation prologue keeps its own kernel: with one, the two-round quantizer takes 15-22% longer than the 0.16.0 one-round quantizer at `d = 9536` and `d = 13568`. Lloyd-Max activations get the round from a separate Triton kernel: +0.03-0.06 ms per call at `d = 3840` and +0.07-0.19 ms at `d = 9536` on the same GPU and token counts. MPS runs it as a Metal kernel (+0.06-0.18 ms at 256 tokens, +1.4-1.6 ms at 4096 on an M2 Max). The fused runtime, Krea 2 and the ExecuTorch Vulkan export (blocks up to 1024) support it. |
 | `activation_quantizer` | `"auto"` (default), `"lloyd_max"` (paper), `"absmax_int8"` | `"auto"` resolves to `"absmax_int8"` at `activation_bits=8` and to `"lloyd_max"` below. `"absmax_int8"` is per-token absmax INT8 of the rotated input, the numerics of the fused runtime's 8-bit activations; the artifact stores no activation codebook. On Z-Image W4A8 it matched 8-bit Lloyd-Max under the same rotation (LPIPS 0.331 against 0.330, paired difference -0.007 to +0.007). Codebook version 3 builds 8-bit Lloyd-Max tables in about 0.1 s per width, including `d >= 7680`, where version 2 does not converge. | CUDA runs absmax A8 as an INT8 GEMM against the packed W2/W4 weights, the same GEMM class as W4A4. On an RTX 4090 at 4096 tokens an absmax W4A8 projection takes 3.4-6.6x less time than Lloyd-Max A8 (for example 1.01 ms against 6.71 ms with 12288 inputs and 3072 outputs). |
-| `weight_quantizer` | `"auto"` (default), `"lloyd_max"` (paper), `"stq"` | `"auto"` resolves to `"stq"` at 2, 3 and 4 weight bits and to `"lloyd_max"` above. STQ codes 16x16 tiles of the rotated weights as trellis paths. The packed size and the tensor shapes are those of Lloyd-Max codes. The squared error on Gaussian weights is 0.069 / 0.018 / 0.0046 of the weight energy at 2 / 3 / 4 bits, against 0.117 / 0.035 / 0.0095. Projections with a dimension not divisible by 16 keep Lloyd-Max codes, and a fused group cannot mix the two formats: quantize such a model with `"lloyd_max"`. OrbitQuant 0.19 and older cannot load STQ artifacts. | Quantization runs a trellis search instead of rounding (see [STQ weights](#stq-weights)). On CUDA each forward decodes the tiles to INT8 and runs the same INT8 GEMM as the fused runtime; on MPS and CPU it decodes the weight for one dense product. Up to 8 input rows on CUDA and the CPU multiply with the tiles directly (see [Packed Runtime](#packed-runtime)). |
+| `weight_quantizer` | `"auto"` (default), `"lloyd_max"` (paper), `"stq"` | `"auto"` resolves to `"stq"` at 2, 3 and 4 weight bits and to `"lloyd_max"` above. STQ codes 16x16 tiles of the rotated weights as trellis paths. The packed size and the tensor shapes are those of Lloyd-Max codes. The squared error on Gaussian weights is 0.069 / 0.018 / 0.0046 of the weight energy at 2 / 3 / 4 bits, against 0.117 / 0.035 / 0.0095. Projections with a dimension not divisible by 16 keep Lloyd-Max codes, and a fused group cannot mix the two formats: quantize such a model with `"lloyd_max"`. OrbitQuant 0.19 and older cannot load STQ artifacts. | Quantization runs a trellis search instead of rounding (see [STQ weights](#stq-weights)). On CUDA each forward decodes the tiles to INT8 and runs the same INT8 GEMM as the fused runtime; on MPS and CPU it decodes the weight for a dense product. Up to 8 input rows on CUDA and the CPU multiply with the tiles directly (see [Packed Runtime](#packed-runtime)). |
 | `adaln_scale` | `"absmax"` (paper implementation), `"mse"` | Per INT4 group, the BF16 scale with the lowest squared error from `absmax x [0.6, 1.15] / {7, 7.5, 8}`. | None: offline only, same packed format. Not recommended: it lowers the weight error but raised the AdaLN output error on 59 of 60 CogVideoX-2B projections (median 10x) and 17 of 32 Z-Image projections. |
 | `output_gain_correction` | `False` (default, paper), `True` | Divides the BF16 row norms by `E<u,Q(u)>` of the weight and activation codebooks (`0.9905` per side at 4 bits, `0.8826` at 2). This helps outputs whose weight rows and inputs are aligned and hurts uncorrelated ones. On Z-Image it raised LPIPS against BF16 at W2A4 (+0.016, 95% interval +0.004 to +0.029, worse on 24 of 30 pairs) and did not lower it at W4A4, W4A8 or W3A3, so no setting enables it by default. | None. |
 | `outlier_channels` | `{module name: [channels]}` | Input channels kept out of the quantizer and applied as a BF16 side GEMM over their weight columns. `orbitquant.outliers.find_outlier_channels(model, run)` finds channels above `ratio x` the median token RMS from calibration forwards. | A `k`-column BF16 GEMM per projection; not available on the fused block runtime or in checkpoint-streaming conversion. |
@@ -185,10 +185,10 @@ runs it on the GPU of the machine:
 | --- | --- | --- |
 | NVIDIA GPU, Linux or Windows | `cuda` | 1-2 minutes (RTX 3090 shared with a running model) |
 | Apple GPU | `mps` | 8 minutes at 3 and 4 bits, 29 minutes at 2 bits (M2 Max shared with other programs) |
-| No supported GPU | `cpu` | About 50 minutes with the native library (M2 Max), about 50 hours without it |
+| No supported GPU | `cpu` | 22-30 minutes with the native library (Ryzen 5 5600G), about 50 hours without it (M2 Max) |
 
-A progress bar with the remaining time appears after a few seconds; `TQDM_DISABLE=1` hides it. Save
-the converted model with `save_pretrained()`: loading it needs no search.
+A progress bar with the remaining time appears after a few seconds, in a log file after 30;
+`TQDM_DISABLE=1` hides it. Save the converted model with `save_pretrained()`: loading it needs no search.
 
 The CUDA search needs neither Triton nor nvcc: NVRTC, which PyTorch ships, compiles it at first
 use. CI compiles it on Windows, but it has not run on a Windows machine with an NVIDIA GPU. If the
@@ -287,18 +287,21 @@ path instead of the much slower FP32 compatibility path. An explicit dtype is
 always honored, and on-the-fly source conversion keeps the source dtype.
 
 Named recipes are `w4a4`, `w3a3`, `w2a4`, `w2a3`, `w4a6`, and `w4a8` (absmax INT8
-activations). They create a normal `OrbitQuantConfig` with the library defaults, so
-every field can be overridden; `recipe(name, paper=True)` pins the paper fields listed under
-[Quality options](#quality-options).
+activations). They create a normal `OrbitQuantConfig` with `target_policy="universal"` and
+the library defaults otherwise, so every field can be overridden; the known models need
+`target_policy="auto"` for their own policy. `recipe(name, paper=True)` pins the paper fields
+listed under [Quality options](#quality-options).
 
 For an unknown architecture resolved to `target_policy="universal"`, W2 uses
 mixed-bit protection by default: out-of-block and the first/last four indexed
 blocks use W4, separate interior Q/K projections remain W2, and the other
 interior projections use W3. `inspect_linear_module_policy()` reports the
 effective `weight_bits` for every module. Set
-`lowbit_interior_protection=False` to retain the legacy uniform-W2 interior;
-known paper-model policies are unchanged unless protection is explicitly
-forced with `lowbit_interior_protection=True`.
+`lowbit_interior_protection=False` to retain the legacy uniform-W2 interior.
+The policies of the paper models keep a W2 interior unless
+`lowbit_interior_protection=True`; their boundary blocks use W4 as well. The
+uniform W2 of the paper is `recipe("w2a4", paper=True, target_policy="auto",
+lowbit_boundary_protection=0)`.
 
 Bounded on-the-fly conversion requires safetensors and the Transformers 5
 weight-conversion APIs. Local paths and Hub model IDs use the normal
@@ -535,15 +538,15 @@ computes each forward like this:
 
 | Device | STQ weights | Lloyd-Max weights |
 | --- | --- | --- |
-| CUDA | Tiles to INT8 with a Triton kernel, then an INT8 GEMM. Up to 8 rows multiply with the tiles directly | The packed codes in bounded chunks to INT8, then an INT8 GEMM. Up to 8 rows multiply with the packed codes directly |
+| CUDA | Tiles to INT8 with a Triton kernel, then an INT8 GEMM. Up to 8 rows multiply with the tiles directly | W4A4: a fused INT8 GEMM on the packed codes, from 2048 rows on a decode to INT8 in bounded chunks and `torch._int_mm`. Up to 8 rows multiply with the packed codes directly |
 | Apple GPU | Tiles to a dense weight on the GPU, then a dense product | A Metal shader that multiplies with the packed codes |
-| CPU | Tiles to a dense weight, then a dense product. Up to 8 rows multiply with the tiles directly | A product with the packed codes |
+| CPU | A few hundred outputs at a time: tiles to dense weights, then a dense product. Up to 8 rows multiply with the tiles directly | A product with the packed codes |
 
 Where a decoded weight appears, it exists for one forward and one layer.
 Exceptions:
 
 - Without Triton, as on Windows, the CUDA library decodes STQ weights to a dense
-  weight for each forward.
+  weight for each forward, and INT4 AdaLN layers keep a dense BF16 weight.
 - NVIDIA GPUs before Ampere have no tensor cores for the INT8 GEMM. More than 8 rows
   use a dense weight, decoded for each forward.
 - Without the native CPU library, CPU layers keep a dense copy of their weight.

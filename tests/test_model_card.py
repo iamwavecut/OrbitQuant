@@ -281,15 +281,28 @@ def test_model_card_renders_imported_vbench_release_metrics():
 
 
 @pytest.mark.parametrize(
-    ("weight_quantizer", "version", "codebook"),
-    [("stq", "0.20.0", "Activation codebook"), ("lloyd_max", "0.16.0", "Codebook")],
+    ("weight_quantizer", "activation_quantizer", "version", "codebook"),
+    [
+        ("stq", "lloyd_max", "0.20.0", "- Activation codebook: `lloyd_max`"),
+        ("stq", "absmax_int8", "0.20.0", None),
+        ("lloyd_max", "lloyd_max", "0.16.0", "- Codebook: `lloyd_max`"),
+        ("lloyd_max", "absmax_int8", "0.16.0", "- Codebook: `lloyd_max`"),
+    ],
 )
-def test_model_card_asks_for_a_release_that_reads_the_weights(weight_quantizer, version, codebook):
-    manifest = _manifest_for_model("black-forest-labs/FLUX.1-schnell")
-    card = render_model_card(replace(manifest, weight_quantizer=weight_quantizer))
+def test_model_card_names_the_formats_and_a_release_that_reads_them(
+    weight_quantizer, activation_quantizer, version, codebook
+):
+    manifest = replace(
+        _manifest_for_model("black-forest-labs/FLUX.1-schnell"),
+        weight_quantizer=weight_quantizer,
+        activation_quantizer=activation_quantizer,
+    )
+    card = render_model_card(manifest)
     assert f'pip install "orbitquant[hf]>={version}"' in card
     assert f"- Weight quantizer: `{weight_quantizer}`" in card
-    assert f"- {codebook}: `lloyd_max`" in card
+    assert f"- Activation quantizer: `{activation_quantizer}`" in card
+    section = card.split("## Quantization\n")[1].split("\n## ")[0]
+    assert codebook in section if codebook else "odebook" not in section
 
 
 def test_model_card_links_to_headings_that_exist():

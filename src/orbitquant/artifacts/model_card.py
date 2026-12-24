@@ -482,6 +482,13 @@ def render_model_card(
     data = manifest.to_dict()
     bits = f"W{data['weight_bits']}A{data['activation_bits']}"
     weight_quantizer = manifest.weight_quantizer
+    codebook_lines = [f"- Codebook version: `{data['codebook_version']}`"]
+    if weight_quantizer != "stq":
+        codebook_lines.insert(0, f"- Codebook: `{data['codebook']}`")
+    elif manifest.activation_quantizer == "lloyd_max":
+        codebook_lines.insert(0, f"- Activation codebook: `{data['codebook']}`")
+    else:
+        codebook_lines = []
     comparison_assets = _comparison_assets(data["checksums"])
     native_settings_lines = _native_settings_section(data["source_model_id"])
     validation_status_lines = _validation_status_section(
@@ -616,9 +623,8 @@ def render_model_card(
             f"- Block size: `{data['block_size']}`",
             f"- Block size policy: `{data['block_size_policy']}`",
             f"- Weight quantizer: `{weight_quantizer}`",
-            f"- {'Activation codebook' if weight_quantizer == 'stq' else 'Codebook'}: "
-            f"`{data['codebook']}`",
-            f"- Codebook version: `{data['codebook_version']}`",
+            f"- Activation quantizer: `{manifest.activation_quantizer}`",
+            *codebook_lines,
             f"- Quantized transformer modules: `{len(data['quantized_modules'])}`",
             f"- AdaLN INT4 modules: `{len(data['adaln_modules'])}`",
             f"- Skipped modules: `{len(data['skipped_modules'])}`",

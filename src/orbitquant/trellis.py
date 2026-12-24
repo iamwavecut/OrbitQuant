@@ -125,12 +125,15 @@ def stq_encoder(device: torch.device) -> str:
 
 @cache
 def _warn_reference_search(device_type: str) -> None:
+    if native_stq_available():
+        advice = "quantization_device='cpu' uses the compiled search"
+    else:
+        advice = f"The native CPU library is not available: {library_detail('cpu')}"
     logger.warning(
         "STQ weights quantize with the PyTorch search on %s, which is many times slower than the "
-        "compiled ones. The native CPU library is not available: %s. weight_quantizer='lloyd_max' "
-        "needs no search.",
+        "compiled ones. %s. weight_quantizer='lloyd_max' needs no search.",
         device_type,
-        library_detail("cpu"),
+        advice,
     )
 
 

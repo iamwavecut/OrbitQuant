@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
 
 from orbitquant.codebooks import LloydMaxCodebook
 from orbitquant.functional import quantize_activations
@@ -27,6 +28,20 @@ _TRITON_CUDA_IMPLEMENTED_STAGE = (
 _TRITON_ROCM_IMPLEMENTED_STAGE = _TRITON_CUDA_IMPLEMENTED_STAGE
 _TRITON_XPU_IMPLEMENTED_STAGE = _TRITON_CUDA_IMPLEMENTED_STAGE
 _STQ_DENSE_NOTE = "STQ weights decode to a dense floating-point matrix in every forward."
+_STQ_CPU_NOTES = {
+    True: "STQ weights multiply directly up to 8 rows and decode in bands of outputs above.",
+    False: "Layers keep a dense copy of STQ weights.",
+}
+
+
+def dense_product(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor:
+    """``torch.nn.functional.linear``. Some Apple GPUs, such as the virtual one of the macOS runners
+    of GitHub, lose the bias of that call, so it is added on its own there."""
+    if bias is None or x.device.type != "mps":
+        return F.linear(x, weight, bias)
+    return F.linear(x, weight) + bias
 
 
 def current_gpu(device: torch.device):
@@ -262,7 +277,7 @@ def _cpu_capability(available: bool) -> dict[str, object]:
         device_types=["cpu"],
         implementation=implementation,
         package_format="torch_stable_abi_library" if optimized else "torch_reference",
-        notes=f"{notes} {_STQ_DENSE_NOTE}",
+        notes=f"{notes} {_STQ_CPU_NOTES[matmul_optimized]}",
     )
 
 

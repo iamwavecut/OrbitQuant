@@ -116,7 +116,9 @@ def pack_stq_windows(windows: torch.Tensor, codebook: STQCodebook) -> torch.Tens
     fresh = codebook.fresh_bits
     shifts = torch.arange(fresh - 1, -1, -1, device=windows.device)
     stream = ((windows.to(torch.int64)[..., None] >> shifts) & 1).reshape(len(windows), -1, 32)
-    weights = 1 << torch.arange(31, -1, -1, device=windows.device, dtype=torch.int64)
+    # A Python number as the left operand of a shift goes wrong on MPS in PyTorch 2.5.
+    places = torch.arange(31, -1, -1, device=windows.device, dtype=torch.int64)
+    weights = torch.ones_like(places) << places
     words = (stream * weights).sum(-1)
     byte_shifts = torch.arange(0, 32, 8, device=windows.device)
     return ((words[..., None] >> byte_shifts) & 0xFF).to(torch.uint8).reshape(len(windows), -1)
@@ -130,7 +132,7 @@ def unpack_stq_windows(packed: torch.Tensor, codebook: STQCodebook) -> torch.Ten
     steps = torch.arange(1, codebook.windows_per_tile + 1, device=packed.device)
     start = (steps * codebook.fresh_bits - 16) % (32 * count)
     first, offset = start >> 5, start & 31
-    high = words[:, first] & (0xFFFFFFFF >> offset)
+    high = words[:, first] & (torch.full_like(offset, 0xFFFFFFFF) >> offset)
     # The window ends at bit offset + 16 of the 64-bit pair (first, first + 1).
     pair = (high << 32) | words[:, (first + 1) % count]
     return (pair >> (48 - offset)) & ((1 << codebook.window_bits) - 1)

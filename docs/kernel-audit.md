@@ -12,20 +12,21 @@ with a dimension that is not divisible by 16, other widths and artifacts without
 
 | Device | STQ weights | Lloyd-Max weights |
 | --- | --- | --- |
-| CUDA | Triton decode of the tiles to a transient INT8 matrix, then the Triton INT8 GEMM. Up to 8 rows: `matmul_stq_rows` of the CUDA library on the tiles | Native activation kernel, chunked decode to INT8 and `torch._int_mm` for W4A4; packed MMA kernels for the other widths; packed GEMV kernels for up to 8 rows |
+| CUDA | Triton decode of the tiles to a transient INT8 matrix, then the Triton INT8 GEMM. Up to 8 rows: `matmul_stq_rows` of the CUDA library on the tiles | W4A4: native activation kernel, then from 32 to 2047 rows a fused Triton GEMM on the packed codes and from 2048 rows a decode to INT8 (in chunks from 8192 outputs) and `torch._int_mm`; packed MMA kernels for the other widths and for 9 to 31 rows; packed GEMV kernels for up to 8 rows |
 | MPS | Metal decode of the tiles to a transient dense weight, then a dense product | Metal shader on the packed codes |
-| CPU | Native decode of the tiles to a transient dense weight, then a dense product. Up to 8 rows: a native product with the tiles | Native product with the packed codes |
+| CPU | Native decode of the tiles for a band of outputs, then a dense product in FP32, or in BF16 on processors with BF16 instructions; then the next band. Up to 8 rows: a native product with the tiles | Native product with the packed codes |
 
-Conditions for the INT8 path of STQ weights: an NVIDIA GPU, Triton, BF16, FP16 or FP32 input, and
-absmax INT8 or up to 6-bit Lloyd-Max activations. FP32 input does not use the kernel for up to
-8 rows. Other cases decode a transient dense weight with the CUDA library, or with PyTorch
+Conditions for the INT8 path of STQ weights: an NVIDIA GPU, Triton, BF16, FP16 or FP32 input,
+absmax INT8 or up to 6-bit Lloyd-Max activations, and an RPBH block of at most 16384. With absmax
+activations a block above 4096 needs 8192 or 16384 inputs. FP32 input does not use the kernel for
+up to 8 rows. Other cases decode a transient dense weight with the CUDA library, or with PyTorch
 operations without it, and one warning gives the reason; explicit `triton_packed_matmul` raises an
 error instead.
 
 | Missing part | STQ weights | Lloyd-Max weights |
 | --- | --- | --- |
-| Tensor cores (compute capability below 8.0), more than 8 rows | Transient dense weight | Transient dense weight up to `ORBITQUANT_TRANSIENT_DEQUANT_MAX_MB` (512) of BF16 weight, packed kernels above |
-| Triton | Transient dense weight | Packed BF16 kernels of the CUDA library instead of the INT8 GEMM |
+| Tensor cores (compute capability below 8.0), more than 8 rows | Transient dense weight | Transient dense weight up to `ORBITQUANT_TRANSIENT_DEQUANT_MAX_MB` (512) of BF16 weight, packed kernels above and without Triton |
+| Triton | Transient dense weight; INT4 AdaLN layers keep a dense BF16 weight | Packed BF16 kernels of the CUDA library instead of the INT8 GEMM; the same for AdaLN layers |
 | CUDA library | Triton decode and GEMM for every row count | Transient dense weight up to the same limit, the generic Triton GEMM above, an error without Triton |
 | CPU library | Dense weight kept in memory | Dense weight kept in memory |
 | `torch.mps.compile_shader` | PyTorch decode to a transient dense weight | Error |
@@ -34,8 +35,8 @@ error instead.
 apply to STQ weights. Use `runtime_mode="dequant_bf16"` explicitly for compatibility, debugging, or
 numerical comparison.
 
-One W4A4 projection with 12288 inputs, 4096 outputs and BF16 input on an RTX 3090 (PyTorch 2.12.1,
-medians, activation quantization included):
+One W4A4 projection with 4096 inputs, 12288 outputs and BF16 input on an RTX 4060 Ti (PyTorch
+2.12.1, activation quantization included, best of three runs):
 
 | Rows | Lloyd-Max | STQ |
 | ---: | ---: | ---: |
@@ -45,7 +46,7 @@ medians, activation quantization included):
 | 64 | 0.178 ms | 0.535 ms |
 | 4096 | 3.56 ms | 3.55 ms |
 
-Without Triton the STQ row takes 1.60 ms.
+Without Triton one STQ row takes 1.60 ms and 1024 rows take 5.41 ms.
 
 Quantization searches the trellis with the first of these that works: on CUDA the kernels of
 `orbitquant_stq` compiled by NVRTC (10-18 million weights per second on the RTX 3090), Triton
@@ -493,8 +494,8 @@ models with Lloyd-Max weights:
 | Z-Image-Turbo | 238/238 |
 | Wan2.1-T2V-1.3B | 300/300 |
 
-For W4A4 with Lloyd-Max weights on compute capability 8.0 or newer, the
-selected path is:
+For W4A4 with Lloyd-Max weights and at least 2048 rows on compute capability
+8.0 or newer, the selected path is:
 
 1. A native CUDA launch computes token norms, applies RPBH/FWHT, selects the
    fixed Lloyd-Max bins, and emits INT8 surrogate codes.

@@ -1,3 +1,4 @@
+import copy
 import hashlib
 from dataclasses import replace
 from pathlib import Path
@@ -228,21 +229,27 @@ def test_native_cpu_layers_never_hold_the_whole_weight(
     )
     # 528 inputs: two blocks of the kernel and a tile. 288 outputs: a band and two tiles.
     layer = _quantized(nn.Linear(528, 288, bias=bias), weight_bits=bits)
-    x = torch.randn(40, 528, dtype=dtype)
-    # Up to 8 rows multiply with the tiles, more with decoded bands.
-    inputs = [x[:rows] for rows in (1, 3, 8, 9, 40)] + [x.reshape(2, 20, 528), x[:0]]
-    layer.runtime_mode = "dequant_bf16"
-    expected = [layer(rows) for rows in inputs]
-    layer.runtime_mode = "auto_fused"
+    weight = layer._dequantize_weight(device=torch.device("cpu"), dtype=torch.float32)
+    layer.clear_dequantized_cache()
     monkeypatch.setattr(layer, "_dequantize_weight", lambda **_: pytest.fail("whole weight"))
     monkeypatch.setattr(torch, "get_num_threads", lambda: 1)
     monkeypatch.setattr(
         native_packed_matmul, "_cpu_multiplies_bf16", lambda: bf16_instructions
     )
+    activations = []
+    product = layers.matmul_stq_with_native_cpu_kernel
+    monkeypatch.setattr(
+        layers,
+        "matmul_stq_with_native_cpu_kernel",
+        lambda x, *args, **options: activations.append(x) or product(x, *args, **options),
+    )
+    x = torch.randn(40, 528, dtype=dtype)
     limit = {torch.float32: 1e-10, torch.bfloat16: 1e-4, torch.float16: 1e-5}[dtype]
-    for rows, dense in zip(inputs, expected, strict=True):
+    # Up to 8 rows multiply with the tiles, more with decoded bands.
+    for rows in [x[:rows] for rows in (1, 3, 8, 9, 40)] + [x.reshape(2, 20, 528), x[:0]]:
         output = layer(rows)
         assert output.shape == (*rows.shape[:-1], 288) and output.dtype == dtype
+        dense = nn.functional.linear(activations.pop().float(), weight, layer.bias)
         assert not rows.numel() or _relative_error(output.double(), dense.double()) < limit
 
 
@@ -430,6 +437,70 @@ def test_calibration_lowers_the_output_error_and_loads(bits):
     assert torch.equal(model[0].packed_weight_indices.cpu(), codes["0"].packed.cpu())
     with pytest.raises(ValueError, match="stq module"):
         load_rounded_codes(model, {"0": replace(codes["0"], weight_quantizer="lloyd_max")})
+
+
+def test_state_dicts_of_the_other_format_are_refused():
+    tiles = _quantized(nn.Linear(32, 32))
+    codes = _quantized(nn.Linear(32, 32), weight_quantizer="lloyd_max")
+    # Both have the same names, shapes and types.
+    for target, state, stored in (
+        (tiles, codes.state_dict(), "lloyd_max"),
+        (codes, tiles.state_dict(), "stq"),
+    ):
+        with pytest.raises(RuntimeError, match=f"weight_quantizer='{stored}'"):
+            target.load_state_dict(state)
+        # Tensors from safetensors files carry no version: their configuration has the format.
+        target.load_state_dict(dict(state))
+    tiles.load_state_dict(tiles.state_dict())
+
+
+@pytest.mark.parametrize("quantizer", ["stq", "lloyd_max"])
+@pytest.mark.parametrize("runtime_mode", ["auto_fused", "dequant_bf16"])
+def test_a_state_dict_replaces_what_a_forward_left_behind(quantizer, runtime_mode):
+    options = {"weight_quantizer": quantizer, "runtime_mode": runtime_mode}
+    first, second = (_quantized(nn.Linear(32, 32), **options) for _ in range(2))
+    x = torch.randn(12, 32, dtype=torch.bfloat16)
+    before = first(x)
+    first.load_state_dict(second.state_dict())
+    assert torch.equal(first(x), second(x)) and not torch.equal(first(x), before)
+
+
+def test_modules_pickled_before_stq_keep_working():
+    layer = _quantized(nn.Linear(32, 32), weight_quantizer="lloyd_max")
+    x = torch.randn(2, 32)
+    expected = layer(x)
+    del layer.__dict__["weight_quantizer"]
+    assert torch.equal(layer(x), expected)
+
+
+@pytest.mark.skipif(not mps_metal_available(), reason="MPS")
+@pytest.mark.parametrize("quantizer", ["stq", "lloyd_max"])
+def test_weights_quantized_on_an_apple_gpu_come_back_exact(quantizer):
+    """PyTorch before 2.15 spoils tensors that it casts and moves off the GPU in one call."""
+    linear = nn.Linear(32, 4096, bias=False, dtype=torch.float64)
+    config = OrbitQuantConfig(
+        weight_quantizer=quantizer, target_policy="universal", modules_to_convert=["0"]
+    )
+    on_the_gpu = nn.Sequential(copy.deepcopy(linear).float().to("mps"))
+    quantize_model(on_the_gpu, config)
+    expected = on_the_gpu[0].row_norms.cpu()
+    for _ in range(20):
+        model = nn.Sequential(copy.deepcopy(linear))
+        quantize_model(model, config)
+        assert model[0].row_norms.device.type == "cpu"
+        assert torch.equal(model[0].row_norms, expected)
+
+
+def test_calibration_that_never_reaches_a_projection_keeps_its_codes(caplog):
+    model = nn.Sequential(nn.Linear(32, 32), nn.Linear(32, 32))
+    config = OrbitQuantConfig(target_policy="universal", modules_to_convert=["0", "1"])
+    groups = [["0"], ["1"]]
+    with HessianCollector(model, groups, config) as hessians:
+        model[0](torch.randn(64, 32))
+    with caplog.at_level("WARNING", logger="orbitquant"):
+        codes = round_groups(model, groups, hessians, config)
+    assert list(codes) == ["0"]
+    assert "no calibration input reached 1" in caplog.text
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA GPU")

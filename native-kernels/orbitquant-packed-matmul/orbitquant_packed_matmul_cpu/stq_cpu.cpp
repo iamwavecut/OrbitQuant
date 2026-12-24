@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
 #include <xmmintrin.h>
 #endif
 
@@ -88,18 +88,22 @@ void decode_rows(
   });
 }
 
-// Four floats in a vector register of the baseline instruction set.
-#if defined(_MSC_VER) && !defined(__clang__)
+// Floats in a vector register of the baseline instruction set.
+#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
 using Lanes = __m128;
 inline Lanes add_product(Lanes sum, Lanes a, Lanes b) { return _mm_add_ps(sum, _mm_mul_ps(a, b)); }
 #else
+#if defined(__GNUC__) || defined(__clang__)
 using Lanes = float __attribute__((vector_size(16)));
+#else
+using Lanes = float;
+#endif
 inline Lanes add_product(Lanes sum, Lanes a, Lanes b) { return sum + a * b; }
 #endif
 
 // Sum of the products of `count` floats, a multiple of 16.
 inline float dot(float const *a, float const *b, std::int64_t count) {
-  constexpr std::int64_t kLanes = 4, kRegisters = 8;
+  constexpr std::int64_t kLanes = sizeof(Lanes) / sizeof(float), kRegisters = 8;
   const auto load = [](float const *from) {
     Lanes lanes;
     std::memcpy(&lanes, from, sizeof(lanes));

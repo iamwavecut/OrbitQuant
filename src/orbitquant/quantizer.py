@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import gc
+import os
 import re
 from typing import Any
 
@@ -95,6 +97,16 @@ def _module_and_tensor_name(model: Any, param_name: str) -> tuple[Any, str]:
         else:
             module = getattr(module, part)
     return module, parts[-1]
+
+
+def _copy_mapped_tensors(model: torch.nn.Module) -> None:
+    """Detach the packed weights on the CPU from the temporary files that they are mapped to."""
+    for module in model.modules():
+        if isinstance(module, (OrbitQuantLinear, RTNInt4Linear)):
+            for tensor in (*module.parameters(recurse=False), *module.buffers(recurse=False)):
+                if tensor.device.type == "cpu":
+                    tensor.data = tensor.data.clone()
+    gc.collect()
 
 
 def _is_prequantized_state_tensor(module: Any, tensor_name: str) -> bool:
@@ -633,6 +645,8 @@ class OrbitQuantizer(*_hf_base_classes()):
             self._transformers_base_model_prefix = ""
             self._transformers_preconverted_checkpoint = False
             if self._transformers_streaming_checkpoint is not None:
+                if os.name == "nt":
+                    _copy_mapped_tensors(model)
                 self._transformers_streaming_checkpoint.directory.cleanup()
                 self._transformers_streaming_checkpoint = None
         if self._diffusers_streaming_quantization:

@@ -20,6 +20,7 @@ from orbitquant.config import OrbitQuantConfig
 from orbitquant.kernels import (
     available_backends,
     current_gpu,
+    dense_product,
     on_input_gpu,
     quantize_activations_kernel,
     select_backend,
@@ -36,7 +37,12 @@ from orbitquant.kernels.provision import library_detail
 from orbitquant.linear_adapters import canonical_linear_weight, linear_module_spec
 from orbitquant.packing import pack_lowbit, unpack_lowbit
 from orbitquant.rotations import RPBHRotation, get_pre_rotation, get_rpbh_rotation
-from orbitquant.streaming import accelerate_hook_offloads, iter_aligned_row_tiles
+from orbitquant.streaming import (
+    accelerate_hook_offloads,
+    cast_then_move,
+    iter_aligned_row_tiles,
+    tile_to_device,
+)
 from orbitquant.trellis import encode_stq, uses_stq
 
 _PACKED_MATMUL_PROBE_MISSING = object()
@@ -375,7 +381,7 @@ def _quantize_weight_bounded(
         bits,
         row_tile_size,
     ):
-        tile = weight[row_start:row_end].to(device=work_device)
+        tile = tile_to_device(weight[row_start:row_end], work_device)
         if pre_rotation is not None:
             tile = pre_rotation.apply_to_weight(tile.to(torch.float32))
         if _triton_quantizes(tile.device):
@@ -407,7 +413,7 @@ def _quantize_weight_bounded(
         packed_end = packed_offset + packed_tile.numel()
         packed[packed_offset:packed_end].copy_(packed_tile.to(device=output_device))
         row_norms_output[row_start:row_end].copy_(
-            row_norms.to(device=output_device, dtype=torch.bfloat16)
+            cast_then_move(row_norms, output_device, torch.bfloat16)
         )
         packed_offset = packed_end
 
@@ -435,7 +441,7 @@ def _rotate_weight_bounded(
         8,
         row_tile_size,
     ):
-        tile = weight[row_start:row_end].to(device=work_device, dtype=torch.float32)
+        tile = tile_to_device(weight[row_start:row_end], work_device).to(torch.float32)
         if pre_rotation is not None:
             tile = pre_rotation.apply_to_weight(tile)
         rotated[row_start:row_end].copy_(
@@ -532,6 +538,34 @@ class OrbitQuantLinear(nn.Module):
     native or Triton kernels are available. The explicit ``dequant_bf16`` mode
     keeps the compatibility/debug reference path.
     """
+
+    # Modules pickled by OrbitQuant 0.19 and older have no such attribute of their own.
+    weight_quantizer = "lloyd_max"
+
+    @property
+    def _version(self) -> int:
+        """Stored by PyTorch in the metadata of a state dict. The tensors of the two weight formats
+        have the same names, shapes and types."""
+        return 2 if self.weight_quantizer == "stq" else 1
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args) -> None:
+        version = local_metadata.get("version")
+        if version is not None and version != self._version:
+            stored = "stq" if version == 2 else "lloyd_max"
+            error_msgs = args[-1]
+            error_msgs.append(
+                f"{prefix[:-1]} has {self.weight_quantizer} weights, the state dict {stored} "
+                f"weights: build the model with OrbitQuantConfig(weight_quantizer={stored!r})"
+            )
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)
+        self._bias_cache = None
+        self._int8_weight_cache = None
+        self.clear_dequantized_cache()
+
+    def __setstate__(self, state) -> None:
+        super().__setstate__(state)
+        # A copy must not run the weights of the original in a compiled graph.
+        self._compile_handle = _compile_registry_register(self)
 
     def __setattr__(self, name, value):
         super().__setattr__(name, value)
@@ -1323,11 +1357,12 @@ class OrbitQuantLinear(nn.Module):
             native_error = _native_packed_matmul_load_error()
             if native_error is None:
                 # Older GPUs run large packed products without tensor cores; the dense product
-                # of PyTorch is faster there.
+                # of PyTorch is faster there, if Triton decodes the weight on the GPU.
                 if (
                     not _has_low_precision_tensor_cores(x.device)
                     and _rows(x) > STQ_DIRECT_ROWS
                     and self._transient_dequant_allowed()
+                    and _triton_packed_matmul_import_error() is None
                 ):
                     return "dequant_transient"
                 return "native_packed_matmul"
@@ -2228,4 +2263,4 @@ class OrbitQuantLinear(nn.Module):
             dtype=rotated_x.dtype,
             remember=runtime_mode != "dequant_transient",
         )
-        return F.linear(rotated_x, weight, bias)
+        return dense_product(rotated_x, weight, bias)

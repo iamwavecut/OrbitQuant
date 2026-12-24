@@ -215,6 +215,10 @@ class OrbitQuantConfig(QuantizationConfigMixin):
             raise ValueError(
                 f"weight_quantizer must be one of {sorted(_SUPPORTED_WEIGHT_QUANTIZERS)}"
             )
+        if self.weight_bits not in STQ_BITS:
+            # STQ has no other widths. dataclasses.replace() also passes the choice of "auto" for
+            # the width before.
+            self.weight_quantizer = "lloyd_max"
         if self.weight_pack_dtype.lower() not in _SUPPORTED_WEIGHT_PACK_DTYPES:
             raise ValueError("weight_pack_dtype must be 'uint8'")
         if self.adaln_policy not in _SUPPORTED_ADALN_POLICIES:
@@ -315,8 +319,8 @@ class OrbitQuantConfig(QuantizationConfigMixin):
         if version > ARTIFACT_FORMAT_VERSION or unknown:
             detail = f"format {version}" + (f", unknown options {unknown}" if unknown else "")
             raise ValueError(
-                f"this OrbitQuant configuration needs a newer release ({detail}): "
-                "`pip install -U orbitquant`"
+                f"this release cannot read the OrbitQuant configuration ({detail}): a newer "
+                "release wrote it (`pip install -U orbitquant`), or an option is misspelt"
             )
         # Artifacts produced before codebook versioning used the legacy v1
         # centroids. Preserve their packed-index interpretation on load.

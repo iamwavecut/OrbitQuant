@@ -286,11 +286,6 @@ def _move_module_to_device(
     summary.module_device_transfer_count += 1
 
 
-def _work_device(module: torch.nn.Module, device: torch.device | None) -> torch.device | None:
-    # MPS has no FP64.
-    return None if module.weight.dtype == torch.float64 else device
-
-
 def quantize_linear_modules(
     model: torch.nn.Module,
     config: OrbitQuantConfig,
@@ -350,7 +345,7 @@ def quantize_linear_modules(
                 module,
                 config=module_config,
                 module_name=name,
-                quantization_device=_work_device(module, borrowed_device),
+                quantization_device=borrowed_device,
             )
             if synchronize_per_module:
                 _synchronize_if_needed(_first_tensor_device(replacement))
@@ -370,7 +365,7 @@ def quantize_linear_modules(
                 module,
                 config=config,
                 module_name=name,
-                quantization_device=_work_device(module, borrowed_device),
+                quantization_device=borrowed_device,
             )
             if synchronize_per_module:
                 _synchronize_if_needed(_first_tensor_device(replacement))

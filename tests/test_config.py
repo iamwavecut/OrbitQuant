@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -30,6 +31,13 @@ def test_the_weight_format_decides_the_format_version(weight_quantizer, version)
     written = OrbitQuantConfig(weight_quantizer=weight_quantizer).to_dict()
     assert written["artifact_format_version"] == version
     assert OrbitQuantConfig.from_dict(written).weight_quantizer == weight_quantizer
+
+
+def test_other_widths_have_no_stq_weights():
+    config = OrbitQuantConfig()
+    assert config.weight_quantizer == "stq"
+    assert replace(config, weight_bits=8).weight_quantizer == "lloyd_max"
+    assert OrbitQuantConfig(weight_bits=6, weight_quantizer="stq").weight_quantizer == "lloyd_max"
 
 
 @pytest.mark.parametrize(

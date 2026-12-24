@@ -36,8 +36,6 @@ scripts/run_cuda_kernel_checks.sh                          # CUDA host
 PYTHON_BIN="$(uv python find)" scripts/run_mps_kernel_checks.sh   # Apple Silicon
 ```
 
-The MPS gate requires bash >= 4; on macOS use `/opt/homebrew/bin/bash`.
-
 ## Native Kernels
 
 The sources live in `native-kernels/orbitquant-packed-matmul`. CMake builds two libraries from

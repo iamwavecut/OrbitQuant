@@ -27,6 +27,7 @@ weights back into the BF16 model so that later blocks are calibrated on rounded 
 from __future__ import annotations
 
 import contextlib
+import logging
 from dataclasses import dataclass
 
 import torch
@@ -37,7 +38,10 @@ from orbitquant.codebooks.stq import TILE, decode_stq, stq_row_fit
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.packing import pack_lowbit
 from orbitquant.rotations.rpbh import get_pre_rotation, get_rpbh_rotation
+from orbitquant.streaming import cast_then_move
 from orbitquant.trellis import encode_stq, uses_stq
+
+logger = logging.getLogger("orbitquant")
 
 __all__ = [
     "HessianCollector",
@@ -362,6 +366,12 @@ def round_groups(
         quantizers = {uses_stq(config, width, size, cols) for size in sizes}
         if len(quantizers) != 1:
             raise ValueError(f"group {group} mixes STQ and Lloyd-Max projections")
+        if not hessians.tokens[group[0]]:
+            logger.warning(
+                "GPTQ: no calibration input reached %s. It keeps its uncalibrated codes.",
+                ", ".join(group),
+            )
+            continue
         prepared.append((group, modules, sizes, width, sum(sizes), cols, quantizers.pop()))
     buckets: dict[tuple[int, int, int, bool], list] = {}
     for item in prepared:
@@ -464,8 +474,8 @@ def round_groups(
                             index = torch.tensor(outliers, device=part.device)
                             source = module.weight.detach().to(part.device, part.dtype)
                             part = part.index_copy(1, index, source.index_select(1, index))
-                        module.weight.data = part.to(
-                            device=module.weight.device, dtype=module.weight.dtype
+                        module.weight.data = cast_then_move(
+                            part, module.weight.device, module.weight.dtype
                         )
                 if release:
                     hessians.release(group[0])
@@ -503,7 +513,7 @@ def load_rounded_codes(model: nn.Module, codes: dict[str, RoundedCodes]) -> None
         if target.numel() != rounded.packed.numel():
             raise ValueError(f"{name}: packed size {rounded.packed.numel()} != {target.numel()}")
         target.data.copy_(rounded.packed.reshape(target.shape).to(target.device))
-        row_norms = rounded.row_norms.to(module.row_norms.device, torch.float32)
+        row_norms = rounded.row_norms.to(torch.float32).to(module.row_norms.device)
         module.row_norms.data.copy_((row_norms * module.output_gain).to(module.row_norms.dtype))
         module.clear_dequantized_cache()
 
@@ -531,4 +541,6 @@ def update_state_dict(
         if packed.numel() != rounded.packed.numel():
             raise ValueError(f"{name}: packed size {rounded.packed.numel()} != {packed.numel()}")
         state[packed_key] = rounded.packed.reshape(packed.shape).to("cpu")
-        state[norms_key] = rounded.row_norms.to("cpu", state[norms_key].dtype)
+        state[norms_key] = cast_then_move(
+            rounded.row_norms, torch.device("cpu"), state[norms_key].dtype
+        )

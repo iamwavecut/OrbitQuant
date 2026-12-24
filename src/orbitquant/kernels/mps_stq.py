@@ -75,10 +75,11 @@ kernel void orbitquant_stq_trace(
   }
 }
 
-// The binary16 sum of the two halves of a hash, times 4096: a codebook value.
+// The binary16 sum of the two halves of a hash, times 4096: a codebook value. The binary32 sum
+// is exact; Metal may flush the subnormal halves of a binary16 addition to zero.
 inline float orbitquant_stq_half_sum(uint hash) {
   const half2 halves = as_type<half2>(hash);
-  return float(halves.x + halves.y) * 4096.0f;
+  return float(half((float(halves.x) + float(halves.y)) * 4096.0f));
 }
 
 // Weights [out, in] of a tile matrix; thread = (lane, tile). A lane is eight slots of the stream:

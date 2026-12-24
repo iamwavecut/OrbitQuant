@@ -136,8 +136,10 @@ untested architectures as uniform W2: boundary and out-of-block projections
 use W4, separate interior Q/K projections remain W2, and other interior
 projections use W3. This policy is recorded through per-module bit widths in
 artifacts and applies consistently to post-load, prequantized, Transformers
-streaming, and Diffusers streaming paths. It does not alter the named
-paper-target policies unless explicitly enabled.
+streaming, and Diffusers streaming paths. The named paper-target policies keep
+a W2 interior unless it is explicitly enabled; their boundary blocks use W4.
+`recipe("w2a4", paper=True, target_policy="auto", lowbit_boundary_protection=0)`
+is the paper's uniform W2.
 
 | Model family | Quantized patterns | AdaLN/INT4 patterns | Default skips | Evidence |
 | --- | --- | --- | --- | --- |
@@ -210,7 +212,7 @@ metrics; they do not by themselves claim GenEval or VBench scores.
 | --- | --- | --- | --- |
 | CPU | Pass for native packed inference with the library of the platform wheels; reference fallback otherwise | `native-kernels/orbitquant-packed-matmul`, `src/orbitquant/kernels/dispatch.py`, `src/orbitquant/kernels/native_packed_matmul.py`, `src/orbitquant/functional.py`, `docs/kernel-audit.md` | Runtime ISA dispatch covers scalar, AVX2/FMA, AVX-512/BF16, and ARM64 NEON for exact packed activation, packed low-bit matmul, and packed INT4 group-64 AdaLN. Without the library, the CPU is the correctness reference baseline and keeps dense weights. |
 | CUDA/native/Triton | Pass for optimized W4A4 and packed fallback | `native-kernels/orbitquant-packed-matmul`, `src/orbitquant/kernels/native_packed_matmul.py`, `src/orbitquant/kernels/triton_cuda.py`, `tests/test_native_packed_matmul.py`, `tests/test_kernels.py`, `tests/test_orbit_linear.py`, `docs/kernel-audit.md` | The selected W4A4 path fuses norm/RPBH/FWHT/codebook assignment to INT8 surrogate activations, decodes bounded W4 chunks, uses CUTLASS INT8 matmul, and applies a fused epilogue. Direct packed CUDA MMA and generic Triton packed matmul remain fallbacks. Without the CUDA library `auto_fused` may decode a transient dense weight per forward; `ORBITQUANT_STRICT_PACKED=1` forbids it. |
-| MPS/Metal | Pass for native packed inference | `src/orbitquant/kernels/mps.py`, `src/orbitquant/kernels/dispatch.py`, `tests/test_kernels.py`, `tests/test_orbit_linear.py`, `docs/kernel-audit.md` | A fused Metal shader performs activation norm, RPBH/FWHT, codebook lookup, and rescale. The native shader performs packed matmul for generic leading dimensions, including short decode rows and partial matrix tiles, without full weight materialization. Offline weight and AdaLN quantization remain reference paths on MPS. |
+| MPS/Metal | Pass for native packed inference | `src/orbitquant/kernels/mps.py`, `src/orbitquant/kernels/dispatch.py`, `tests/test_kernels.py`, `tests/test_orbit_linear.py`, `docs/kernel-audit.md` | A fused Metal shader performs activation norm, RPBH/FWHT, codebook lookup, and rescale. The native shader performs packed matmul for generic leading dimensions, including short decode rows and partial matrix tiles, without full weight materialization. Offline Lloyd-Max weight and AdaLN quantization remain reference paths on MPS; the STQ search uses a Metal shader. |
 | ROCm | Experimental source candidate; supported-hardware proof pending | `src/orbitquant/kernels/triton_cuda.py`, `src/orbitquant/kernels/dispatch.py`, `docs/kernel-audit.md` | The exact Triton pipeline is reused on HIP, explicit-only, never selected by `auto_fused`, and reports `experimental_unverified`. Do not claim verified ROCm optimization without evidence on supported AMD hardware. |
 | XPU | Experimental source candidate; Intel hardware proof pending | `src/orbitquant/kernels/triton_cuda.py`, `src/orbitquant/kernels/dispatch.py`, `docs/kernel-audit.md` | The exact Triton pipeline is reused on `torch.xpu`, explicit-only, never selected by `auto_fused`, and reports `experimental_unverified`. Do not claim verified XPU optimization without evidence on real Intel GPU hardware. |
 
@@ -251,12 +253,13 @@ from compact summaries are rejected by the HF artifact audit.
 Full metric runs are required only before saying that an artifact reproduces
 the paper's GenEval or VBench numbers.
 
-Subset runs from 2026-10-29 (not full-benchmark reproductions):
+Subset runs from 2026-10-29 (not full-benchmark reproductions). Their defaults
+use Lloyd-Max weights; the present default is STQ:
 
 - FLUX.1-dev, GenEval subset of 96 prompts (16 per task) x 2 seeds, official
   evaluator: BF16 0.615, W4A4 0.641 (paired difference +0.026, 95% interval
-  -0.020 to +0.074). The default W4A4 equals the paper W4A4 on FLUX because
-  every block is at least 1024.
+  -0.020 to +0.074). With Lloyd-Max weights the default W4A4 equals the paper
+  W4A4 on FLUX because every block is at least 1024.
 - CogVideoX-2B, 12 VBench prompts, eight custom-input dimensions: paper W4A6
   and default W4A6 (`rotation_rounds="auto"` adds a round at `d = 1920`)
   differ by less than the pair-to-pair spread on every dimension and on frame
@@ -276,7 +279,7 @@ not silently substitute a different quantization method.
 | Explicit `dequant_bf16` runtime uses dequantized BF16 matmul. | Accepted reference path | It is kept for compatibility and debugging. Do not claim it as low-bit fused inference. |
 | Zero weight rows use an epsilon guard for direction quantization. | Accepted implementation guard | The paper defines weight directions as `w' / ||w'||` for nonzero rows. The implementation divides by `max(||w'||, ε)` only when choosing codebook indices, stores the raw BF16 row norm, and dequantizes zero rows back to exactly zero. |
 | The optimized CUDA W4A4 path evaluates an INT8 surrogate of each Lloyd-Max codebook. | Documented runtime deviation | Packed nearest-centroid indices, row norms, token norms, and the artifact remain unchanged. The surrogate adds 0.21-0.28% codebook relative RMSE for the measured FLUX.2 dimensions. `dequant_bf16` evaluates the stored Lloyd-Max centroids directly and is the exact methodology reference. |
-| Universal W2 defaults to mixed W2/W3/W4 module widths. | Accepted quality guard outside named paper policies | A 34-block Ideogram V4 Instant validation used W2 for 52 separate interior Q/K projections, W3 for 130 other interior projections, and W4 for 59 boundary/out-of-block projections. Ten paired 1024x1024 outputs with fixed prompts and seeds were stable. The artifact manifest records every override; named paper policies remain paper-aligned by default. |
+| Universal W2 defaults to mixed W2/W3/W4 module widths. | Accepted quality guard outside named paper policies | A 34-block Ideogram V4 Instant validation used W2 for 52 separate interior Q/K projections, W3 for 130 other interior projections, and W4 for 59 boundary/out-of-block projections. Ten paired 1024x1024 outputs with fixed prompts and seeds were stable. The artifact manifest records every override; named paper policies change only their boundary blocks by default. |
 | Full-model speedup is configuration-specific. | Accepted claim boundary | FLUX.2 Klein 9B on L40S reached practical SDNQ hot-generation parity with lower memory. That result does not establish universal speedup for other models, shapes, GPUs, or offload policies. |
 | The paper's block-size enumeration omits `h=256`, although its stated largest-power-of-two-divisor rule gives `h=256` for Z-Image `d=3840` and Wan `d=8960` projections. | Paper inconsistency | The implementation follows the formal rule. The selected target dimensions produce `h` in `{256, 512, 1024, 2048, 4096}`. |
 | Published checkpoints use converged Lloyd-Max codebook version 2 and `activation_eps=1e-10`. | Pass | All 14 canonical FLUX.2 4B, FLUX.1-schnell, Z-Image-Turbo, and Wan2.1 manifests expose these values. The FLUX.2 Klein 9B comparison checkpoint records them in both quantized component configs. Legacy version 1 artifacts remain loadable but are no longer the published release checkpoints. |

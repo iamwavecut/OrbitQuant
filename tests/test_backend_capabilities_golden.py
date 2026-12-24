@@ -165,10 +165,10 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'device_types': ['cpu'],
                 'implementation': 'torch_reference',
                 'package_format': 'torch_reference',
-                'notes': 'Activation quantization uses the reference PyTorch CPU path. The main '
-                         'linear matmul uses the reference PyTorch CPU path. AdaLN uses the '
-                         'explicit BF16 dequantization path. STQ weights decode to a dense '
-                         'floating-point matrix in every forward.'},
+                'notes': 'Activation quantization uses the reference PyTorch CPU path. The '
+                         'main linear matmul uses the reference PyTorch CPU path. AdaLN uses '
+                         'the explicit BF16 dequantization path. Layers keep a dense copy of '
+                         'STQ weights.'},
         "mps": {'available': False,
                 'claim_status': 'reference_only',
                 'optimized': False,
@@ -277,10 +277,10 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'package_format': 'torch_stable_abi_library',
                 'notes': 'The native exact activation pipeline performs FP32 token norm, '
                          'RPBH/FWHT, codebook assignment, and rescale. Native exact packed '
-                         'matmul consumes low-bit weights without a full floating-point cache. '
-                         'Native packed INT4 AdaLN matmul consumes group-64 weights without a '
-                         'full floating-point cache. STQ weights decode to a dense '
-                         'floating-point matrix in every forward.'},
+                         'matmul consumes low-bit weights without a full floating-point '
+                         'cache. Native packed INT4 AdaLN matmul consumes group-64 weights '
+                         'without a full floating-point cache. STQ weights multiply directly '
+                         'up to 8 rows and decode in bands of outputs above.'},
         "mps": {'available': False,
                 'claim_status': 'reference_only',
                 'optimized': False,
@@ -390,8 +390,7 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'notes': 'The native exact activation pipeline performs FP32 token norm, '
                          'RPBH/FWHT, codebook assignment, and rescale. The main linear matmul '
                          'uses the reference PyTorch CPU path. AdaLN uses the explicit BF16 '
-                         'dequantization path. STQ weights decode to a dense floating-point '
-                         'matrix in every forward.'},
+                         'dequantization path. Layers keep a dense copy of STQ weights.'},
         "mps": {'available': False,
                 'claim_status': 'reference_only',
                 'optimized': False,
@@ -498,11 +497,10 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'device_types': ['cpu'],
                 'implementation': 'torch_reference+native_packed_adaln_int4',
                 'package_format': 'torch_stable_abi_library',
-                'notes': 'Activation quantization uses the reference PyTorch CPU path. The main '
-                         'linear matmul uses the reference PyTorch CPU path. Native packed INT4 '
-                         'AdaLN matmul consumes group-64 weights without a full floating-point '
-                         'cache. STQ weights decode to a dense floating-point matrix in every '
-                         'forward.'},
+                'notes': 'Activation quantization uses the reference PyTorch CPU path. The '
+                         'main linear matmul uses the reference PyTorch CPU path. Native '
+                         'packed INT4 AdaLN matmul consumes group-64 weights without a full '
+                         'floating-point cache. Layers keep a dense copy of STQ weights.'},
         "mps": {'available': False,
                 'claim_status': 'reference_only',
                 'optimized': False,
@@ -609,10 +607,10 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'device_types': ['cpu'],
                 'implementation': 'torch_reference',
                 'package_format': 'torch_reference',
-                'notes': 'Activation quantization uses the reference PyTorch CPU path. The main '
-                         'linear matmul uses the reference PyTorch CPU path. AdaLN uses the '
-                         'explicit BF16 dequantization path. STQ weights decode to a dense '
-                         'floating-point matrix in every forward.'},
+                'notes': 'Activation quantization uses the reference PyTorch CPU path. The '
+                         'main linear matmul uses the reference PyTorch CPU path. AdaLN uses '
+                         'the explicit BF16 dequantization path. Layers keep a dense copy of '
+                         'STQ weights.'},
         "mps": {'available': True,
                 'claim_status': 'partial_optimized',
                 'optimized': True,
@@ -720,10 +718,10 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'device_types': ['cpu'],
                 'implementation': 'torch_reference',
                 'package_format': 'torch_reference',
-                'notes': 'Activation quantization uses the reference PyTorch CPU path. The main '
-                         'linear matmul uses the reference PyTorch CPU path. AdaLN uses the '
-                         'explicit BF16 dequantization path. STQ weights decode to a dense '
-                         'floating-point matrix in every forward.'},
+                'notes': 'Activation quantization uses the reference PyTorch CPU path. The '
+                         'main linear matmul uses the reference PyTorch CPU path. AdaLN uses '
+                         'the explicit BF16 dequantization path. Layers keep a dense copy of '
+                         'STQ weights.'},
         "mps": {'available': True,
                 'claim_status': 'partial_optimized',
                 'optimized': True,
@@ -831,10 +829,10 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'device_types': ['cpu'],
                 'implementation': 'torch_reference',
                 'package_format': 'torch_reference',
-                'notes': 'Activation quantization uses the reference PyTorch CPU path. The main '
-                         'linear matmul uses the reference PyTorch CPU path. AdaLN uses the '
-                         'explicit BF16 dequantization path. STQ weights decode to a dense '
-                         'floating-point matrix in every forward.'},
+                'notes': 'Activation quantization uses the reference PyTorch CPU path. The '
+                         'main linear matmul uses the reference PyTorch CPU path. AdaLN uses '
+                         'the explicit BF16 dequantization path. Layers keep a dense copy of '
+                         'STQ weights.'},
         "mps": {'available': False,
                 'claim_status': 'reference_only',
                 'optimized': False,
@@ -941,10 +939,10 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'device_types': ['cpu'],
                 'implementation': 'torch_reference',
                 'package_format': 'torch_reference',
-                'notes': 'Activation quantization uses the reference PyTorch CPU path. The main '
-                         'linear matmul uses the reference PyTorch CPU path. AdaLN uses the '
-                         'explicit BF16 dequantization path. STQ weights decode to a dense '
-                         'floating-point matrix in every forward.'},
+                'notes': 'Activation quantization uses the reference PyTorch CPU path. The '
+                         'main linear matmul uses the reference PyTorch CPU path. AdaLN uses '
+                         'the explicit BF16 dequantization path. Layers keep a dense copy of '
+                         'STQ weights.'},
         "mps": {'available': False,
                 'claim_status': 'reference_only',
                 'optimized': False,
@@ -1051,10 +1049,10 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'device_types': ['cpu'],
                 'implementation': 'torch_reference',
                 'package_format': 'torch_reference',
-                'notes': 'Activation quantization uses the reference PyTorch CPU path. The main '
-                         'linear matmul uses the reference PyTorch CPU path. AdaLN uses the '
-                         'explicit BF16 dequantization path. STQ weights decode to a dense '
-                         'floating-point matrix in every forward.'},
+                'notes': 'Activation quantization uses the reference PyTorch CPU path. The '
+                         'main linear matmul uses the reference PyTorch CPU path. AdaLN uses '
+                         'the explicit BF16 dequantization path. Layers keep a dense copy of '
+                         'STQ weights.'},
         "mps": {'available': False,
                 'claim_status': 'reference_only',
                 'optimized': False,
@@ -1165,7 +1163,7 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                          'exact packed matmul consumes low-bit weights without a full '
                          'floating-point cache. Native packed INT4 AdaLN matmul consumes '
                          'group-64 weights without a full floating-point cache. STQ weights '
-                         'decode to a dense floating-point matrix in every forward.'},
+                         'multiply directly up to 8 rows and decode in bands of outputs above.'},
         "mps": {'available': True,
                 'claim_status': 'partial_optimized',
                 'optimized': True,

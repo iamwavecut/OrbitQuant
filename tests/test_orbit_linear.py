@@ -666,9 +666,17 @@ def test_orbit_linear_auto_fused_cuda_prefers_native_then_triton(monkeypatch):
     )
 
     assert quantized._resolve_auto_fused_runtime(fake_cuda_input) == "native_packed_matmul"
-    # The packed products of many rows need the tensor cores of compute capability 8.0.
+    # The packed products of many rows need the tensor cores of compute capability 8.0. Only
+    # Triton decodes the weight of an older GPU without the host.
     capability[0] = (7, 5)
+    triton_error = [None]
+    monkeypatch.setattr(
+        layers_module, "_triton_packed_matmul_import_error", lambda: triton_error[0]
+    )
     assert quantized._resolve_auto_fused_runtime(fake_cuda_input) == "dequant_transient"
+    triton_error[0] = ImportError("no Triton")
+    assert quantized._resolve_auto_fused_runtime(fake_cuda_input) == "native_packed_matmul"
+    triton_error[0] = None
     fake_cuda_input.shape, fake_cuda_input.numel = (8, 16), lambda: 8 * 16
     assert quantized._resolve_auto_fused_runtime(fake_cuda_input) == "native_packed_matmul"
 
