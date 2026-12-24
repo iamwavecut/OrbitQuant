@@ -88,9 +88,12 @@ if(ORBITQUANT_CUDA)
   # The static runtime keeps the library independent of PyTorch's CUDA version.
   set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
   orbitquant_library(orbitquant_cuda
-    torch-ext/torch_binding.cpp orbitquant_packed_matmul_cuda/packed_matmul.cu)
+    torch-ext/torch_binding.cpp
+    orbitquant_packed_matmul_cuda/packed_matmul.cu
+    orbitquant_packed_matmul_cuda/stq_matmul.cu
+    orbitquant_stq/src/stq.cpp)
   target_include_directories(orbitquant_cuda PRIVATE
-    torch-ext ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    torch-ext orbitquant_stq/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
   # USE_CUDA opens the CUDA part of the stable headers.
   target_compile_definitions(orbitquant_cuda PRIVATE CUDA_KERNEL USE_CUDA)
   find_library(torch_cuda_library torch_cuda PATHS ${ORBITQUANT_TORCH_DIR}/lib NO_DEFAULT_PATH)

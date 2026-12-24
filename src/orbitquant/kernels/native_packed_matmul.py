@@ -139,10 +139,12 @@ def matmul_packed_adaln_int4_with_native_cpu_kernel(
     )
 
 
-def native_stq_available() -> bool:
-    """Whether the native CPU kernels have the codec of STQ tiles."""
+def native_stq_available(device_type: str = "cpu") -> bool:
+    """Whether the native kernels decode STQ tiles on the device type (the CPU ones also encode)."""
+    if device_type == "cuda":
+        return native_cuda_operation_available("stq_decode")
     supports_cpu_stq = getattr(_find_kernel("cpu"), "supports_cpu_stq", None)
-    return callable(supports_cpu_stq) and bool(supports_cpu_stq())
+    return device_type == "cpu" and callable(supports_cpu_stq) and bool(supports_cpu_stq())
 
 
 def encode_stq_with_native_kernel(weight: torch.Tensor, *, bits: int) -> torch.Tensor:
@@ -160,9 +162,11 @@ def decode_stq_with_native_kernel(
     in_features: int,
     dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Packed STQ tiles -> ``[out, in]`` weights, each row times its scale."""
-    kernel = load_native_packed_matmul_kernel("cpu")
-    return kernel.stq_decode_cpu(
+    """Packed STQ tiles on the CPU or a CUDA device -> ``[out, in]`` weights, each row times its
+    scale."""
+    kernel = load_native_packed_matmul_kernel(packed.device.type)
+    decode = kernel.stq_decode if packed.is_cuda else kernel.stq_decode_cpu
+    return decode(
         packed.contiguous(), row_scales.contiguous(), out_features, in_features, bits, dtype
     )
 
@@ -170,6 +174,38 @@ def decode_stq_with_native_kernel(
 def native_cuda_operation_available(name: str) -> bool:
     kernel = _find_kernel("cuda")
     return callable(getattr(kernel, name, None))
+
+
+# Up to this many rows the product that reads STQ tiles directly beats decoding the whole weight.
+STQ_DIRECT_ROWS = 8
+
+
+def native_stq_rows_available(rows: int) -> bool:
+    """Whether the CUDA library multiplies this many rows of activations by STQ tiles."""
+    return 0 < rows <= STQ_DIRECT_ROWS and native_cuda_operation_available("matmul_stq_rows")
+
+
+def matmul_stq_rows_with_native_kernel(
+    codes: torch.Tensor,
+    token_scales: torch.Tensor,
+    packed: torch.Tensor,
+    row_scales: torch.Tensor,
+    *,
+    bits: int,
+    scale: float,
+    bias: torch.Tensor | None = None,
+    output_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    return load_native_packed_matmul_kernel("cuda").matmul_stq_rows(
+        codes,
+        token_scales,
+        packed,
+        row_scales,
+        bits=bits,
+        scale=scale,
+        bias=bias,
+        output_dtype=output_dtype,
+    )
 
 
 def native_packed_w4a4_available() -> bool:

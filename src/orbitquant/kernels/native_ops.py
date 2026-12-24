@@ -105,6 +105,27 @@ def stq_decode_cpu(
     return out
 
 
+def _tile_words(packed: torch.Tensor) -> torch.Tensor:
+    """Tiles where the CUDA kernels can read them as 32-bit words."""
+    flat = packed.reshape(-1).contiguous()
+    return flat.clone() if flat.data_ptr() % 4 else flat
+
+
+def stq_decode(
+    packed: torch.Tensor,
+    row_scales: torch.Tensor,
+    out_features: int,
+    in_features: int,
+    bits: int,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """:func:`stq_decode_cpu` on a CUDA device."""
+    out = torch.empty((out_features, in_features), dtype=dtype, device=packed.device)
+    scales = row_scales.to(torch.float32).contiguous()
+    _ops("cuda").stq_decode(out, _tile_words(packed), scales, bits)
+    return out
+
+
 def quantize_activations_cpu(
     x: torch.Tensor,
     permutation: torch.Tensor,
@@ -554,3 +575,36 @@ def matmul_int8_rows(
         bias is not None,
     )
     return out.reshape(*original_shape[:-1], n)
+
+
+def matmul_stq_rows(
+    x_int8: torch.Tensor,
+    x_scales: torch.Tensor,
+    packed: torch.Tensor,
+    row_scales: torch.Tensor,
+    *,
+    bits: int,
+    scale: float,
+    bias: torch.Tensor | None = None,
+    output_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """INT8 activations ``[rows, in]`` (1 to 8 rows) by STQ tiles of ``[out, in]`` weights.
+
+    Bit for bit what ``matmul_int8_scaled_with_triton`` makes of the decoded INT8 weight.
+    """
+    outputs = row_scales.numel()
+    out = torch.empty((len(x_int8), outputs), device=x_int8.device, dtype=output_dtype)
+    if row_scales.dtype != torch.bfloat16:
+        row_scales = row_scales.to(torch.float32)
+    _ops("cuda").matmul_stq_rows(
+        out,
+        x_int8.contiguous(),
+        x_scales.to(torch.float32).contiguous().reshape(-1),
+        _tile_words(packed),
+        row_scales.contiguous().reshape(-1),
+        out if bias is None else bias.to(output_dtype).contiguous(),
+        bias is not None,
+        scale,
+        bits,
+    )
+    return out

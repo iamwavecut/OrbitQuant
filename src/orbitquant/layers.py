@@ -24,7 +24,9 @@ from orbitquant.kernels import (
 )
 from orbitquant.kernels.native_packed_matmul import (
     decode_stq_with_native_kernel,
+    matmul_stq_rows_with_native_kernel,
     native_stq_available,
+    native_stq_rows_available,
 )
 from orbitquant.linear_adapters import canonical_linear_weight, linear_module_spec
 from orbitquant.packing import pack_lowbit, unpack_lowbit
@@ -33,6 +35,7 @@ from orbitquant.streaming import accelerate_hook_offloads, iter_aligned_row_tile
 from orbitquant.trellis import encode_stq, uses_stq
 
 _PACKED_MATMUL_PROBE_MISSING = object()
+_STQ_DECODE_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 # Measured crossover on RTX 4090-class hardware: below this row count the
 # per-forward INT8 weight decode dominates torch._int_mm, so the fused Triton
@@ -1390,13 +1393,13 @@ class OrbitQuantLinear(nn.Module):
         if device.type == "mps":
             from orbitquant.kernels.mps import mps_metal_available
 
-            if mps_metal_available() and dtype in (torch.float32, torch.float16, torch.bfloat16):
+            if mps_metal_available() and dtype in _STQ_DECODE_DTYPES:
                 from orbitquant.kernels.mps_stq import decode_stq_with_mps
 
                 return decode_stq_with_mps(
                     packed, scales, bits=self.weight_bits, dtype=dtype, **shape
                 )
-        if device.type == "cpu" and native_stq_available():
+        if native_stq_available(device.type) and dtype in _STQ_DECODE_DTYPES:
             return decode_stq_with_native_kernel(
                 packed, scales, bits=self.weight_bits, dtype=dtype, **shape
             )
@@ -1443,22 +1446,37 @@ class OrbitQuantLinear(nn.Module):
             "triton_cuda_absmax_int8" if absmax else "triton_cuda_int8_surrogate"
         )
         self.last_native_int8_activation_enabled = True
+        packed, row_scales = self.packed_weight_indices.to(x.device), self.row_norms.to(x.device)
+        weight_scale = get_stq_codebook(self.weight_bits).int8_scale * self.in_features**-0.5
+        scale = quantizer.scale * weight_scale
+        bias = self._bias_for(x.device, x.dtype)
         weight = self._int8_weight_for(x.device)
+        if weight is None and native_stq_rows_available(len(rows)):
+            output = matmul_stq_rows_with_native_kernel(
+                codes,
+                token_scales,
+                packed,
+                row_scales,
+                bits=self.weight_bits,
+                scale=scale,
+                bias=bias,
+                output_dtype=x.dtype,
+            )
+            return output.reshape(*x.shape[:-1], self.out_features)
         if weight is None:
             weight = decode_stq_to_int8_with_triton(
-                self.packed_weight_indices.to(x.device),
+                packed,
                 bits=self.weight_bits,
                 out_features=self.out_features,
                 in_features=self.in_features,
             )
-        weight_scale = get_stq_codebook(self.weight_bits).int8_scale * self.in_features**-0.5
         output = matmul_int8_scaled_with_triton(
             codes,
             weight,
             token_scales,
-            self.row_norms.to(x.device),
-            alpha=quantizer.scale * weight_scale,
-            bias=self._bias_for(x.device, torch.bfloat16),
+            row_scales,
+            alpha=scale,
+            bias=bias,
             output_dtype=x.dtype,
         )
         return output.reshape(*x.shape[:-1], self.out_features)

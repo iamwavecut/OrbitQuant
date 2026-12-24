@@ -54,6 +54,10 @@ STABLE_TORCH_LIBRARY(orbitquant_cuda, ops) {
   ops.def(
       "matmul_int8_rows(Tensor! out, Tensor x, Tensor x_scales, Tensor w, Tensor w_scales, "
       "Tensor bias, bool has_bias) -> ()");
+  ops.def(
+      "matmul_stq_rows(Tensor! out, Tensor x, Tensor x_scales, Tensor packed, "
+      "Tensor row_scales, Tensor bias, bool has_bias, float scale, int bits) -> ()");
+  ops.def("stq_decode(Tensor! out, Tensor packed, Tensor row_scales, int bits) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(orbitquant_cuda, CUDA, ops) {
@@ -63,5 +67,7 @@ STABLE_TORCH_LIBRARY_IMPL(orbitquant_cuda, CUDA, ops) {
   ops.impl("quantize_activations_int8", TORCH_BOX(&quantize_activations_int8));
   ops.impl("quantize_rows_int8", TORCH_BOX(&quantize_rows_int8));
   ops.impl("matmul_int8_rows", TORCH_BOX(&matmul_int8_rows));
+  ops.impl("matmul_stq_rows", TORCH_BOX(&matmul_stq_rows));
+  ops.impl("stq_decode", TORCH_BOX(&stq_decode));
 }
 #endif

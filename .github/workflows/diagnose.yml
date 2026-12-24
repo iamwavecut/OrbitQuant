@@ -1,0 +1,31 @@
+# Temporary: which PyTorch BF16 products crash on Windows runners.
+name: Diagnose
+on:
+  push:
+    branches: [dev/nostalgic-robinson-d6c619]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4, 5]
+    steps:
+      - uses: astral-sh/setup-uv@v8.3.0
+      - shell: bash
+        run: |
+          powershell -Command "(Get-CimInstance Win32_Processor).Name"
+          cat > probe.py <<'PY'
+          import subprocess, sys, torch
+          print(torch.__version__, torch.backends.cpu.get_cpu_capability())
+          one = "import sys, torch; r, i, o = map(int, sys.argv[1:]); f = torch.nn.functional.linear; x, w, b = (torch.randn(*s).bfloat16() for s in ((r, i), (o, i), (o,))); f(x, w, b)"
+          for i, o in ((32, 32), (37, 29), (64, 64), (128, 256)):
+              for r in (1, 2, 3, 8, 9, 15, 64):
+                  code = subprocess.run([sys.executable, "-c", one, str(r), str(i), str(o)]).returncode
+                  print(f"rows {r} in {i} out {o}: exit code {code & 0xffffffff:#x}", flush=True)
+          PY
+          for torch in "torch==2.10.0" "torch==2.12.1" torch; do
+            uv run --no-project --python 3.12 --with "$torch" --with numpy --index https://download.pytorch.org/whl/cpu python probe.py || true
+          done

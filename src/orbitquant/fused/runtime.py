@@ -23,6 +23,10 @@ from orbitquant.codebooks import get_codebook
 from orbitquant.fused.groups import Bf16Group, Int8Group, PackedGroup
 from orbitquant.kernels import triton_activation as act
 from orbitquant.kernels import triton_int8_gemm as gemm
+from orbitquant.kernels.native_packed_matmul import (
+    matmul_stq_rows_with_native_kernel,
+    native_stq_rows_available,
+)
 from orbitquant.kernels.triton_attention import int8_attention_with_triton
 from orbitquant.rotations import get_pre_rotation, get_rpbh_rotation
 
@@ -187,6 +191,23 @@ class FusedRuntime:
         )
         if isinstance(group, PackedGroup):
             codes, norms = source.codes(group.activation_bits)
+            bits = group.weight_bits
+            if (
+                epilogue == gemm.EPILOGUE_PLAIN
+                and out is None
+                and bits is not None
+                and group.stores_stq(bits)
+                and native_stq_rows_available(len(codes))
+            ):
+                return matmul_stq_rows_with_native_kernel(
+                    codes,
+                    norms,
+                    group.packed,
+                    group.row_scales(),
+                    bits=bits,
+                    scale=group.alpha,
+                    bias=bias,
+                )
             return gemm.matmul_int8_scaled_with_triton(
                 codes, self._decode(group), norms, group.row_scales(), alpha=group.alpha, **common
             )

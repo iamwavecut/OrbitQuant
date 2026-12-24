@@ -31,6 +31,16 @@ def _pack(values: torch.Tensor, bits: int) -> torch.Tensor:
     return packed
 
 
+def _bf16_weight_reference(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor:
+    """The FP32 product with a BF16 weight. PyTorch's own BF16 product is not used: the one of
+    PyTorch 2.16 stops with an illegal instruction on some CPUs under Windows."""
+    weight = weight.to(torch.bfloat16).float()
+    product = torch.nn.functional.linear(x.float(), weight, None if bias is None else bias.float())
+    return product.to(torch.bfloat16)
+
+
 def _device() -> str:
     if supports_device("cuda") and torch.cuda.is_available():
         return "cuda"
@@ -318,7 +328,7 @@ def test_matmul_packed_adaln_cpu_matches_independent_bf16_reference(
     weight = (signed * scales.float()[..., None]).reshape(out_features, padded_in_features)[
         :, :in_features
     ]
-    expected = torch.nn.functional.linear(x, weight.to(torch.bfloat16), bias)
+    expected = _bf16_weight_reference(x, weight, bias)
     actual = matmul_packed_adaln_int4_cpu(
         x,
         packed,
@@ -440,11 +450,7 @@ def test_matmul_packed_weight_short_sequence_matches_reference(
 
     expected_weight = row_norms.cpu()[:, None] * centroids.cpu()[indices.long()]
     if device == "cpu":
-        expected = torch.nn.functional.linear(
-            x.cpu(),
-            expected_weight.to(torch.bfloat16),
-            bias.cpu(),
-        ).float()
+        expected = _bf16_weight_reference(x, expected_weight, bias).float()
     else:
         expected = torch.nn.functional.linear(x.float().cpu(), expected_weight, bias.float().cpu())
     actual = matmul_packed_weight(

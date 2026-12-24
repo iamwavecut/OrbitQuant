@@ -104,4 +104,21 @@ void matmul_int8_rows(
     OrbitQuantTensor const &w_scales,
     OrbitQuantTensor const &bias,
     bool has_bias);
+
+void matmul_stq_rows(
+    OrbitQuantTensor &out,
+    OrbitQuantTensor const &x,
+    OrbitQuantTensor const &x_scales,
+    OrbitQuantTensor const &packed,
+    OrbitQuantTensor const &row_scales,
+    OrbitQuantTensor const &bias,
+    bool has_bias,
+    double scale,
+    int64_t bits);
+
+void stq_decode(
+    OrbitQuantTensor &out,
+    OrbitQuantTensor const &packed,
+    OrbitQuantTensor const &row_scales,
+    int64_t bits);
 #endif
