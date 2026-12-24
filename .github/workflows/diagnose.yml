@@ -1,27 +1,19 @@
-# Temporary: which PyTorch BF16 products crash on Windows runners.
+# Temporary: does a oneDNN limit avoid the crash of PyTorch's BF16 product on Windows runners.
 name: Diagnose
 on:
   push:
     branches: [dev/nostalgic-robinson-d6c619]
 permissions:
   contents: read
-  actions: read
 jobs:
   windows:
     runs-on: windows-2025
     strategy:
       fail-fast: false
       matrix:
-        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     steps:
-      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v8.3.0
-      - uses: actions/download-artifact@v8
-        with:
-          name: distribution-windows-x86_64
-          path: dist
-          run-id: 51550500359
-          github-token: ${{ github.token }}
       - shell: bash {0}
         run: |
           cpu="$(powershell -Command "(Get-CimInstance Win32_Processor).Name")"
@@ -29,21 +21,12 @@ jobs:
           [[ "$cpu" == *AMD* ]] && exit 0
           export UV_PYTHON="$RUNNER_TEMP/v"
           uv venv --python 3.12 "$UV_PYTHON"
-          python="$UV_PYTHON/Scripts/python"
           uv pip install torch --index-url https://download.pytorch.org/whl/cu132
-          uv pip install numpy dist/*.whl pytest psutil
-          cat > "$RUNNER_TEMP/probe.py" <<'PY'
-          import subprocess, sys, torch
-          print(torch.__version__, torch.backends.cpu.get_cpu_capability(), torch.__config__.show().replace("\n", " ")[:600])
-          one = "import sys, torch; r, i, o = map(int, sys.argv[1:]); f = torch.nn.functional.linear; x, w, b = (torch.randn(*s).bfloat16() for s in ((r, i), (o, i), (o,))); f(x, w, b)"
-          for i, o in ((32, 32), (37, 29), (64, 64), (128, 256)):
-              for r in (1, 2, 3, 8, 9, 15, 64):
-                  code = subprocess.run([sys.executable, "-c", one, str(r), str(i), str(o)]).returncode
-                  print(f"PURE rows {r} in {i} out {o}: exit code {code & 0xffffffff:#x}", flush=True)
-          PY
-          cd "$RUNNER_TEMP"
-          "$python" probe.py
-          "$python" -X faulthandler -c "import torch; torch.nn.functional.linear(torch.randn(1, 32).bfloat16(), torch.randn(32, 32).bfloat16())"; echo "ONE exit $?"
-          git -C "$GITHUB_WORKSPACE" show 743246a:native-kernels/orbitquant-packed-matmul/tests/test_packed_matmul.py > test_old.py || curl -fsSL -o test_old.py https://raw.githubusercontent.com/$GITHUB_REPOSITORY/743246a/native-kernels/orbitquant-packed-matmul/tests/test_packed_matmul.py
-          "$python" -m pytest -q -p no:cacheprovider test_old.py -k short_sequence 2>&1 | head -20
-          echo "TEST exit ${PIPESTATUS[0]}"
+          uv pip install numpy
+          for isa in DEFAULT AVX512_CORE_AMX AVX512_CORE_FP16 AVX512_CORE_BF16 AVX512_CORE; do
+            [[ $isa == DEFAULT ]] || export ONEDNN_MAX_CPU_ISA=$isa
+            for size in 32 37 64 128; do
+              "$UV_PYTHON/Scripts/python" -c "import torch; torch.nn.functional.linear(torch.randn(8, $size).bfloat16(), torch.randn(29, $size).bfloat16())" 2>&1 | tail -1
+              echo "ISA $isa size $size exit ${PIPESTATUS[0]}"
+            done
+          done

@@ -148,7 +148,7 @@ jobs:
           .venv\Scripts\Activate.ps1
           cmake -G "NMake Makefiles" -S native-kernels/orbitquant-packed-matmul `
             -B "$env:RUNNER_TEMP\native" -DORBITQUANT_CUDA=ON
-          cmake --build "$env:RUNNER_TEMP\native" -- /K  # report the errors of every file
+          cmake --build "$env:RUNNER_TEMP\native"
           cmake --install "$env:RUNNER_TEMP\native" --prefix $env:ORBITQUANT_WHEEL_LIBRARIES
           python -m build --wheel
 
@@ -202,6 +202,8 @@ jobs:
             uv pip install "torch${{ matrix.torch }}" --index-url \
               "https://download.pytorch.org/whl/${{ matrix.torch && 'cu128' || 'cu132' }}"
             python="$UV_PYTHON/Scripts/python"
+            # PyTorch 2.16 crashes in its own BF16 products on some runners whose CPU has AMX.
+            export ONEDNN_MAX_CPU_ISA=AVX512_CORE
           elif [[ "${{ matrix.wheel }}${{ matrix.torch }}" == "linux-aarch64==2.10.0" ]]; then
             # PyPI has only a CPU build of this release for ARM.
             uv pip install "torch==2.10.0" --index-url https://download.pytorch.org/whl/cu128
