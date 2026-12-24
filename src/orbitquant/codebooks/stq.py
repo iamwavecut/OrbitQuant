@@ -101,9 +101,9 @@ def get_stq_codebook(bits: int) -> STQCodebook:
 @cache
 def tile_slot_positions() -> torch.Tensor:
     """Position ``16 * output + input`` inside a tile of each of its 256 stream slots."""
-    slot = torch.arange(TILE_VALUES)
+    slot = torch.arange(TILE_VALUES, device="cpu")
     lane, j = slot // 8, slot % 8
-    inputs = 2 * (lane % 4) + torch.tensor([0, 1, 8, 9])[j % 4]
+    inputs = 2 * (lane % 4) + torch.tensor([0, 1, 8, 9], device="cpu")[j % 4]
     outputs = lane // 4 + 8 * (j // 4)
     return TILE * outputs + inputs
 

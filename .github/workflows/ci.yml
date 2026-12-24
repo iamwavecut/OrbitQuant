@@ -5,6 +5,11 @@ on:
     branches: ["main"]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  # A new push replaces the run of the previous one; every commit of main is checked.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   cpu-tests:
     name: CPU tests

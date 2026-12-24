@@ -86,7 +86,7 @@ def stq_encode_cpu(weight: torch.Tensor, bits: int) -> torch.Tensor:
     """Unit-variance float32 ``[out, in]`` weights -> packed STQ tiles."""
     if bits not in (2, 3, 4) or weight.ndim != 2 or any(size % 16 for size in weight.shape):
         raise ValueError("STQ takes 2 to 4 bits and dimensions divisible by 16")
-    packed = torch.empty(weight.numel() * bits // 8, dtype=torch.uint8)
+    packed = torch.empty(weight.numel() * bits // 8, dtype=torch.uint8, device="cpu")
     _ops("cpu").stq_encode_cpu(packed, weight.contiguous(), bits)
     return packed
 
@@ -100,7 +100,7 @@ def stq_decode_cpu(
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """Packed STQ tiles -> ``[out, in]`` weights, each row times its scale."""
-    out = torch.empty((out_features, in_features), dtype=dtype)
+    out = torch.empty((out_features, in_features), dtype=dtype, device="cpu")
     _ops("cpu").stq_decode_cpu(out, packed.reshape(-1).contiguous(), row_scales.contiguous(), bits)
     return out
 
@@ -292,11 +292,11 @@ def matmul_packed_adaln_int4_cpu(
 
     original_shape = x.shape
     x_2d = x.to(dtype=torch.bfloat16).contiguous().reshape(-1, in_features)
-    out = torch.empty((x_2d.shape[0], out_features), dtype=torch.bfloat16)
+    out = torch.empty((x_2d.shape[0], out_features), dtype=torch.bfloat16, device="cpu")
     packed = packed_weight.to(device="cpu", dtype=torch.uint8).contiguous()
     scale_values = scales.to(device="cpu", dtype=torch.float32).contiguous()
     if bias is None:
-        bias_values = torch.empty((1,), dtype=torch.float32)
+        bias_values = torch.empty((1,), dtype=torch.float32, device="cpu")
         has_bias = False
     else:
         bias_values = (

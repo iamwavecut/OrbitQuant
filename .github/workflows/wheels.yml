@@ -148,7 +148,7 @@ jobs:
           .venv\Scripts\Activate.ps1
           cmake -G "NMake Makefiles" -S native-kernels/orbitquant-packed-matmul `
             -B "$env:RUNNER_TEMP\native" -DORBITQUANT_CUDA=ON
-          cmake --build "$env:RUNNER_TEMP\native"
+          cmake --build "$env:RUNNER_TEMP\native" -- /K  # report the errors of every file
           cmake --install "$env:RUNNER_TEMP\native" --prefix $env:ORBITQUANT_WHEEL_LIBRARIES
           python -m build --wheel
 

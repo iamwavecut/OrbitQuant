@@ -132,8 +132,9 @@ inline void keep_best(const float* ORBITQUANT_STQ_RESTRICT candidate, std::int32
 template <int kValues, int kFresh, int kWindowBits>
 void viterbi(const float* targets, const int* order, int count, const SearchTable& table,
              std::int64_t closing, Workspace& ws, std::uint32_t* path) {
-  constexpr int kStates = 1 << kWindowBits, kPrefixes = kStates >> kFresh;
-  constexpr int kBranches = 1 << kFresh, kBlock = 512;
+  // Static, because MSVC takes no captured constant as a template argument.
+  static constexpr int kStates = 1 << kWindowBits, kPrefixes = kStates >> kFresh;
+  static constexpr int kBranches = 1 << kFresh, kBlock = 512;
   static_assert(kPrefixes % kBlock == 0 && kBlock % kBranches == 0);
   float* cost = ws.cost.data();
   float* next = ws.next.data();
