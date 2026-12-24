@@ -48,12 +48,13 @@ def test_library_name_follows_the_platform(monkeypatch, system, name):
     assert provision._library_name("cuda") == name
 
 
-def test_lookup_prefers_the_override_then_the_wheel_then_the_cache(monkeypatch, tmp_path):
+def test_lookup_prefers_the_override_then_the_cache_then_the_wheel(monkeypatch, tmp_path):
     assert provision.find_library("cpu") is None
-    cached = _library(tmp_path / "cache/native/digest")
-    assert provision.find_library("cpu") == cached
     bundled = _library(tmp_path / "site/orbitquant/_native")
     assert provision.find_library("cpu") == bundled
+    # The user compiled it because the wheel's library does not work here.
+    cached = _library(tmp_path / "cache/native/digest")
+    assert provision.find_library("cpu") == cached
     override = _library(tmp_path / "override")
     monkeypatch.setenv("ORBITQUANT_NATIVE_DIR", str(override.parent))
     assert provision.find_library("cpu") == override

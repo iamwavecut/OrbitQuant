@@ -83,16 +83,20 @@ Both libraries bind through the
 `TORCH_TARGET_VERSION` 2.10: one binary works with every PyTorch release from 2.10 on. They do not
 use the Python API. The CUDA library links the CUDA runtime statically, so it does not depend on
 the CUDA version of PyTorch. It holds machine code for compute capabilities 7.0, 7.5, 8.0, 8.6,
-8.9, 9.0, 10.0 and 12.0, and PTX of 12.0 for the driver to translate on newer GPUs.
+8.9, 9.0, 10.0 and 12.0, and PTX of 8.0 and 12.0 for the driver to translate on other GPUs. A GPU
+without usable code gets the paths for a missing library.
 
 `orbitquant.kernels.provision` looks a library up in this order:
 
 1. the directory named by `ORBITQUANT_NATIVE_DIR`;
-2. `orbitquant/_native` of the installed wheel;
-3. the cache (`~/.cache/orbitquant/kernels`, override with `ORBITQUANT_KERNELS_CACHE`), where
-   `orbitquant kernels-install` puts libraries compiled from the bundled sources. Its directories
-   are named by a digest of the sources, so an upgrade never picks up an outdated library.
+2. the cache (`~/.cache/orbitquant/kernels`, override with `ORBITQUANT_KERNELS_CACHE`), where
+   `orbitquant kernels-install` puts libraries compiled from the bundled sources for the GPUs of
+   this machine. Its directories are named by a digest of the sources, so an upgrade never picks
+   up an outdated library. Machines with different GPUs that share a home directory need separate
+   caches;
+3. `orbitquant/_native` of the installed wheel.
 
+A library that does not load is skipped, and the next one is used.
 Nothing is downloaded at run time. For a device
 type without native kernels, an importable `orbitquant_packed_matmul` package of OrbitQuant 0.19 or
 older is used, which still serves PyTorch before 2.10.

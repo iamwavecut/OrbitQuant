@@ -1,3 +1,5 @@
+import hashlib
+import importlib.util
 import os
 import subprocess
 import tomllib
@@ -75,8 +77,21 @@ def test_github_actions_pypi_publish_workflow_uses_trusted_publishing():
     assert "uses: pypa/gh-action-pypi-publish@release/v1" in text
     assert "TWINE_PASSWORD" not in text
     assert "PYPI_API_TOKEN" not in text
-    # Files of another commit must not join a released version.
-    assert 'refs/tags/v$version' in text
+    assert 'scripts/check_release_files.py "${{ inputs.version }}" dist' in text
+
+
+def test_a_release_continues_only_with_the_files_it_began_with(tmp_path):
+    path = Path("scripts/check_release_files.py")
+    spec = importlib.util.spec_from_file_location("check_release_files", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    for name in ("a.whl", "b.tar.gz"):
+        (tmp_path / name).write_bytes(name.encode())
+    ours = {name: hashlib.sha256(name.encode()).hexdigest() for name in ("a.whl", "b.tar.gz")}
+    assert module.foreign_files(tmp_path, {}) == []
+    assert module.foreign_files(tmp_path, {"a.whl": ours["a.whl"]}) == []
+    other = {"a.whl": ours["b.tar.gz"], "b.tar.gz": ours["b.tar.gz"], "c.whl": ours["a.whl"]}
+    assert module.foreign_files(tmp_path, other) == ["a.whl", "c.whl"]
 
 
 def test_kernel_check_scripts_are_executable_and_stage_logged():

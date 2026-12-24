@@ -21,8 +21,13 @@ def main() -> None:
         library = provision.find_library(backend)
         if library is None or library.parent.name != "_native":
             raise SystemExit(f"the wheel has no {backend} library")
-        if b"VCRUNTIME140D.dll" in library.read_bytes():
+        content = library.read_bytes()
+        if b"VCRUNTIME140D.dll" in content:
             raise SystemExit(f"{library} is a debug build, which needs Visual Studio to load")
+        if library.name == "orbitquant_cpu.dll" and b"_Mtx_init_in_situ" not in content:
+            # The other constructor of std::mutex crashes with the C++ runtime of older programs,
+            # which PyTorch environments often contain.
+            raise SystemExit(f"{library} needs the C++ runtime of Visual Studio 2022 17.10")
         if backend == "cuda" and torch.version.cuda is None:
             continue
         # Loading needs no GPU, so a CPU runner checks the CUDA library as well.

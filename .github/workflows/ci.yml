@@ -6,8 +6,9 @@ on:
   pull_request:
 
 concurrency:
-  group: ci-${{ github.ref }}
-  # A new push replaces the run of the previous one; every commit of main is checked.
+  # A new push to a pull request replaces the run of the previous one. Every commit of main gets a
+  # run of its own: publishing needs it.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

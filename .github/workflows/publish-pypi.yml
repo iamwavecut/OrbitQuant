@@ -37,13 +37,6 @@ jobs:
           PY
           )"
           test "$version" = "${{ inputs.version }}"
-          # PyPI cannot replace a file: a released version must not get files of another commit.
-          released="$(git ls-remote origin "refs/tags/v$version" "refs/tags/v$version^{}" \
-            | tail -n 1 | cut -f 1)"
-          if [[ -n "$released" && "$released" != "$GITHUB_SHA" ]]; then
-            echo "v$version is already released from commit $released"
-            exit 1
-          fi
 
       - name: Find the CI run of this commit
         id: ci
@@ -77,6 +70,7 @@ jobs:
             "$prefix"-py3-none-win_amd64.whl
           files=(dist/*)
           test "${#files[@]}" -eq 6
+          python3 scripts/check_release_files.py "${{ inputs.version }}" dist
 
       - name: Publish package distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1

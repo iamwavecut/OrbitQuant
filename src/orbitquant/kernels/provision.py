@@ -7,9 +7,12 @@ compiles them from the bundled sources into the user's cache. Nothing is downloa
 A library is looked up in this order:
 
 1. the directory named by ``ORBITQUANT_NATIVE_DIR``,
-2. ``orbitquant/_native`` of the installed wheel,
-3. the cache (``ORBITQUANT_KERNELS_CACHE``, default ``~/.cache/orbitquant/kernels``), only for
-   libraries built from exactly the sources of this installation.
+2. the cache (``ORBITQUANT_KERNELS_CACHE``, default ``~/.cache/orbitquant/kernels``), only for
+   libraries built from exactly the sources of this installation,
+3. ``orbitquant/_native`` of the installed wheel.
+
+A process cannot load two copies of a library, so the compiled one comes first: it is there because
+the user asked for it, for example on a GPU that the wheel has no code for.
 """
 
 from __future__ import annotations
@@ -93,11 +96,10 @@ def cache_directory() -> Path | None:
 def _library_directories() -> list[Path]:
     override = os.environ.get("ORBITQUANT_NATIVE_DIR")
     directories = [Path(override).expanduser()] if override else []
-    directories.append(Path(__file__).resolve().parents[1] / "_native")
     cached = cache_directory()
     if cached is not None:
         directories.append(cached)
-    return directories
+    return [*directories, Path(__file__).resolve().parents[1] / "_native"]
 
 
 def library_candidates(backend: str) -> list[Path]:
@@ -141,7 +143,7 @@ def library_detail(backend: str) -> str:
         return _LOAD_ERRORS[backend]
     if _torch_version() < TORCH_MINIMUM:
         minimum = ".".join(map(str, TORCH_MINIMUM))
-        return f"it needs torch>={minimum}, found torch {torch.__version__}"
+        return f"it needs torch>={minimum}, found torch {torch.__version__}; upgrade PyTorch"
     if backend == "cuda" and torch.version.cuda is None:
         return f"torch {torch.__version__} is built without CUDA"
     if backend == "cuda" and torch.cuda.is_available():
@@ -162,7 +164,10 @@ def library_detail(backend: str) -> str:
 
 
 def _run(command: list[str]) -> None:
-    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    # Compilers may print messages in another encoding than the one of the locale.
+    result = subprocess.run(
+        command, capture_output=True, text=True, errors="replace", check=False
+    )
     if result.returncode != 0:
         output = (result.stdout + result.stderr)[-4000:]
         raise RuntimeError(f"`{' '.join(command)}` failed:\n{output}")
