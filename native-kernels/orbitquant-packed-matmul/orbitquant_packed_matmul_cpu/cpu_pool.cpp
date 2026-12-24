@@ -4,23 +4,16 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <exception>
 #include <mutex>
 #include <thread>
 
 #if !defined(_WIN32)
-#include <unistd.h>
+#include <pthread.h>
 #endif
 
 namespace orbitquant::cpu {
 namespace {
-
-int process_id() {
-#if defined(_WIN32)
-  return 0;  // Windows has no fork
-#else
-  return static_cast<int>(getpid());
-#endif
-}
 
 struct Job {
   std::vector<std::pair<std::int64_t, std::int64_t>> const *ranges;
@@ -33,16 +26,22 @@ class WorkerPool {
  public:
   static WorkerPool &instance() {
     // Intentionally leaked: joining workers during static destruction can
-    // deadlock interpreter teardown, so the pool lives for the process. A
-    // forked process has none of the workers and starts its own pool.
+    // deadlock interpreter teardown, so the pool lives for the process.
     static std::mutex mutex;
     static WorkerPool *pool = nullptr;
-    static int owner = 0;
-    const int process = process_id();
+#if !defined(_WIN32)
+    // A forked process has none of the workers and starts its own pool. fork()
+    // waits for the mutex, so the child never inherits it locked.
+    static const int registered = pthread_atfork(
+        [] { mutex.lock(); }, [] { mutex.unlock(); }, [] {
+          mutex.unlock();
+          pool = nullptr;
+        });
+    static_cast<void>(registered);
+#endif
     std::lock_guard<std::mutex> lock(mutex);
-    if (pool == nullptr || owner != process) {
+    if (pool == nullptr) {
       pool = new WorkerPool(requested_threads() - 1);
-      owner = process;
     }
     return *pool;
   }
@@ -70,10 +69,14 @@ class WorkerPool {
   }
 
  private:
-  explicit WorkerPool(int requested_workers)
-      : worker_count_(requested_workers > 0 ? requested_workers : 0) {
-    for (int worker = 0; worker < worker_count_; ++worker) {
-      std::thread([this] { worker_loop(); }).detach();
+  explicit WorkerPool(int requested_workers) {
+    try {
+      while (worker_count_ < requested_workers) {
+        std::thread([this] { worker_loop(); }).detach();
+        ++worker_count_;
+      }
+    } catch (std::exception const &) {
+      // The system refuses more threads: the pool works with those it has.
     }
   }
 
@@ -113,7 +116,7 @@ class WorkerPool {
     }
   }
 
-  const int worker_count_;
+  int worker_count_ = 0;
   std::mutex turn_;
   std::mutex mutex_;
   std::condition_variable wake_cv_;

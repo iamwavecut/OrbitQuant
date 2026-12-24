@@ -27,8 +27,8 @@ from orbitquant.kernels import (
 from orbitquant.kernels.native_packed_matmul import (
     STQ_DIRECT_ROWS,
     decode_stq_with_native_kernel,
-    matmul_stq_rows_with_native_cpu_kernel,
     matmul_stq_rows_with_native_kernel,
+    matmul_stq_with_native_cpu_kernel,
     native_stq_available,
     native_stq_rows_available,
 )
@@ -2214,9 +2214,9 @@ class OrbitQuantLinear(nn.Module):
             and runtime_mode == "dequant_transient"
             and x.device.type == "cpu"
             and rotated_x.dtype in _STQ_DECODE_DTYPES
-            and native_stq_rows_available(_rows(x), "cpu")
+            and native_stq_available()
         ):
-            return matmul_stq_rows_with_native_cpu_kernel(
+            return matmul_stq_with_native_cpu_kernel(
                 rotated_x,
                 self.packed_weight_indices,
                 self._stq_row_scales(x.device),

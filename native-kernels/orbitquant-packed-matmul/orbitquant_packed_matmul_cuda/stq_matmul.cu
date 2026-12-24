@@ -257,7 +257,9 @@ bool has_code_for(OrbitQuantTensor const &tensor) {
   const orbitquant::cuda::DeviceGuard guard(tensor);
   cudaFuncAttributes attributes;
   if (cudaFuncGetAttributes(&attributes, orbitquant_stq_decode_kernel<4, float>) == cudaSuccess) {
-    return true;
+    // Code for GPUs before 8.0 also runs on newer ones, but its tensor core kernels are empty.
+    return attributes.ptxVersion >= 80 ||
+           orbitquant::cuda::current_device_properties()->major < 8;
   }
   cudaGetLastError();  // The failed query must not turn up in a later check.
   return false;

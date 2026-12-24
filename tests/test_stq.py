@@ -20,7 +20,7 @@ from orbitquant.codebooks.stq import (
 )
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.gptq import HessianCollector, load_rounded_codes, round_groups
-from orbitquant.kernels import cuda_stq
+from orbitquant.kernels import cuda_stq, native_packed_matmul
 from orbitquant.kernels.mps import mps_metal_available
 from orbitquant.kernels.native_packed_matmul import (
     native_stq_available,
@@ -213,19 +213,37 @@ def test_a_broken_weight_is_an_error_that_names_the_layer(device, value):
 @pytest.mark.skipif(not native_stq_available(), reason="native CPU library required")
 @pytest.mark.parametrize("bits", BITS)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
-def test_native_cpu_product_of_a_few_rows_reads_the_tiles(bits, dtype):
-    # 528 columns: two blocks of the kernel and a tile.
-    layer = _quantized(nn.Linear(528, 48), weight_bits=bits)
-    x = torch.randn(9, 528, dtype=dtype)
-    dense = layer(x)
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("bf16_instructions", [False, True])
+def test_native_cpu_layers_never_hold_the_whole_weight(
+    monkeypatch, bits, dtype, bias, bf16_instructions
+):
+    # Any bytes are valid tiles, and these need no search.
+    monkeypatch.setattr(
+        layers,
+        "encode_stq",
+        lambda weight, *, bits: torch.randint(
+            256, (weight.numel() * bits // 8,), dtype=torch.uint8
+        ),
+    )
+    # 528 inputs: two blocks of the kernel and a tile. 288 outputs: a band and two tiles.
+    layer = _quantized(nn.Linear(528, 288, bias=bias), weight_bits=bits)
+    x = torch.randn(40, 528, dtype=dtype)
+    # Up to 8 rows multiply with the tiles, more with decoded bands.
+    inputs = [x[:rows] for rows in (1, 3, 8, 9, 40)] + [x.reshape(2, 20, 528), x[:0]]
+    layer.runtime_mode = "dequant_bf16"
+    expected = [layer(rows) for rows in inputs]
+    layer.runtime_mode = "auto_fused"
+    monkeypatch.setattr(layer, "_dequantize_weight", lambda **_: pytest.fail("whole weight"))
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 1)
+    monkeypatch.setattr(
+        native_packed_matmul, "_cpu_multiplies_bf16", lambda: bf16_instructions
+    )
     limit = {torch.float32: 1e-10, torch.bfloat16: 1e-4, torch.float16: 1e-5}[dtype]
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(layer, "_dequantize_weight", lambda **_: pytest.fail("decoded the matrix"))
-        for rows in (1, 3, 8):
-            output = layer(x[:rows])
-            assert output.shape == (rows, 48) and output.dtype == dtype
-            assert _relative_error(output.double(), dense[:rows].double()) < limit
-        assert layer(x[:4].reshape(2, 2, 528)).shape == (2, 2, 48)
+    for rows, dense in zip(inputs, expected, strict=True):
+        output = layer(rows)
+        assert output.shape == (*rows.shape[:-1], 288) and output.dtype == dtype
+        assert not rows.numel() or _relative_error(output.double(), dense.double()) < limit
 
 
 @pytest.mark.skipif(not native_stq_available(), reason="native CPU package with STQ required")

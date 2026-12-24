@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import platform
+import sys
+from functools import cache
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 from orbitquant.codebooks import LloydMaxCodebook
 from orbitquant.kernels import native_ops, provision
@@ -180,16 +184,29 @@ def native_cuda_operation_available(name: str) -> bool:
 STQ_DIRECT_ROWS = 8
 
 
-def native_stq_rows_available(rows: int, device_type: str = "cuda") -> bool:
-    """Whether the native kernels multiply this many rows of activations by STQ tiles."""
-    if not 0 < rows <= STQ_DIRECT_ROWS:
+def native_stq_rows_available(rows: int) -> bool:
+    """Whether the CUDA library multiplies this many rows of activations by STQ tiles."""
+    return 0 < rows <= STQ_DIRECT_ROWS and native_cuda_operation_available("matmul_stq_rows")
+
+
+@cache
+def _cpu_multiplies_bf16() -> bool:
+    """Whether PyTorch multiplies BF16 matrices with BF16 instructions of this CPU."""
+    # On Windows, BF16 products of PyTorch 2.16 crash on processors with AMX.
+    if sys.platform == "win32" or not torch.backends.mkldnn.is_available():
         return False
-    if device_type == "cpu":
-        return native_stq_available()
-    return device_type == "cuda" and native_cuda_operation_available("matmul_stq_rows")
+    if platform.machine() == "x86_64":
+        checks = [
+            (torch.cpu, "_is_avx512_bf16_supported"),
+            (torch.cpu, "_is_amx_tile_supported"),
+        ]
+    else:
+        checks = [(torch.ops.mkldnn, "_is_mkldnn_bf16_supported")]
+    # The names are private. Without them the product takes FP32, which is correct but slower.
+    return any(getattr(owner, name, bool)() for owner, name in checks)
 
 
-def matmul_stq_rows_with_native_cpu_kernel(
+def matmul_stq_with_native_cpu_kernel(
     x: torch.Tensor,
     packed: torch.Tensor,
     row_scales: torch.Tensor,
@@ -198,10 +215,27 @@ def matmul_stq_rows_with_native_cpu_kernel(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``x [..., in]`` times the weights of ``decode_stq_with_native_kernel``."""
-    output = load_native_packed_matmul_kernel("cpu").matmul_stq_rows_cpu(
-        x.reshape(-1, x.shape[-1]), packed, row_scales, len(row_scales), bits, bias
-    )
-    return output.reshape(*x.shape[:-1], -1)
+    kernel = load_native_packed_matmul_kernel("cpu")
+    rows = x.reshape(-1, x.shape[-1])
+    out_features, in_features = len(row_scales), x.shape[-1]
+    if 0 < len(rows) <= STQ_DIRECT_ROWS:
+        output = kernel.matmul_stq_rows_cpu(rows, packed, row_scales, out_features, bits, bias)
+        return output.reshape(*x.shape[:-1], out_features)
+    # Decode a band of outputs at a time: it stays in the cache, and so does the memory it takes.
+    # Without BF16 instructions a BF16 product takes several times longer than an FP32 one.
+    dtype = x.dtype if x.dtype == torch.bfloat16 and _cpu_multiplies_bf16() else torch.float32
+    rows = rows.to(dtype)
+    output = torch.empty((len(rows), out_features), dtype=x.dtype, device="cpu")
+    flat, row_bytes = packed.reshape(-1), in_features * bits // 8
+    band = 16 * max(16, torch.get_num_threads())
+    for first in range(0, out_features, band):
+        outputs = slice(first, first + band)
+        scales = row_scales[outputs]
+        tiles = flat[first * row_bytes : (first + band) * row_bytes]
+        weight = kernel.stq_decode_cpu(tiles, scales, len(scales), in_features, bits, dtype)
+        offsets = None if bias is None else bias[outputs].to(dtype)
+        output[:, outputs] = F.linear(rows, weight, offsets).to(x.dtype)
+    return output.reshape(*x.shape[:-1], out_features)
 
 
 def matmul_stq_rows_with_native_kernel(

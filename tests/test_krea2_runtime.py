@@ -2,6 +2,7 @@ import types
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 pytest.importorskip("triton")
 
@@ -82,3 +83,20 @@ def test_fused_file_must_match_the_weight_format(tmp_path):
         block.attn.to_q.weight_quantizer = "lloyd_max"
     with pytest.raises(ValueError, match="weight_quantizer"):
         krea2.install(target, fused_path=path)
+
+
+def test_fused_files_from_before_stq_hold_lloyd_max_weights(tmp_path):
+    from orbitquant.runtime import krea2
+
+    path = tmp_path / "fused.safetensors"
+    metadata = {
+        "format": krea2.FUSED_FORMAT,
+        "format_version": krea2.FUSED_FORMAT_VERSION,
+        "down": "int8",
+        "blocks": "2",
+        "swiglu_interleave": str(krea2.gemm.SWIGLU_INTERLEAVE),
+    }
+    save_file({"a": torch.zeros(1)}, path, metadata=metadata)
+    assert krea2._open_fused(path, "int8", 2, "lloyd_max")("a").shape == (1,)
+    with pytest.raises(ValueError, match="weight_quantizer"):
+        krea2._open_fused(path, "int8", 2, "stq")
