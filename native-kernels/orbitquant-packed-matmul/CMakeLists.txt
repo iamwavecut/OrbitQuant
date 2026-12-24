@@ -9,9 +9,8 @@ project(orbitquant_native LANGUAGES CXX)
 
 option(ORBITQUANT_CUDA "Build the CUDA library" OFF)
 set(ORBITQUANT_TORCH_TARGET "2.10" CACHE STRING "Oldest PyTorch release to support")
-set(ORBITQUANT_CUDA_ARCHITECTURES
-  "70-real;75-real;80-real;86-real;89-real;90-real;100-real;120"
-  CACHE STRING "GPU generations, in the CMAKE_CUDA_ARCHITECTURES syntax")
+set(ORBITQUANT_CUDA_ARCHITECTURES "" CACHE STRING
+  "GPU generations, in the CMAKE_CUDA_ARCHITECTURES syntax; empty: all that nvcc supports")
 set(ORBITQUANT_TORCH_DIR "" CACHE PATH "Directory of the installed torch package")
 
 set(CMAKE_CXX_STANDARD 17)
@@ -20,6 +19,10 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 find_package(Threads REQUIRED)
+if(MSVC)
+  # A mutex of a newer compiler crashes with a Visual C++ runtime older than 14.40.
+  add_compile_definitions(_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
+endif()
 
 if(NOT ORBITQUANT_TORCH_DIR)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -82,6 +85,24 @@ endif()
 
 if(ORBITQUANT_CUDA)
   set(CMAKE_CUDA_ARCHITECTURES ${ORBITQUANT_CUDA_ARCHITECTURES})
+  if(NOT CMAKE_CUDA_ARCHITECTURES)
+    # The driver compiles the PTX of 8.0 for generations without machine code here, such as the
+    # Jetson modules (8.7 and 11.0), and the PTX of 12.0 for future ones.
+    set(CMAKE_CUDA_ARCHITECTURES 70-real 75-real 80 86-real 89-real 90-real 100-real 120)
+    find_program(ORBITQUANT_NVCC NAMES nvcc HINTS ENV CUDA_PATH PATH_SUFFIXES bin)
+    if(ORBITQUANT_NVCC)
+      # Every CUDA release drops old generations and adds new ones.
+      execute_process(COMMAND ${ORBITQUANT_NVCC} --list-gpu-arch
+        OUTPUT_VARIABLE supported COMMAND_ERROR_IS_FATAL ANY)
+      foreach(architecture IN LISTS CMAKE_CUDA_ARCHITECTURES)
+        string(REGEX MATCH "^[0-9]+" generation ${architecture})
+        if(NOT supported MATCHES "compute_${generation}[^0-9]")
+          list(REMOVE_ITEM CMAKE_CUDA_ARCHITECTURES ${architecture})
+        endif()
+      endforeach()
+    endif()
+    message(STATUS "GPU generations: ${CMAKE_CUDA_ARCHITECTURES}")
+  endif()
   enable_language(CUDA)
   set(CMAKE_CUDA_STANDARD 17)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)

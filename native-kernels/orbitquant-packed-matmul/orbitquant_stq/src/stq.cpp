@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 
 #if defined(_MSC_VER)
@@ -53,7 +54,12 @@ void run(const ParallelFor& parallel, std::int64_t count,
     }
   };
   std::vector<std::thread> pool;
-  for (std::int64_t i = 1; i < threads; ++i) pool.emplace_back(work);
+  pool.reserve(std::size_t(threads));
+  try {
+    for (std::int64_t i = 1; i < threads; ++i) pool.emplace_back(work);
+  } catch (const std::system_error&) {
+    // The system allows no more threads: the ones that run share the work.
+  }
   work();
   for (auto& thread : pool) thread.join();
   if (error) std::rethrow_exception(error);
@@ -145,7 +151,8 @@ void viterbi(const float* targets, const int* order, int count, const SearchTabl
     cost[closing & (kPrefixes - 1)] = 0.0f;
   }
   const float* planes = table.planes.data();
-  std::uint32_t window = std::uint32_t(closing);
+  // Costs of NaN never win below, so the open end needs a window of its own to stay in range.
+  std::uint32_t window = closing < 0 ? 0u : std::uint32_t(closing);
   for (int k = 0; k < count; ++k) {
     const float* x = targets + order[k] * kValues;
     const float x0 = x[0], x1 = kValues > 1 ? x[1] : 0.0f;
@@ -229,6 +236,84 @@ void encode_tile(const float* targets, std::uint8_t* packed) {
   }
 }
 
+// decode_window() of a whole tile in 16-bit integers, which compilers turn into vector code.
+
+// half_units() for the exponents the codebook masks leave, 0 to 3.
+inline std::int16_t half_units16(std::uint16_t half) {
+  const std::int16_t units = std::int16_t(half & 0x0FFF);
+  const std::int16_t twice = units > 2048 ? std::int16_t(units - 2048) : std::int16_t(0);
+  const std::int16_t fourfold = units > 3072 ? std::int16_t(units - 3072) : std::int16_t(0);
+  const std::int16_t magnitude = std::int16_t(units + twice + fourfold + fourfold);
+  return (half & 0x8000) != 0 ? std::int16_t(-magnitude) : magnitude;
+}
+
+// Rounds a sum of two half_units16() to the 11 significant bits of binary16, ties to even.
+inline std::int16_t round_units16(std::int16_t sum) {
+  const std::int16_t m = sum < 0 ? std::int16_t(-sum) : sum;
+  const std::int16_t by2 = std::int16_t((m + ((m >> 1) & 1)) & ~1);
+  const std::int16_t by4 = std::int16_t((m + 1 + ((m >> 2) & 1)) & ~3);
+  const std::int16_t by8 = std::int16_t((m + 3 + ((m >> 3) & 1)) & ~7);
+  const std::int16_t small = m < 2048 ? m : by2, large = m < 8192 ? by4 : by8;
+  const std::int16_t rounded = m < 4096 ? small : large;
+  return sum < 0 ? std::int16_t(-rounded) : rounded;
+}
+
+template <int kBits>
+void decode_tile_units(const std::uint8_t* packed, std::int16_t* out, std::int64_t stride) {
+  constexpr Format f = format(kBits);
+  constexpr Codebook c = codebook_constants(kBits);
+  constexpr int kValues = f.values_per_window, kFresh = f.fresh_bits();
+  constexpr int kLane = 8 / kValues;  // windows in eight slots of the stream
+  std::uint32_t words[f.tile_words() + 1];
+  for (int i = 0; i < f.tile_words(); ++i) {
+    words[i + 1] = std::uint32_t(packed[4 * i]) | std::uint32_t(packed[4 * i + 1]) << 8 |
+                   std::uint32_t(packed[4 * i + 2]) << 16 |
+                   std::uint32_t(packed[4 * i + 3]) << 24;
+  }
+  words[0] = words[f.tile_words()];  // the stream is circular
+
+  // Windows in the order of the weights they decode to.
+  alignas(64) std::uint16_t windows[f.steps()];
+  for (int lane = 0; lane < kTileValues / 8; ++lane) {
+    // The last bit of the lane is bit `end` of word `last`, counted from the most significant one.
+    const int last = ((lane + 1) * 8 * kBits - 1) / 32, end = ((lane + 1) * 8 * kBits - 1) % 32;
+    const std::uint64_t bits =
+        ((std::uint64_t(words[last]) << 32) | words[last + 1]) >> (31 - end);
+    std::uint16_t* row = windows + (lane / 4) * (kTile / kValues) + (lane % 4) * 2 / kValues;
+    for (int i = 0; i < kLane; ++i) {
+      const int slot = i * kValues;
+      row[(slot / 4) * 8 * (kTile / kValues) + ((slot >> 1) & 1) * 8 / kValues + (slot & 1)] =
+          std::uint16_t((bits >> (kFresh * (kLane - 1 - i))) & ((1u << f.window_bits) - 1u));
+    }
+  }
+
+  alignas(64) std::int16_t units[kTileValues];
+  constexpr std::uint16_t kMultiplierLow = c.multiplier & 0xFFFF;
+  constexpr std::uint16_t kMultiplierHigh = c.multiplier >> 16;
+  for (int i = 0; i < f.steps(); ++i) {
+    const std::uint32_t product = std::uint32_t(windows[i]) * kMultiplierLow;
+    const std::uint16_t low = std::uint16_t(product);
+    const std::uint16_t high =
+        std::uint16_t((product >> 16) + std::uint32_t(windows[i]) * kMultiplierHigh);
+    const std::int16_t first =
+        std::int16_t(half_units16(low & std::uint16_t(c.masks[0])) +
+                     half_units16(high & std::uint16_t(c.masks[0] >> 16)));
+    if constexpr (kValues == 1) {
+      units[i] = first;  // The masks leave multiples of 16, which binary16 holds exactly.
+    } else {
+      const std::uint16_t rotated_low = std::uint16_t(low << 3 | high >> 13);
+      const std::uint16_t rotated_high = std::uint16_t(high << 3 | low >> 13);
+      units[2 * i] = round_units16(first);
+      units[2 * i + 1] = round_units16(
+          std::int16_t(half_units16(rotated_low & std::uint16_t(c.masks[1])) +
+                       half_units16(rotated_high & std::uint16_t(c.masks[1] >> 16))));
+    }
+  }
+  for (int row = 0; row < kTile; ++row) {
+    std::memcpy(out + row * stride, units + row * kTile, kTile * sizeof(std::int16_t));
+  }
+}
+
 }  // namespace
 
 std::size_t packed_bytes(std::int64_t outputs, std::int64_t inputs, int bits) {
@@ -238,7 +323,7 @@ std::size_t packed_bytes(std::int64_t outputs, std::int64_t inputs, int bits) {
 
 double unit_scale(int bits) {
   check(kTile, kTile, bits);
-  constexpr double kScales[] = {1.0325839, 0.8573926, 0.8897471};
+  constexpr double kScales[] = {1.0325839, 0.867, 0.8897471};
   return kScales[bits - 2];
 }
 
@@ -260,8 +345,8 @@ const std::vector<float>& codebook(int bits) {
     }
     return values;
   };
-  static const std::vector<float> pair = build(2), single = build(4);
-  return bits == 2 ? pair : single;
+  static const std::vector<float> books[] = {build(2), build(3), build(4)};
+  return books[bits - 2];
 }
 
 void encode(const float* weight, std::int64_t stride, std::int64_t outputs, std::int64_t inputs,
@@ -283,27 +368,33 @@ void encode(const float* weight, std::int64_t stride, std::int64_t outputs, std:
   });
 }
 
+void decode_tile(const std::uint8_t* tile, int bits, std::int16_t* values, std::int64_t stride) {
+  if (bits == 2) decode_tile_units<2>(tile, values, stride);
+  if (bits == 3) decode_tile_units<3>(tile, values, stride);
+  if (bits == 4) decode_tile_units<4>(tile, values, stride);
+}
+
 void decode(const std::uint8_t* packed, std::int64_t outputs, std::int64_t inputs, int bits,
             TileOrder order, float* weight, std::int64_t stride, const ParallelFor& parallel) {
   check(outputs, inputs, bits);
-  const Format f = format(bits);
-  const auto& values = codebook(bits);
   const float scale = float(unit_scale(bits));
-  const std::int64_t columns = inputs / kTile;
+  const std::int64_t tile_bytes = format(bits).tile_bytes();
   run(parallel, outputs / kTile, [&](std::int64_t output) {
-    for (std::int64_t input = 0; input < columns; ++input) {
-      const std::uint8_t* bytes =
-          packed + tile_index(output, input, outputs, inputs, order) * f.tile_bytes();
-      std::uint32_t words[32];
-      for (int i = 0; i < f.tile_words(); ++i) {
-        words[i] = std::uint32_t(bytes[4 * i]) | std::uint32_t(bytes[4 * i + 1]) << 8 |
-                   std::uint32_t(bytes[4 * i + 2]) << 16 | std::uint32_t(bytes[4 * i + 3]) << 24;
+    // A block of columns goes through a local buffer: with 4096 columns the 16 rows of a tile
+    // compete for the same cache lines.
+    constexpr int kBlock = 256;
+    alignas(64) std::int16_t values[kTile * kBlock];
+    for (std::int64_t first = 0; first < inputs; first += kBlock) {
+      const std::int64_t width = std::min<std::int64_t>(kBlock, inputs - first);
+      for (std::int64_t i = 0; i < width; i += kTile) {
+        decode_tile(packed + tile_index(output, (first + i) / kTile, outputs, inputs, order) *
+                                 tile_bytes,
+                    bits, values + i, kBlock);
       }
-      float* target = weight + output * kTile * stride + input * kTile;
-      for (int slot = 0; slot < kTileValues; ++slot) {
-        const std::uint32_t window = read_window(words, f, slot / f.values_per_window);
-        target[slot_output(slot) * stride + slot_input(slot)] =
-            values[std::size_t(window) * f.values_per_window + slot % f.values_per_window] * scale;
+      for (int row = 0; row < kTile; ++row) {
+        const std::int16_t* ORBITQUANT_STQ_RESTRICT from = values + row * kBlock;
+        float* ORBITQUANT_STQ_RESTRICT to = weight + (output * kTile + row) * stride + first;
+        for (std::int64_t i = 0; i < width; ++i) to[i] = float(from[i]) * (1.0f / 4096.0f) * scale;
       }
     }
   });

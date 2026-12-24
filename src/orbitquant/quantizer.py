@@ -551,7 +551,7 @@ class OrbitQuantizer(*_hf_base_classes()):
                 base_model_prefix=self._transformers_base_model_prefix,
                 quantization_device=self.quantization_device,
             )
-            checkpoint_files.append(str(streaming_checkpoint.packed_file))
+            checkpoint_files.extend(map(str, streaming_checkpoint.packed_files))
             self._transformers_streaming_checkpoint = streaming_checkpoint
             self._transformers_preconverted_checkpoint = True
             self.released_source_tensor_bytes = streaming_checkpoint.source_tensor_bytes

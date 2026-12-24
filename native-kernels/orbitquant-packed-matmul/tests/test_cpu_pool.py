@@ -41,7 +41,6 @@ else:
 """
 
 
-@pytest.mark.kernels_ci
 @pytest.mark.parametrize("callers", ["threads", "fork"])
 def test_the_pool_serves_threads_that_call_together_and_forked_processes(callers):
     if not supports_device("cpu"):

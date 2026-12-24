@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -48,7 +49,8 @@ def build_diffusers_pipeline_quantization_config(
         )
     return PipelineQuantizationConfig(
         quant_backend="orbitquant",
-        quant_kwargs=config.to_dict(),
+        # Diffusers passes these to the constructor, not to ``from_dict``.
+        quant_kwargs=dataclasses.asdict(config),
         components_to_quantize=component_names,
     )
 

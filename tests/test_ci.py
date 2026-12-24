@@ -58,9 +58,11 @@ def test_github_actions_pypi_publish_workflow_uses_trusted_publishing():
     assert "workflow_dispatch" in text
     assert "version:" in text
     assert "test \"$version\" = \"${{ inputs.version }}\"" in text
-    assert "uv run pytest" in text
-    assert "uv run ruff check ." in text
-    assert "uses: ./.github/workflows/wheels.yml" in text
+    # It uploads the files that the CI run of the same commit built and tested.
+    assert '--workflow ci.yml --branch main --event push --commit "$GITHUB_SHA"' in text
+    assert "--status success" in text
+    assert "run-id: ${{ steps.ci.outputs.run }}" in text
+    assert "wheels.yml" not in text
     assert "uses: actions/download-artifact@v8" in text
     assert "environment:" in text
     assert "name: pypi" in text
@@ -68,6 +70,8 @@ def test_github_actions_pypi_publish_workflow_uses_trusted_publishing():
     assert "uses: pypa/gh-action-pypi-publish@release/v1" in text
     assert "TWINE_PASSWORD" not in text
     assert "PYPI_API_TOKEN" not in text
+    # Files of another commit must not join a released version.
+    assert 'refs/tags/v$version' in text
 
 
 def test_kernel_check_scripts_are_executable_and_stage_logged():
@@ -81,9 +85,9 @@ def test_kernel_check_scripts_are_executable_and_stage_logged():
         assert "orbitquant kernel-info" in text
         assert "activation_norm_rpbh_quant_rescale" in text
         assert "packed_weight_matmul" in text
-        assert "hf_kernel_builder_compliant" in text
         assert "--runtime-mode native_packed_matmul" in text
         assert text.index("kernel-tests-start") < text.index("native-packed-matmul-bench-start")
+        assert "| require_native_runtime" in text
 
     cuda_script = Path("scripts/run_cuda_kernel_checks.sh").read_text(encoding="utf-8")
     assert "triton-cuda-kernel-contract-ok" in cuda_script
@@ -91,6 +95,8 @@ def test_kernel_check_scripts_are_executable_and_stage_logged():
     assert "orbitquant kernels-install" in cuda_script
     assert "native-cuda-library-ok" in cuda_script
     assert 'pytest "$NATIVE_KERNEL_SOURCE_DIR/tests" -q' in cuda_script
+    # The layer tests skip the native paths when the library is not there yet.
+    assert cuda_script.index("native-library-done") < cuda_script.index("kernel-tests-start")
 
     mps_script = Path("scripts/run_mps_kernel_checks.sh").read_text(encoding="utf-8")
     assert "MPS Metal compile_shader is not available" in mps_script

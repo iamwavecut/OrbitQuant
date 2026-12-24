@@ -19,7 +19,6 @@ def _int8_rows(weight):
     return rows.contiguous(), scale.contiguous()
 
 
-@pytest.mark.kernels_ci
 @pytest.mark.parametrize("rows", [1, 2, 3, 8])
 @pytest.mark.parametrize(
     "n,k", [(129, 64), (2048, 2048), (32769, 2048), (151644, 2048), (777, 4096)]
@@ -50,7 +49,6 @@ def test_int8_rows_matches_int_mm(rows, n, k, dtype, bias_enabled):
     torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
 
-@pytest.mark.kernels_ci
 def test_int8_rows_graph_capture_and_contract():
     if not torch.cuda.is_available() or not supports_device("cuda"):
         pytest.skip("CUDA kernel required")

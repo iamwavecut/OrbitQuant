@@ -652,8 +652,12 @@ def test_orbit_linear_auto_fused_cuda_prefers_native_then_triton(monkeypatch):
         config=OrbitQuantConfig(weight_bits=4, activation_bits=4, rotation_seed=11, block_size=8),
         module_name="block.ff.linear",
     )
-    fake_cuda_input = SimpleNamespace(device=torch.device("cuda"))
+    fake_cuda_input = SimpleNamespace(
+        device=torch.device("cuda"), shape=(9, 16), numel=lambda: 9 * 16
+    )
 
+    capability = [(8, 0)]
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability[0])
     monkeypatch.setattr(layers_module, "_native_packed_matmul_load_error", lambda: None)
     monkeypatch.setattr(
         layers_module,
@@ -661,6 +665,11 @@ def test_orbit_linear_auto_fused_cuda_prefers_native_then_triton(monkeypatch):
         lambda: (_ for _ in ()).throw(AssertionError("native should be preferred")),
     )
 
+    assert quantized._resolve_auto_fused_runtime(fake_cuda_input) == "native_packed_matmul"
+    # The packed products of many rows need the tensor cores of compute capability 8.0.
+    capability[0] = (7, 5)
+    assert quantized._resolve_auto_fused_runtime(fake_cuda_input) == "dequant_transient"
+    fake_cuda_input.shape, fake_cuda_input.numel = (8, 16), lambda: 8 * 16
     assert quantized._resolve_auto_fused_runtime(fake_cuda_input) == "native_packed_matmul"
 
     native_error = RuntimeError("native kernel package missing")
@@ -1107,7 +1116,7 @@ def test_orbit_linear_native_w4a4_runtime_uses_fused_packed_path(monkeypatch):
 
     torch.manual_seed(37)
     source = torch.nn.Linear(512, 128, bias=True, device="cuda", dtype=torch.bfloat16)
-    x = torch.randn(128, 512, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(24, 512, device="cuda", dtype=torch.bfloat16)
     config = OrbitQuantConfig(
         weight_bits=4,
         activation_bits=4,
@@ -1118,7 +1127,6 @@ def test_orbit_linear_native_w4a4_runtime_uses_fused_packed_path(monkeypatch):
     reference = OrbitQuantLinear.from_linear(source, config=config, module_name="block.ff.linear")
     packed = copy.deepcopy(reference)
     packed.runtime_mode = "native_packed_matmul"
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (7, 5))
 
     def fail_dequantize_weight(*args, **kwargs):
         raise AssertionError("fused native W4A4 runtime materialized dequantized weights")

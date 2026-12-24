@@ -1,3 +1,4 @@
+import orbitquant
 from orbitquant.artifacts import OrbitQuantManifest
 from orbitquant.config import OrbitQuantConfig
 
@@ -42,6 +43,7 @@ def test_manifest_records_source_and_quantization_settings():
     assert restored.block_size_policy == "explicit"
     assert restored.codebook_version == 3
     assert restored.activation_eps == 1e-10
+    assert restored.orbitquant_version == orbitquant.__version__
 
 
 def test_manifest_records_paper_block_size_policy():
@@ -73,3 +75,5 @@ def test_manifest_reads_legacy_payload_without_activation_epsilon():
     manifest = OrbitQuantManifest.from_dict(data)
 
     assert manifest.activation_eps == 1e-10
+    assert manifest.orbitquant_version == "unknown"
+    assert "orbitquant_version" not in manifest.to_dict()

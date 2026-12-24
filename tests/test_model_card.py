@@ -1,3 +1,9 @@
+import re
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
 from orbitquant.artifacts import OrbitQuantManifest, render_model_card
 from orbitquant.config import OrbitQuantConfig
 
@@ -82,6 +88,31 @@ def test_model_card_renders_rotation_and_codebook_metadata():
         "![assets/image_generation_comparison_matrix.webp]"
         "(assets/image_generation_comparison_matrix.webp)"
     ) in card
+
+
+@pytest.mark.parametrize(
+    ("options", "arguments"),
+    [
+        ({"weight_bits": 3, "activation_bits": 3}, "weight_bits=3, activation_bits=3"),
+        (
+            {"weight_bits": 4, "activation_bits": 8, "weight_quantizer": "lloyd_max"},
+            'weight_bits=4, activation_bits=8, weight_quantizer="lloyd_max"',
+        ),
+    ],
+)
+def test_model_card_converts_the_source_to_the_formats_of_the_artifact(options, arguments):
+    manifest = OrbitQuantManifest.from_config(
+        OrbitQuantConfig(target_policy="auto", **options),
+        source_model_id="example/model",
+        source_revision="abc123",
+        source_license="unknown",
+        quantized_modules=["transformer_blocks.0.attn.to_q"],
+        skipped_modules=[],
+    )
+    call = f"    OrbitQuantConfig({arguments}),\n"
+    assert call in render_model_card(manifest)
+    config = eval(call.strip().rstrip(","), {"OrbitQuantConfig": OrbitQuantConfig})
+    assert config == OrbitQuantConfig(**options)
 
 
 def test_model_card_reports_mixed_module_weight_widths():
@@ -249,10 +280,31 @@ def test_model_card_renders_imported_vbench_release_metrics():
     assert "| `vbench_overall_consistency` | `0.76` | `0.74` |" in card
 
 
+@pytest.mark.parametrize(
+    ("weight_quantizer", "version", "codebook"),
+    [("stq", "0.20.0", "Activation codebook"), ("lloyd_max", "0.16.0", "Codebook")],
+)
+def test_model_card_asks_for_a_release_that_reads_the_weights(weight_quantizer, version, codebook):
+    manifest = _manifest_for_model("black-forest-labs/FLUX.1-schnell")
+    card = render_model_card(replace(manifest, weight_quantizer=weight_quantizer))
+    assert f'pip install "orbitquant[hf]>={version}"' in card
+    assert f"- Weight quantizer: `{weight_quantizer}`" in card
+    assert f"- {codebook}: `lloyd_max`" in card
+
+
+def test_model_card_links_to_headings_that_exist():
+    card = render_model_card(_manifest_for_model("black-forest-labs/FLUX.1-schnell"))
+    anchors = re.findall(r"blob/main/(docs/[\w./-]+)#([\w-]+)", card)
+    assert anchors
+    for path, anchor in anchors:
+        headings = re.findall(r"^#+ (.+)$", Path(path).read_text(encoding="utf-8"), re.MULTILINE)
+        assert anchor in {re.sub(r"[^\w -]", "", h).lower().replace(" ", "-") for h in headings}
+
+
 def test_model_card_contains_install_command_not_workflow_log_language():
     card = render_model_card(_manifest_for_model("black-forest-labs/FLUX.1-schnell"))
 
-    assert 'pip install "orbitquant[hf,kernels]>=0.9.1"' in card
+    assert 'pip install "orbitquant[hf]>=' in card
     assert "git+https://github.com/iamwavecut/OrbitQuant.git" not in card
     for forbidden in (
         "reports/",

@@ -92,7 +92,7 @@ def quantize_activations_with_native_cpu_kernel(
     operation = getattr(kernel, "quantize_activations_cpu", None)
     if not callable(operation) or not native_cpu_activation_available():
         raise RuntimeError(
-            "the loaded native packed matmul package does not provide the CPU "
+            "the loaded native library does not provide the CPU "
             "activation pipeline. Install a current OrbitQuant wheel or use the reference "
             "activation backend."
         )
@@ -124,7 +124,7 @@ def matmul_packed_adaln_int4_with_native_cpu_kernel(
     operation = getattr(kernel, "matmul_packed_adaln_int4_cpu", None)
     if not callable(operation) or not native_cpu_adaln_available():
         raise RuntimeError(
-            "the loaded native packed matmul package does not provide the CPU "
+            "the loaded native library does not provide the CPU "
             "AdaLN INT4 group kernel. Install a current OrbitQuant wheel or use "
             "runtime_mode='dequant_bf16'."
         )
@@ -180,9 +180,28 @@ def native_cuda_operation_available(name: str) -> bool:
 STQ_DIRECT_ROWS = 8
 
 
-def native_stq_rows_available(rows: int) -> bool:
-    """Whether the CUDA library multiplies this many rows of activations by STQ tiles."""
-    return 0 < rows <= STQ_DIRECT_ROWS and native_cuda_operation_available("matmul_stq_rows")
+def native_stq_rows_available(rows: int, device_type: str = "cuda") -> bool:
+    """Whether the native kernels multiply this many rows of activations by STQ tiles."""
+    if not 0 < rows <= STQ_DIRECT_ROWS:
+        return False
+    if device_type == "cpu":
+        return native_stq_available()
+    return device_type == "cuda" and native_cuda_operation_available("matmul_stq_rows")
+
+
+def matmul_stq_rows_with_native_cpu_kernel(
+    x: torch.Tensor,
+    packed: torch.Tensor,
+    row_scales: torch.Tensor,
+    *,
+    bits: int,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``x [..., in]`` times the weights of ``decode_stq_with_native_kernel``."""
+    output = load_native_packed_matmul_kernel("cpu").matmul_stq_rows_cpu(
+        x.reshape(-1, x.shape[-1]), packed, row_scales, len(row_scales), bits, bias
+    )
+    return output.reshape(*x.shape[:-1], -1)
 
 
 def matmul_stq_rows_with_native_kernel(
@@ -284,7 +303,7 @@ def matmul_packed_w4a4_int8_with_native_kernel(
     operation = getattr(kernel, "matmul_packed_w4a4_int8", None)
     if not callable(operation):
         raise RuntimeError(
-            "the loaded native packed matmul package does not provide matmul_packed_w4a4_int8"
+            "the loaded native library does not provide matmul_packed_w4a4_int8"
         )
     return operation(
         packed_activations,
@@ -322,7 +341,7 @@ def quantize_activations_packed_w4_with_native_kernel(
     operation = getattr(kernel, "quantize_activations_packed_w4", None)
     if not callable(operation):
         raise RuntimeError(
-            "the loaded native packed matmul package does not provide "
+            "the loaded native library does not provide "
             "quantize_activations_packed_w4"
         )
     return operation(
@@ -353,7 +372,7 @@ def quantize_activations_int8_with_native_kernel(
     operation = getattr(kernel, "quantize_activations_int8", None)
     if not callable(operation):
         raise RuntimeError(
-            "the loaded native packed matmul package does not provide "
+            "the loaded native library does not provide "
             "quantize_activations_int8"
         )
     return operation(

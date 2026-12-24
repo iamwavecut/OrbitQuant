@@ -59,4 +59,5 @@ if(ORBITQUANT_STQ_INSTALL)
   install(FILES ${CMAKE_CURRENT_BINARY_DIR}/orbitquant_stq-config.cmake
                 ${CMAKE_CURRENT_BINARY_DIR}/orbitquant_stq-config-version.cmake
           DESTINATION ${package_dir})
+  install(FILES LICENSE NOTICE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/orbitquant_stq)
 endif()

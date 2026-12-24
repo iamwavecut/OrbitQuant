@@ -1,4 +1,5 @@
 // The codec against an independent decoder that follows the format description bit by bit.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -60,6 +61,8 @@ void reference_tile(const std::uint8_t* bytes, int bits, double (&tile)[16][16])
         const std::uint32_t p = window * 0x3B22BE15u;
         value = slot % 2 == 0 ? half_pair(p & 0x8ED78C13u)
                               : half_pair((p << 3 | p >> 29) & 0x8ECE8C03u);
+      } else if (bits == 3) {
+        value = half_pair((window & 0x7FFF) * 0x84181FB5u & 0x8FE08F80u);
       } else {
         value = half_pair((window & 0x7FFF) * 0x3FED4CEFu & 0x8FF08FF0u);
       }
@@ -76,6 +79,7 @@ void test_codebook_vectors() {
     REQUIRE(decode_window(format(2), w, 0) == half_pair(p & 0x8ED78C13u));
     REQUIRE(decode_window(format(2), w, 1) == half_pair((p << 3 | p >> 29) & 0x8ECE8C03u));
     if (w < 32768) {
+      REQUIRE(decode_window(format(3), w, 0) == half_pair(w * 0x84181FB5u & 0x8FE08F80u));
       REQUIRE(decode_window(format(4), w, 0) == half_pair(w * 0x3FED4CEFu & 0x8FF08FF0u));
     }
   }
@@ -142,6 +146,38 @@ void test_encode(int bits, double max_nmse) {
   REQUIRE(error / energy < max_nmse);
 }
 
+// decode_tile() has its own arithmetic: tiles whose windows cover the codebook must agree with
+// decode_window().
+void test_decode_tile(int bits) {
+  const Format f = format(bits);
+  std::mt19937 rng(11);
+  std::vector<bool> seen(std::size_t(1) << f.window_bits);
+  for (int tile = 0; tile < 8000; ++tile) {
+    std::uint32_t words[32];
+    for (auto& word : words) word = rng();
+    std::uint8_t bytes[128];
+    for (int i = 0; i < 128; ++i) bytes[i] = std::uint8_t(words[i / 4] >> (8 * (i % 4)));
+    std::int16_t values[16 * 20];
+    decode_tile(bytes, bits, values, 20);
+    for (int slot = 0; slot < kTileValues; ++slot) {
+      const std::uint32_t window = read_window(words, f, slot / f.values_per_window);
+      seen[window] = true;
+      REQUIRE(float(values[slot_output(slot) * 20 + slot_input(slot)]) ==
+              4096.0f * decode_window(f, window, slot % f.values_per_window));
+    }
+  }
+  REQUIRE(std::count(seen.begin(), seen.end(), false) == 0);
+}
+
+void test_encode_survives_nan() {
+  std::vector<float> weight(256, 0.5f);
+  weight[7] = std::nanf("");
+  std::vector<std::uint8_t> packed(128);
+  for (int bits = 2; bits <= 4; ++bits) {
+    encode(weight.data(), 16, 16, 16, bits, TileOrder::kOutputMajor, packed.data());
+  }
+}
+
 void test_validation() {
   for (const auto& [outputs, inputs, bits] : {std::tuple{16, 24, 2}, {8, 16, 2}, {16, 16, 5},
                                               {0, 16, 4}, {16, 16, 1}}) {
@@ -161,9 +197,11 @@ int main() {
   test_codebook_vectors();
   test_slots();
   test_validation();
+  test_encode_survives_nan();
   const double limits[] = {0.075, 0.020, 0.0053};
   for (int bits = 2; bits <= 4; ++bits) {
     test_decode(bits);
+    test_decode_tile(bits);
     test_encode(bits, limits[bits - 2]);
   }
   std::puts("ok");

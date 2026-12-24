@@ -250,3 +250,15 @@ void stq_decode(OrbitQuantTensor &out, OrbitQuantTensor const &packed,
   });
   STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
+
+// Whether this library has machine code or PTX that runs on the GPU of `tensor`.
+bool has_code_for(OrbitQuantTensor const &tensor) {
+  STD_TORCH_CHECK(tensor.is_cuda(), "has_code_for takes a CUDA tensor");
+  const orbitquant::cuda::DeviceGuard guard(tensor);
+  cudaFuncAttributes attributes;
+  if (cudaFuncGetAttributes(&attributes, orbitquant_stq_decode_kernel<4, float>) == cudaSuccess) {
+    return true;
+  }
+  cudaGetLastError();  // The failed query must not turn up in a later check.
+  return false;
+}

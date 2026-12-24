@@ -8,14 +8,13 @@ import torch
 import triton
 import triton.language as tl
 
-from orbitquant.codebooks.stq import INT8_FACTOR, STQCodebook, get_stq_codebook
+from orbitquant.codebooks.stq import HASH, INT8_FACTOR, STQCodebook, get_stq_codebook
 from orbitquant.kernels.cuda_stq import search_batch
 
 try:
     from triton.language.extra import libdevice
 except ImportError:  # Triton builds without the dispatching module
     from triton.language.extra.cuda import libdevice
-
 
 
 @triton.jit
@@ -33,6 +32,9 @@ def _decode_stq_kernel(
     columns,
     factor,
     BITS: tl.constexpr,
+    MULTIPLIER: tl.constexpr,
+    MASK: tl.constexpr,
+    ROTATED_MASK: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -55,11 +57,11 @@ def _decode_stq_kernel(
     pair = (high << offset) | ((low >> 1) >> (31 - offset))
     window = pair >> 16
     if BITS == 2:
-        product = window * 0x3B22BE15
+        product = window * MULTIPLIER
         rotated = (product << 3) | (product >> 29)
-        product = tl.where((i & 1) == 0, product & 0x8ED78C13, rotated & 0x8ECE8C03)
+        product = tl.where((i & 1) == 0, product & MASK, rotated & ROTATED_MASK)
     else:
-        product = ((window & 0x7FFF) * 0x3FED4CEF) & 0x8FF08FF0
+        product = ((window & 0x7FFF) * MULTIPLIER) & MASK
     codes = libdevice.rint(_half_sum(product.to(tl.uint32)) * factor)
     tl.store(
         out_ptr + row.to(tl.int64) * in_features + inputs, codes.to(tl.int8), mask=mask
@@ -82,6 +84,7 @@ def decode_stq_to_int8_with_triton(
     if flat.storage_offset() % 4:
         flat = flat.clone()
     block = 256
+    multiplier, masks = HASH[bits]
     _decode_stq_kernel[(out_features, triton.cdiv(in_features, block))](
         flat.view(torch.int32),
         out,
@@ -89,6 +92,9 @@ def decode_stq_to_int8_with_triton(
         in_features // 16,
         INT8_FACTOR[bits],
         BITS=int(bits),
+        MULTIPLIER=multiplier,
+        MASK=masks[0],
+        ROTATED_MASK=masks[-1],
         BLOCK=block,
         num_warps=4,
         # Contraction would fold the binary16 rounding of the codebook sum.

@@ -96,12 +96,11 @@ def test_cli_kernel_info_reports_backend_capabilities(capsys, monkeypatch):
                 "weight_quant_optimized": False,
                 "adaln_quant_optimized": False,
                 "adaln_dequant_optimized": False,
-                "hf_kernel_builder_compliant": False,
             },
             "mps": {
                 "claim_status": "partial_optimized",
                 "implementation": "torch_mps_compile_shader_codebook_rescale+native_packed_matmul",
-                "package_format": "torch.mps.compile_shader,native_kernel_package",
+                "package_format": "torch.mps.compile_shader",
                 "implemented_stage": (
                     "codebook_lookup_rescale,packed_weight_dequant,packed_weight_matmul"
                 ),
@@ -115,7 +114,6 @@ def test_cli_kernel_info_reports_backend_capabilities(capsys, monkeypatch):
                 "adaln_dequant_optimized": False,
                 "full_fusion": False,
                 "upstream_native_mps_op": False,
-                "hf_kernel_builder_compliant": False,
             },
             "triton_cuda": {
                 "claim_status": "partial_optimized",
@@ -141,7 +139,6 @@ def test_cli_kernel_info_reports_backend_capabilities(capsys, monkeypatch):
                 "adaln_quant_optimized": True,
                 "adaln_dequant_optimized": True,
                 "full_fusion": False,
-                "hf_kernel_builder_compliant": False,
             },
         },
     )
@@ -161,7 +158,7 @@ def test_cli_kernel_info_reports_backend_capabilities(capsys, monkeypatch):
         payload["mps"]["implementation"]
         == "torch_mps_compile_shader_codebook_rescale+native_packed_matmul"
     )
-    assert payload["mps"]["package_format"] == "torch.mps.compile_shader,native_kernel_package"
+    assert payload["mps"]["package_format"] == "torch.mps.compile_shader"
     assert payload["mps"]["claim_status"] == "partial_optimized"
     assert (
         payload["mps"]["implemented_stage"]
@@ -178,7 +175,6 @@ def test_cli_kernel_info_reports_backend_capabilities(capsys, monkeypatch):
     assert payload["mps"]["adaln_dequant_optimized"] is False
     assert payload["mps"]["full_fusion"] is False
     assert payload["mps"]["upstream_native_mps_op"] is False
-    assert payload["mps"]["hf_kernel_builder_compliant"] is False
     expected_triton_stage = (
         "activation_norm_rpbh_quant_rescale,packed_weight_dequant,"
         "packed_weight_matmul,lowbit_pack,lowbit_unpack,"
@@ -196,7 +192,6 @@ def test_cli_kernel_info_reports_backend_capabilities(capsys, monkeypatch):
     assert payload["triton_cuda"]["adaln_quant_optimized"] is True
     assert payload["triton_cuda"]["adaln_dequant_optimized"] is True
     assert payload["triton_cuda"]["full_fusion"] is False
-    assert payload["triton_cuda"]["hf_kernel_builder_compliant"] is False
 
 
 def test_cli_kernel_bench_prints_stage_timings(capsys):

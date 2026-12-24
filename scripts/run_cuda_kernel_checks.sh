@@ -22,6 +22,15 @@ PACKED_MATMUL_BLOCK_K="${ORBITQUANT_PACKED_MATMUL_BLOCK_K:-64}"
 PACKED_MATMUL_NUM_WARPS="${ORBITQUANT_PACKED_MATMUL_NUM_WARPS:-8}"
 NATIVE_KERNEL_SOURCE_DIR="$ROOT_DIR/native-kernels/orbitquant-packed-matmul"
 
+# Prints a kernel-bench report and fails unless the forwards used the native packed matmul.
+require_native_runtime() {
+  python -c 'import json, sys
+report = json.load(sys.stdin)
+print(json.dumps(report, indent=2))
+if report["effective_runtime_mode"] != "native_packed_matmul":
+    sys.exit("the benchmark ran " + report["effective_runtime_mode"])'
+}
+
 cd "$ROOT_DIR"
 
 stage env-start
@@ -56,6 +65,24 @@ print("triton", triton.__version__)
 print("device", torch.cuda.get_device_name(0))
 PY
 stage env-done
+
+stage native-library-start
+native_library() {
+  python -c 'from orbitquant.kernels.provision import find_library; print(find_library("cuda") or "")'
+}
+if [[ -z "$(native_library)" ]]; then
+  # A checkout has no compiled library. Set ORBITQUANT_NATIVE_DIR to test the one of a wheel.
+  python -m pip --version >/dev/null 2>&1 && python -m pip install -q cmake || uv pip install cmake
+  orbitquant kernels-install
+fi
+python - <<'PY'
+from orbitquant.kernels import native_ops, provision
+
+if not native_ops.supports_device("cuda"):
+    raise SystemExit(f"native CUDA library: {provision.library_detail('cuda')}")
+print("native-cuda-library-ok", provision.find_library("cuda"))
+PY
+stage native-library-done
 
 stage kernel-tests-start
 pytest tests/test_kernels.py tests/test_adaln_rtn.py tests/test_orbit_linear.py tests/test_stq.py -q
@@ -98,8 +125,6 @@ if not capability["optimized"]:
     raise SystemExit("triton_cuda backend is not optimized in this environment")
 if capability["full_fusion"]:
     raise SystemExit("triton_cuda should not claim full_fusion")
-if capability["hf_kernel_builder_compliant"]:
-    raise SystemExit("triton_cuda should not claim HF kernel-builder compliance")
 if missing:
     raise SystemExit(f"triton_cuda optimized_stage missing: {missing}")
 print("triton-cuda-kernel-contract-ok")
@@ -135,24 +160,6 @@ orbitquant quantize-bench \
   --dtype bfloat16
 stage quantize-bench-done
 
-stage native-library-start
-native_library() {
-  python -c 'from orbitquant.kernels.provision import find_library; print(find_library("cuda") or "")'
-}
-if [[ -z "$(native_library)" ]]; then
-  # A checkout has no compiled library. Set ORBITQUANT_NATIVE_DIR to test the one of a wheel.
-  python -m pip --version >/dev/null 2>&1 && python -m pip install -q cmake || uv pip install cmake
-  orbitquant kernels-install
-fi
-python - <<'PY'
-from orbitquant.kernels import native_ops, provision
-
-if not native_ops.supports_device("cuda"):
-    raise SystemExit(f"native CUDA library: {provision.library_detail('cuda')}")
-print("native-cuda-library-ok", provision.find_library("cuda"))
-PY
-stage native-library-done
-
 stage native-library-tests-start
 pytest "$NATIVE_KERNEL_SOURCE_DIR/tests" -q
 stage native-library-tests-done
@@ -166,6 +173,7 @@ orbitquant kernel-bench \
   --activation-bits 4 \
   --block-size "$BLOCK_SIZE" \
   --activation-kernel-backend triton_cuda \
+  --weight-quantizer lloyd_max \
   --runtime-mode native_packed_matmul \
   --packed-matmul-block-m "$PACKED_MATMUL_BLOCK_M" \
   --packed-matmul-block-n "$PACKED_MATMUL_BLOCK_N" \
@@ -174,5 +182,5 @@ orbitquant kernel-bench \
   --device cuda \
   --dtype bfloat16 \
   --warmup "$WARMUP" \
-  --iterations "$ITERATIONS"
+  --iterations "$ITERATIONS" | require_native_runtime
 stage native-packed-matmul-bench-done

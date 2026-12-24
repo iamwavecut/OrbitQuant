@@ -11,6 +11,8 @@ tiles of their own. The library has no dependency on PyTorch.
 | `orbitquant/stq_cuda.h` | CUDA encoder and decoders to INT8 and FP32 (`orbitquant::stq_cuda`) |
 | `orbitquant/stq_kernels.cuh` | The CUDA kernels, self-contained for run-time compilation with NVRTC |
 
+License: Apache-2.0, see `LICENSE`. `NOTICE` has the license of the format constants.
+
 ## Add to a CMake project
 
 Copy this directory into your source tree:
@@ -43,11 +45,42 @@ cmake --install build --prefix /usr/local
 
 ## Format
 
-A 16x16 tile is a circular stream of `256 * bits` bits in little-endian 32-bit words, each read
-from its most significant bit. Step `t` reads the 16-bit window that ends after bit
-`(t + 1) * fresh_bits`. At 2 bits a window decodes to two weights (codebook PAIR1). At 3 and 4 bits
-it decodes to one (codebook SPEC1, 15 bits of the window). The codebooks and the order of the
-weights in a tile are those of [sushi](https://github.com/beamivalice/sushi).
+The codebooks, the bit order and the order of the weights in a tile are those of
+[sushi](https://github.com/beamivalice/sushi).
+
+| Weight width | 2 bits | 3 bits | 4 bits |
+| --- | --- | --- | --- |
+| Row of sushi's codebook tables | `pair1-w16-v1`, n = 32 | `spec1-w15`, n = 48 | `spec1-w15`, n = 64 |
+| Weights per window | 2 | 1 | 1 |
+| Fresh bits per window | 4 | 3 | 4 |
+| Window bits in the hash | 16 | 15 | 15 |
+| Multiplier | `0x3B22BE15` | `0x84181FB5` | `0x3FED4CEF` |
+| Masks | `0x8ED78C13`, `0x8ECE8C03` | `0x8FE08F80` | `0x8FF08FF0` |
+| `unit_scale` | 1.0325839 | 0.867 | 0.8897471 |
+| `int8_factor` | 46.545 | 32 | 32 |
+
+1. A 16x16 tile is a circular stream of `256 * bits` bits in little-endian 32-bit words. Each word
+   is read from its most significant bit.
+2. Step `t` reads the 16 bits that end after bit `(t + 1) * fresh_bits` and keeps the low
+   `window bits`.
+3. `hash = window * multiplier`, modulo 2^32.
+4. The weight is `4096 * (a + b)`. `a` and `b` are the binary16 numbers in the two halves of
+   `hash & mask`. The sum is rounded to binary16, to nearest and ties to even.
+5. At 2 bits, step `t` decodes slots `2 * t` and `2 * t + 1` of the tile. The second one takes the
+   hash rotated left by three bits and the second mask. At 3 and 4 bits, step `t` decodes slot `t`.
+6. Slot `s` is the weight of output `s / 32 + 8 * (s % 8 / 4)` and input
+   `2 * (s / 8 % 4) + s % 2 + 8 * (s / 2 % 2)`, in integer arithmetic.
+
+The tile whose byte `k` is `(37 * k + 11) % 256` decodes to:
+
+| Weight width | Output 0, inputs 0 to 3 | Output 15, inputs 12 to 15 |
+| --- | --- | --- |
+| 2 bits | 0.5947265625, 1.7578125, 0.452880859375, 0.623046875 | -0.8720703125, 0.849609375, -1.0009765625, 1.0390625 |
+| 3 bits | -0.53125, 0.0, -1.109375, -0.78125 | 1.28125, 0.578125, -0.015625, -0.0625 |
+| 4 bits | -0.37890625, -0.54296875, -0.46484375, 0.6796875 | 1.84375, 0.7421875, 0.44921875, 1.49609375 |
+
+`decode_tile` returns these values times 4096, as integers. `decode` multiplies them by `unit_scale`,
+which gives weights of unit variance.
 
 `TileOrder` is the order of the tiles of a matrix:
 

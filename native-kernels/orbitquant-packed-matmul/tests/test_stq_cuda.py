@@ -6,7 +6,6 @@ import torch
 from orbitquant.codebooks.stq import decode_stq
 from orbitquant.kernels.native_ops import matmul_stq_rows, stq_decode, supports_device
 
-pytestmark = pytest.mark.kernels_ci
 SHAPES = [(16, 16), (48, 112), (2048, 1024), (12288, 4096)]
 
 

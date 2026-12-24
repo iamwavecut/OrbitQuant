@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +58,8 @@ _SUPPORTED_ACTIVATION_QUANTIZERS = {"lloyd_max", "absmax_int8"}
 _SUPPORTED_WEIGHT_QUANTIZERS = {"lloyd_max", "stq"}
 _SUPPORTED_ADALN_SCALES = {"absmax", "mse"}
 _MAX_OUTLIER_CHANNELS = 64
+# Formats that this version reads: 1 has Lloyd-Max weights, 2 (from 0.20 on) has STQ weights.
+ARTIFACT_FORMAT_VERSION = 2
 
 
 class _QuantMethodName(str):
@@ -142,6 +144,7 @@ class OrbitQuantConfig(QuantizationConfigMixin):
     # few codebook levels; these columns run as a BF16 side GEMM instead. Find
     # them with orbitquant.outliers.find_outlier_channels.
     outlier_channels: dict[str, list[int]] = field(default_factory=dict)
+    # Set by ``to_dict`` from the weight format. A reader refuses a version above its own.
     artifact_format_version: int = 1
     runtime_mode: str = "auto_fused"
     activation_kernel_backend: str = "auto"
@@ -284,7 +287,13 @@ class OrbitQuantConfig(QuantizationConfigMixin):
         self.modules_dtype_dict = normalized_dtype_dict
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        values = asdict(self)
+        # OrbitQuant 0.19 and older read Lloyd-Max weights, but reject a configuration with this
+        # key. ``from_dict`` reads a missing key as "lloyd_max".
+        if self.weight_quantizer == "lloyd_max":
+            del values["weight_quantizer"]
+        values["artifact_format_version"] = 2 if self.weight_quantizer == "stq" else 1
+        return values
 
     def to_diff_dict(self) -> dict[str, Any]:
         return self.to_dict()
@@ -301,6 +310,14 @@ class OrbitQuantConfig(QuantizationConfigMixin):
         values = dict(data)
         values.pop("_class_name", None)
         values.pop("_diffusers_version", None)
+        version = int(values.get("artifact_format_version", 1))
+        unknown = sorted(values.keys() - {option.name for option in fields(cls)})
+        if version > ARTIFACT_FORMAT_VERSION or unknown:
+            detail = f"format {version}" + (f", unknown options {unknown}" if unknown else "")
+            raise ValueError(
+                f"this OrbitQuant configuration needs a newer release ({detail}): "
+                "`pip install -U orbitquant`"
+            )
         # Artifacts produced before codebook versioning used the legacy v1
         # centroids. Preserve their packed-index interpretation on load.
         values.setdefault("codebook_version", 1)

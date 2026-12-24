@@ -3,7 +3,7 @@ import json
 import pytest
 
 from orbitquant import recipe
-from orbitquant.config import OrbitQuantConfig
+from orbitquant.config import ARTIFACT_FORMAT_VERSION, OrbitQuantConfig
 
 
 def test_orbit_quant_config_round_trips_to_dict():
@@ -23,6 +23,25 @@ def test_orbit_quant_config_round_trips_to_dict():
     assert restored.activation_kernel_backend == "cpu"
     assert restored.modules_to_not_convert == ["text_encoder"]
     assert restored.quant_method == "orbitquant"
+
+
+@pytest.mark.parametrize(("weight_quantizer", "version"), [("stq", 2), ("lloyd_max", 1)])
+def test_the_weight_format_decides_the_format_version(weight_quantizer, version):
+    written = OrbitQuantConfig(weight_quantizer=weight_quantizer).to_dict()
+    assert written["artifact_format_version"] == version
+    assert OrbitQuantConfig.from_dict(written).weight_quantizer == weight_quantizer
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"artifact_format_version": ARTIFACT_FORMAT_VERSION + 1}, "format 3"),
+        ({"codebook_tables": "x"}, r"format 2, unknown options \['codebook_tables'\]"),
+    ],
+)
+def test_a_configuration_of_a_newer_release_asks_for_an_update(change, reason):
+    with pytest.raises(ValueError, match=reason + ".*pip install -U orbitquant"):
+        OrbitQuantConfig.from_dict(OrbitQuantConfig().to_dict() | change)
 
 
 def test_named_recipe_builds_universal_config_and_accepts_overrides():

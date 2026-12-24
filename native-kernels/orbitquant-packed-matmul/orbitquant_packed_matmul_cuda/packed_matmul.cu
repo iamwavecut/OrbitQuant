@@ -2052,7 +2052,7 @@ void matmul_packed_w4a4_int8(
   const cudaDeviceProp *properties = orbitquant::cuda::current_device_properties();
   STD_TORCH_CHECK(
       properties->major > 7 || (properties->major == 7 && properties->minor >= 5),
-      "packed W4A4 INT8 Tensor Core matmul requires compute capability 7.5+");
+      "packed W4A4 INT8 matmul requires compute capability 7.5+");
   // Keep the existing layout/tile path for prefill, K-major weights and wide K.
   if (rows <= 8 && in_features <= 16384 && !weight_k_major &&
       !orbitquant_w4a4_gemv_disabled()) {
@@ -2125,6 +2125,9 @@ void matmul_packed_w4a4_int8(
     STD_CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
+  STD_TORCH_CHECK(
+      properties->major >= 8,
+      "packed W4A4 INT8 Tensor Core matmul of more than 8 rows requires compute capability 8.0+");
   const int warp_count = static_cast<int>((tile_m / 16) * (tile_n / 128));
   const dim3 block(warp_count * 32);
   const dim3 grid(

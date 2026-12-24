@@ -43,8 +43,9 @@ def test_quantize_linear_modules_replaces_orbit_and_adaln_targets_only():
     assert summary.quantization_device == str(modeling_module._auto_quantization_device())
     assert summary.weight_quantization_backend in {
         "torch_reference",
-        "torch_reference_mps",
-        "torch_cuda",
+        "native_cpu",
+        "metal",
+        "nvrtc_cuda",
         "triton_cuda",
         "triton_rocm",
         "triton_xpu",

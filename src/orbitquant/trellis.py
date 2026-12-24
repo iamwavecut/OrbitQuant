@@ -8,6 +8,9 @@ starts and ends with, then a full pass finds the best walk through it.
 
 from __future__ import annotations
 
+import logging
+from functools import cache
+
 import torch
 
 from orbitquant.codebooks.stq import (
@@ -20,6 +23,15 @@ from orbitquant.codebooks.stq import (
     tile_slot_positions,
 )
 from orbitquant.kernels import current_gpu
+from orbitquant.kernels.cuda_stq import cuda_stq_available, encode_stq_with_cuda
+from orbitquant.kernels.mps import mps_metal_available
+from orbitquant.kernels.native_packed_matmul import (
+    encode_stq_with_native_kernel,
+    native_stq_available,
+)
+from orbitquant.kernels.provision import library_detail
+
+logger = logging.getLogger("orbitquant")
 
 # Weights on each side of the closing point that the first pass looks at.
 _CLOSING_VALUES = 64
@@ -64,21 +76,15 @@ def _viterbi(targets, table, energy, codebook, steps, closing=None):
 def search_stq_windows(slots: torch.Tensor, codebook: STQCodebook) -> torch.Tensor:
     """``[tiles, 256]`` unit-variance weights in stream order -> ``[tiles, windows]``."""
     device = slots.device
-    if device.type == "cuda":
-        try:
-            from orbitquant.kernels.triton_stq import search_stq_windows_with_triton
-        except ImportError:
-            pass
-        else:
-            with current_gpu(device):
-                return search_stq_windows_with_triton(slots, codebook, _CLOSING_VALUES)
-    if device.type == "mps":
-        from orbitquant.kernels.mps import mps_metal_available
+    if device.type == "cuda" and _triton_search_available():
+        from orbitquant.kernels.triton_stq import search_stq_windows_with_triton
 
-        if mps_metal_available():
-            from orbitquant.kernels.mps_stq import search_stq_windows_with_mps
+        with current_gpu(device):
+            return search_stq_windows_with_triton(slots, codebook, _CLOSING_VALUES)
+    if device.type == "mps" and mps_metal_available():
+        from orbitquant.kernels.mps_stq import search_stq_windows_with_mps
 
-            return search_stq_windows_with_mps(slots, codebook, _CLOSING_VALUES)
+        return search_stq_windows_with_mps(slots, codebook, _CLOSING_VALUES)
     table = codebook.table.to(device).T.contiguous()
     energy = table.square().sum(0)
     steps = codebook.windows_per_tile
@@ -95,29 +101,56 @@ def search_stq_windows(slots: torch.Tensor, codebook: STQCodebook) -> torch.Tens
     return result
 
 
+@cache
+def _triton_search_available() -> bool:
+    try:
+        from orbitquant.kernels import triton_stq  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def stq_encoder(device: torch.device) -> str:
+    """The implementation that :func:`encode_stq` uses on ``device``. All find the same tiles."""
+    if device.type == "cpu" and native_stq_available():
+        return "native_cpu"
+    if device.type == "cuda" and cuda_stq_available(device):
+        return "nvrtc_cuda"
+    if device.type == "cuda" and _triton_search_available():
+        return "triton_rocm" if getattr(torch.version, "hip", None) else "triton_cuda"
+    if device.type == "mps" and mps_metal_available():
+        return "metal"
+    return "torch_reference"
+
+
+@cache
+def _warn_reference_search(device_type: str) -> None:
+    logger.warning(
+        "STQ weights quantize with the PyTorch search on %s, which is many times slower than the "
+        "compiled ones. The native CPU library is not available: %s. weight_quantizer='lloyd_max' "
+        "needs no search.",
+        device_type,
+        library_detail("cpu"),
+    )
+
+
 def encode_stq(weight: torch.Tensor, *, bits: int) -> torch.Tensor:
     """``[out, in]`` weights of unit variance -> packed UINT8 tiles."""
     codebook = get_stq_codebook(bits)
     out_features, in_features = weight.shape
     if out_features % TILE or in_features % TILE:
         raise ValueError(f"STQ tiles need dimensions divisible by {TILE}")
-    if weight.device.type == "cpu":
-        from orbitquant.kernels.native_packed_matmul import (
-            encode_stq_with_native_kernel,
-            native_stq_available,
-        )
-
-        if native_stq_available():
-            return encode_stq_with_native_kernel(weight, bits=bits)
-    if weight.device.type == "cuda":
-        from orbitquant.kernels.cuda_stq import cuda_stq_available, encode_stq_with_cuda
-
-        if cuda_stq_available(weight.device):
-            return encode_stq_with_cuda(weight, codebook)
+    encoder = stq_encoder(weight.device)
+    if encoder == "native_cpu":
+        return encode_stq_with_native_kernel(weight, bits=bits)
+    if encoder == "nvrtc_cuda":
+        return encode_stq_with_cuda(weight, codebook)
+    if encoder == "torch_reference":
+        _warn_reference_search(weight.device.type)
     tiles = weight.to(torch.float32).reshape(out_features // TILE, TILE, in_features // TILE, TILE)
     slots = tiles.transpose(1, 2).reshape(-1, TILE_VALUES)
     slots = slots[:, tile_slot_positions().to(weight.device)]
     return pack_stq_windows(search_stq_windows(slots, codebook), codebook).reshape(-1)
 
 
-__all__ = ["encode_stq", "search_stq_windows", "uses_stq"]
+__all__ = ["encode_stq", "search_stq_windows", "stq_encoder", "uses_stq"]

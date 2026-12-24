@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from orbitquant.artifacts.manifest import OrbitQuantManifest
+from orbitquant.config import OrbitQuantConfig
 from orbitquant.eval.native_settings import NativeSuite, list_native_suites
 from orbitquant.eval.prompts import default_prompt_payload
 
@@ -62,11 +63,15 @@ def _native_suite_for_source_model(source_model_id: str) -> NativeSuite | None:
     return None
 
 
-def _install_snippet() -> str:
+# The first releases that read an artifact with these weights.
+_MINIMUM_VERSION = {"stq": "0.20.0", "lloyd_max": "0.16.0"}
+
+
+def _install_snippet(weight_quantizer: str) -> str:
     return "\n".join(
         [
             "```bash",
-            "pip install \"orbitquant[hf,kernels]>=0.9.1\"",
+            f"pip install \"orbitquant[hf]>={_MINIMUM_VERSION[weight_quantizer]}\"",
             "```",
         ]
     )
@@ -153,7 +158,19 @@ def _usage_snippet(source_model_id: str, bits: str) -> str:
     return "\n".join(lines)
 
 
-def _on_the_fly_conversion_snippet(source_model_id: str) -> str:
+def _config_arguments(manifest: dict[str, Any]) -> str:
+    """The OrbitQuantConfig arguments that give a model the formats of the artifact."""
+    bits = {key: int(manifest[key]) for key in ("weight_bits", "activation_bits")}
+    default = OrbitQuantConfig(**bits)
+    arguments = [f"{key}={value}" for key, value in bits.items()]
+    for key in ("weight_quantizer", "activation_quantizer"):
+        value = manifest.get(key, "lloyd_max")
+        if value != getattr(default, key):
+            arguments.append(f'{key}="{value}"')
+    return ", ".join(arguments)
+
+
+def _on_the_fly_conversion_snippet(manifest: dict[str, Any]) -> str:
     return "\n".join(
         [
             "```python",
@@ -166,11 +183,11 @@ def _on_the_fly_conversion_snippet(source_model_id: str) -> str:
             ")",
             "",
             "qconfig = build_diffusers_pipeline_quantization_config(",
-            "    OrbitQuantConfig(target_policy=\"auto\"),",
+            f"    OrbitQuantConfig({_config_arguments(manifest)}),",
             "    components=\"transformer\",",
             ")",
             "pipe = DiffusionPipeline.from_pretrained(",
-            f'    "{source_model_id}",',
+            f'    "{manifest["source_model_id"]}",',
             "    quantization_config=qconfig,",
             "    torch_dtype=torch.bfloat16,",
             ")",
@@ -464,6 +481,7 @@ def render_model_card(
 ) -> str:
     data = manifest.to_dict()
     bits = f"W{data['weight_bits']}A{data['activation_bits']}"
+    weight_quantizer = manifest.weight_quantizer
     comparison_assets = _comparison_assets(data["checksums"])
     native_settings_lines = _native_settings_section(data["source_model_id"])
     validation_status_lines = _validation_status_section(
@@ -550,7 +568,7 @@ def render_model_card(
             "",
             "Install OrbitQuant and the Hugging Face runtime dependencies:",
             "",
-            _install_snippet(),
+            _install_snippet(weight_quantizer),
             "",
             "Download this model repository as an OrbitQuant artifact, then load "
             "the source Diffusers pipeline with the quantized component patched in:",
@@ -564,15 +582,14 @@ def render_model_card(
             "Use sequential offload by replacing the final call with "
             "`pipe.enable_sequential_cpu_offload()`.",
             "",
-            _on_the_fly_conversion_snippet(data["source_model_id"]),
+            _on_the_fly_conversion_snippet(data),
             "",
-            "`runtime_mode=\"auto_fused\"` is the default optimized runtime. On "
-            "CUDA, the `kernels` extra provides the Triton packed fallback; a "
-            "locally built native CUDA package is preferred automatically when "
-            "installed. On MPS, build and install the native Metal package from "
-            "the OrbitQuant source tree. See the [OrbitQuant runtime instructions]"
+            "`runtime_mode=\"auto_fused\"` is the default optimized runtime. The "
+            "OrbitQuant wheels for Linux, Windows and Apple Silicon contain the "
+            "compiled kernels; on other platforms `orbitquant kernels-install` "
+            "compiles them. See the [OrbitQuant runtime instructions]"
             "(https://github.com/iamwavecut/OrbitQuant/blob/main/docs/"
-            "kernel-audit.md#local-native-package). Use "
+            "kernel-audit.md#native-libraries). Use "
             "`runtime_mode=\"dequant_bf16\"` only as an explicit compatibility/"
             "debug reference path.",
             "",
@@ -598,8 +615,9 @@ def render_model_card(
             f"- Rotation seed: `{data['rotation_seed']}`",
             f"- Block size: `{data['block_size']}`",
             f"- Block size policy: `{data['block_size_policy']}`",
-            f"- Weight quantizer: `{data.get('weight_quantizer', 'lloyd_max')}`",
-            f"- Codebook: `{data['codebook']}`",
+            f"- Weight quantizer: `{weight_quantizer}`",
+            f"- {'Activation codebook' if weight_quantizer == 'stq' else 'Codebook'}: "
+            f"`{data['codebook']}`",
             f"- Codebook version: `{data['codebook_version']}`",
             f"- Quantized transformer modules: `{len(data['quantized_modules'])}`",
             f"- AdaLN INT4 modules: `{len(data['adaln_modules'])}`",
@@ -632,10 +650,9 @@ def render_model_card(
             "- Guaranteed on-the-fly bounded-memory conversion requires a "
             "safetensors source checkpoint. Unknown architectures have structural "
             "coverage only and require policy inspection plus quality validation.",
-            "- CUDA and MPS `auto_fused` inference requires a packed matmul kernel "
-            "and fails loudly when the required kernel is unavailable. The explicit "
-            "`dequant_bf16` reference mode materializes dequantized weights before "
-            "BF16 matmul.",
+            "- `auto_fused` reads the packed weights with compiled kernels and logs a "
+            "warning when it has to use slower code. The explicit `dequant_bf16` "
+            "reference mode materializes dequantized weights before BF16 matmul.",
             "- Quality depends on the source model and bit setting. Very low-bit "
             "settings can degrade prompt following or visual detail.",
             "",

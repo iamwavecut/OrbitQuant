@@ -25,10 +25,17 @@ TILE_VALUES = TILE * TILE
 STQ_BITS = (2, 3, 4)
 
 # Constants of the packed format, per weight width; orbitquant_stq (C++) holds the same ones.
+# HASH is the multiplier of a window and the masks of its values: the rows of sushi's tables
+# pair1-w16-v1 (2 bits) and spec1-w15 (3 and 4 bits), which have one row per width.
 # UNIT_SCALE turns codebook units into weights of unit variance with the lowest squared error on
 # Gaussian weights, GAUSSIAN_NMSE is that error. INT8_FACTOR turns codebook units into INT8 codes.
-UNIT_SCALE = {2: 1.0325839, 3: 0.8573926, 4: 0.8897471}
-GAUSSIAN_NMSE = {2: 0.0690, 3: 0.0178, 4: 0.0046}
+HASH = {
+    2: (0x3B22BE15, (0x8ED78C13, 0x8ECE8C03)),
+    3: (0x84181FB5, (0x8FE08F80,)),
+    4: (0x3FED4CEF, (0x8FF08FF0,)),
+}
+UNIT_SCALE = {2: 1.0325839, 3: 0.867, 4: 0.8897471}
+GAUSSIAN_NMSE = {2: 0.0690, 3: 0.0176, 4: 0.0046}
 # Weights that the portable decoder expands at once.
 _DECODE_VALUES = 1 << 22
 INT8_FACTOR = {2: 46.545, 3: 32.0, 4: 32.0}
@@ -75,18 +82,14 @@ def _half_sum(products: np.ndarray) -> np.ndarray:
 def get_stq_codebook(bits: int) -> STQCodebook:
     if bits not in STQ_BITS:
         raise ValueError(f"STQ weights support {STQ_BITS} bits, got {bits}")
-    if bits == 2:  # PAIR1
-        window_bits = 16
-        products = np.arange(1 << window_bits, dtype=np.uint32) * np.uint32(0x3B22BE15)
-        rotated = (products << np.uint32(3)) | (products >> np.uint32(29))
-        values = np.stack(
-            [_half_sum(products & 0x8ED78C13), _half_sum(rotated & 0x8ECE8C03)], axis=1
-        )
-    else:  # SPEC1
-        window_bits = 15
-        products = np.arange(1 << window_bits, dtype=np.uint32) * np.uint32(0x3FED4CEF)
-        values = _half_sum(products & 0x8FF08FF0)[:, None]
-    raw = torch.from_numpy(values)
+    multiplier, masks = HASH[bits]
+    window_bits = 16 if bits == 2 else 15
+    products = np.arange(1 << window_bits, dtype=np.uint32) * np.uint32(multiplier)
+    # The second value of a PAIR1 window comes from the product rotated by three bits.
+    rotated = (products << np.uint32(3)) | (products >> np.uint32(29))
+    hashes = (products, rotated)[: len(masks)]
+    values = [_half_sum(value & mask) for value, mask in zip(hashes, masks, strict=True)]
+    raw = torch.from_numpy(np.stack(values, axis=1))
     return STQCodebook(
         bits=bits,
         window_bits=window_bits,

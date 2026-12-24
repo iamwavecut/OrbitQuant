@@ -238,7 +238,6 @@ def test_backend_capabilities_report_partial_and_fallback_kernel_status(monkeypa
     assert capabilities["cpu"]["adaln_quant_optimized"] is False
     assert capabilities["cpu"]["adaln_dequant_optimized"] is False
     assert capabilities["cpu"]["implementation"] == "torch_reference"
-    assert capabilities["cpu"]["hf_kernel_builder_compliant"] is False
     assert capabilities["mps"]["available"] is True
     assert capabilities["mps"]["claim_status"] == "reference_only"
     assert capabilities["mps"]["optimized"] is False
@@ -255,7 +254,6 @@ def test_backend_capabilities_report_partial_and_fallback_kernel_status(monkeypa
     assert capabilities["mps"]["adaln_dequant_optimized"] is False
     assert capabilities["mps"]["implementation"] == "torch_reference_mps"
     assert capabilities["mps"]["upstream_native_mps_op"] is False
-    assert capabilities["mps"]["hf_kernel_builder_compliant"] is False
     assert capabilities["triton_cuda"]["available"] is True
     assert capabilities["triton_cuda"]["claim_status"] == "partial_optimized"
     assert capabilities["triton_cuda"]["optimized"] is True
@@ -276,7 +274,6 @@ def test_backend_capabilities_report_partial_and_fallback_kernel_status(monkeypa
     assert capabilities["triton_cuda"]["full_fusion"] is False
     assert capabilities["triton_cuda"]["implementation"] == "python_triton_orbitquant_pipeline"
     assert capabilities["triton_cuda"]["package_format"] == "python_triton"
-    assert capabilities["triton_cuda"]["hf_kernel_builder_compliant"] is False
 
 
 def test_backend_capabilities_report_mps_metal_partial_kernel(monkeypatch):
@@ -295,7 +292,7 @@ def test_backend_capabilities_report_mps_metal_partial_kernel(monkeypatch):
         capabilities["mps"]["implementation"]
         == "torch_mps_compile_shader_fused_activation+native_packed_matmul"
     )
-    assert capabilities["mps"]["package_format"] == "torch.mps.compile_shader,native_kernel_package"
+    assert capabilities["mps"]["package_format"] == "torch.mps.compile_shader"
     assert (
         capabilities["mps"]["optimized_stage"]
         == "activation_norm_rpbh_quant_rescale,packed_weight_dequant,packed_weight_matmul"
@@ -305,7 +302,6 @@ def test_backend_capabilities_report_mps_metal_partial_kernel(monkeypatch):
         == "activation_norm_rpbh_quant_rescale,packed_weight_dequant,packed_weight_matmul"
     )
     assert capabilities["mps"]["upstream_native_mps_op"] is False
-    assert capabilities["mps"]["hf_kernel_builder_compliant"] is False
     assert capabilities["mps"]["weight_dequant_optimized"] is True
     assert capabilities["mps"]["weight_pack_optimized"] is False
     assert capabilities["mps"]["lowbit_unpack_optimized"] is False
@@ -329,7 +325,6 @@ def test_backend_capabilities_report_mps_metal_partial_kernel(monkeypatch):
     assert capabilities["triton_cuda"]["adaln_quant_optimized"] is False
     assert capabilities["triton_cuda"]["adaln_dequant_optimized"] is False
     assert capabilities["triton_cuda"]["adaln_packed_matmul_optimized"] is False
-    assert capabilities["triton_cuda"]["hf_kernel_builder_compliant"] is False
 
 
 def test_backend_capabilities_report_mps_shader_without_native_matmul(monkeypatch):
@@ -368,7 +363,7 @@ def test_backend_capabilities_report_mps_native_matmul_without_shader(monkeypatc
     assert capabilities["mps"]["claim_status"] == "partial_optimized"
     assert capabilities["mps"]["optimized"] is True
     assert capabilities["mps"]["implementation"] == "native_packed_matmul"
-    assert capabilities["mps"]["package_format"] == "native_kernel_package"
+    assert capabilities["mps"]["package_format"] == "torch.mps.compile_shader"
     assert capabilities["mps"]["optimized_stage"] == "packed_weight_matmul"
     assert capabilities["mps"]["weight_dequant_optimized"] is False
 
@@ -389,7 +384,6 @@ def test_backend_capabilities_label_cpu_native_matmul_as_partial_not_fused(monke
     assert capabilities["cpu"]["implementation"] == (
         "native_exact_packed_matmul+torch_activation_reference"
     )
-    assert capabilities["cpu"]["hf_kernel_builder_compliant"] is True
 
 
 def test_backend_capabilities_report_native_cpu_activation_and_matmul(monkeypatch):
@@ -410,7 +404,6 @@ def test_backend_capabilities_report_native_cpu_activation_and_matmul(monkeypatc
     assert capabilities["cpu"]["implementation"] == (
         "native_exact_activation+native_exact_packed_matmul"
     )
-    assert capabilities["cpu"]["hf_kernel_builder_compliant"] is True
 
 
 def test_backend_capabilities_report_complete_native_cpu_kernel_surface(monkeypatch):
@@ -1175,7 +1168,7 @@ def test_cuda_quantize_linear_modules_keeps_packed_buffers_on_gpu_until_serializ
     quantized = model.transformer_blocks[0]["attn"]["to_q"]
     assert isinstance(quantized, OrbitQuantLinear)
     assert summary.quantization_device == "cuda"
-    assert summary.weight_quantization_backend == "triton_cuda"
+    assert summary.weight_quantization_backend in {"nvrtc_cuda", "triton_cuda"}
     assert quantized.packed_weight_indices is not None
     assert quantized.row_norms is not None
     assert quantized.packed_weight_indices.is_cuda

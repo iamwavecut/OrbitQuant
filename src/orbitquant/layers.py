@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import threading
 import weakref
 from collections.abc import Callable
+from functools import cache
 from itertools import count
 
 import torch
@@ -23,11 +25,14 @@ from orbitquant.kernels import (
     select_backend,
 )
 from orbitquant.kernels.native_packed_matmul import (
+    STQ_DIRECT_ROWS,
     decode_stq_with_native_kernel,
+    matmul_stq_rows_with_native_cpu_kernel,
     matmul_stq_rows_with_native_kernel,
     native_stq_available,
     native_stq_rows_available,
 )
+from orbitquant.kernels.provision import library_detail
 from orbitquant.linear_adapters import canonical_linear_weight, linear_module_spec
 from orbitquant.packing import pack_lowbit, unpack_lowbit
 from orbitquant.rotations import RPBHRotation, get_pre_rotation, get_rpbh_rotation
@@ -57,6 +62,35 @@ _AUTO_FUSED_DEGRADATION_WARNED: set[tuple[int, int, int, str]] = set()
 # finalizers from ever running and retains discarded model weights.
 _COMPILE_REGISTRY: weakref.WeakValueDictionary[int, object] = weakref.WeakValueDictionary()
 _COMPILE_HANDLE_IDS = count(1)
+
+
+@cache
+def _warn_reference_stq_decoder(device_type: str) -> None:
+    logger.warning(
+        "STQ weights decode with PyTorch operations on %s, which is many times slower than the "
+        "compiled decoders: %s",
+        device_type,
+        library_detail(device_type)
+        if device_type in {"cpu", "cuda"}
+        else "this PyTorch has none for the device",
+    )
+
+
+@cache
+def _warn_dense_stq_forward(obstacle: str) -> None:
+    logger.warning(
+        "STQ layers decode a dense weight in every forward instead of using the INT8 GEMM: %s",
+        obstacle,
+    )
+
+
+@cache
+def _warn_dense_cpu_weights(reason: str) -> None:
+    logger.warning(
+        "layers on the CPU keep a dense copy of their weights, because the native CPU library is "
+        "not available: %s",
+        reason,
+    )
 
 
 _SHARED_ACTIVATION_CACHE = threading.local()
@@ -181,6 +215,15 @@ _NATIVE_CPU_PACKED_MATMUL_LOAD_ERROR: object | Exception | None = (
 _TRITON_PACKED_MATMUL_IMPORT_ERROR: object | Exception | None = _PACKED_MATMUL_PROBE_MISSING
 
 
+def _rows(x: torch.Tensor) -> int:
+    return x.numel() // x.shape[-1]
+
+
+def _has_low_precision_tensor_cores(device: torch.device) -> bool:
+    """NVIDIA GPUs multiply INT8 and BF16 on tensor cores from compute capability 8.0 on."""
+    return torch.cuda.get_device_capability(device)[0] >= 8
+
+
 def _torch_uses_hip() -> bool:
     return bool(getattr(torch.version, "hip", None))
 
@@ -299,6 +342,7 @@ def _quantize_weight_bounded(
     quantization_device: torch.device | None = None,
     pre_rotation: RPBHRotation | None = None,
     stq: bool = False,
+    module_name: str = "the weight",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a matrix with workspace bounded by one aligned row tile.
 
@@ -343,6 +387,11 @@ def _quantize_weight_bounded(
             quantization_weight = tile.to(torch.float32)
             row_norms = quantization_weight.norm(dim=-1)
         if stq:
+            if not torch.isfinite(row_norms).all():
+                raise ValueError(
+                    f"{module_name} has NaN or infinite values in rows {row_start} to "
+                    f"{row_end - 1}: STQ cannot encode it"
+                )
             packed_tile, row_norms = _quantize_weight_stq(
                 quantization_weight, row_norms, rotation=rotation, bits=bits, eps=eps
             )
@@ -754,6 +803,7 @@ class OrbitQuantLinear(nn.Module):
                 quantization_device=quantization_device,
                 pre_rotation=pre_rotation,
                 stq=stq,
+                module_name=module_name,
             )
         gain = output_gain(config, in_features, stq=stq)
         if gain != 1.0:
@@ -1043,8 +1093,10 @@ class OrbitQuantLinear(nn.Module):
             or self.weight_bits != 4
             or self.activation_bits != 4
             or self.in_features % 64 != 0
+            or not _has_low_precision_tensor_cores(x.device)
         ):
             return False
+
         def probe() -> bool:
             try:
                 from orbitquant.kernels.native_packed_matmul import (
@@ -1233,10 +1285,9 @@ class OrbitQuantLinear(nn.Module):
         logger.warning(
             "auto_fused could not use the optimized packed kernels for a "
             "W%dA%d %dx%d layer and fell back to %s. Native kernels were "
-            "unavailable (%s). Run `orbitquant kernels-install` "
-            "to compile them; `orbitquant kernels-status` "
-            "explains the resolution. Set ORBITQUANT_STRICT_PACKED=1 to "
-            "forbid the transient dequant fallback.",
+            "unavailable (%s). `orbitquant kernels-status` shows the libraries. "
+            "Set ORBITQUANT_STRICT_PACKED=1 to forbid the transient dequant "
+            "fallback.",
             self.weight_bits,
             self.activation_bits,
             self.out_features,
@@ -1248,8 +1299,10 @@ class OrbitQuantLinear(nn.Module):
     def _resolve_auto_fused_runtime(self, x: torch.Tensor) -> str:
         device_type = x.device.type
         if device_type == "cpu":
-            if _native_cpu_packed_matmul_load_error() is None:
+            native_error = _native_cpu_packed_matmul_load_error()
+            if native_error is None:
                 return "native_packed_matmul"
+            _warn_dense_cpu_weights(str(native_error))
             return "dequant_bf16"
         if device_type == "cuda":
             if _torch_uses_hip():
@@ -1269,8 +1322,16 @@ class OrbitQuantLinear(nn.Module):
                 )
             native_error = _native_packed_matmul_load_error()
             if native_error is None:
+                # Older GPUs run large packed products without tensor cores; the dense product
+                # of PyTorch is faster there.
+                if (
+                    not _has_low_precision_tensor_cores(x.device)
+                    and _rows(x) > STQ_DIRECT_ROWS
+                    and self._transient_dequant_allowed()
+                ):
+                    return "dequant_transient"
                 return "native_packed_matmul"
-            # Without the native package the only packed CUDA path is the
+            # Without the native library the only packed CUDA path is the
             # generic Triton GEMM, which re-decodes the packed weight for
             # every row tile: measured 5.3x slower than BF16 end to end on a
             # 4608-wide DiT. A per-forward transient dequant (peak overhead of
@@ -1385,24 +1446,29 @@ class OrbitQuantLinear(nn.Module):
         dequantized = weight.to(dtype=dtype)
         return _finish(dequantized)
 
+    def _stq_row_scales(self, device: torch.device) -> torch.Tensor:
+        return self.row_norms.to(device=device, dtype=torch.float32) * self.in_features**-0.5
+
     def _decode_stq_weight(self, *, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         """STQ tiles -> the rotated weight ``[out, in]`` at ``dtype``."""
         shape = {"out_features": self.out_features, "in_features": self.in_features}
         packed = self.packed_weight_indices.to(device=device)
-        scales = self.row_norms.to(device=device, dtype=torch.float32) * self.in_features**-0.5
-        if device.type == "mps":
-            from orbitquant.kernels.mps import mps_metal_available
+        scales = self._stq_row_scales(device)
+        if dtype in _STQ_DECODE_DTYPES:
+            if device.type == "mps":
+                from orbitquant.kernels.mps import mps_metal_available
 
-            if mps_metal_available() and dtype in _STQ_DECODE_DTYPES:
-                from orbitquant.kernels.mps_stq import decode_stq_with_mps
+                if mps_metal_available():
+                    from orbitquant.kernels.mps_stq import decode_stq_with_mps
 
-                return decode_stq_with_mps(
+                    return decode_stq_with_mps(
+                        packed, scales, bits=self.weight_bits, dtype=dtype, **shape
+                    )
+            if native_stq_available(device.type):
+                return decode_stq_with_native_kernel(
                     packed, scales, bits=self.weight_bits, dtype=dtype, **shape
                 )
-        if native_stq_available(device.type) and dtype in _STQ_DECODE_DTYPES:
-            return decode_stq_with_native_kernel(
-                packed, scales, bits=self.weight_bits, dtype=dtype, **shape
-            )
+            _warn_reference_stq_decoder(device.type)
         weight = decode_stq(packed, bits=self.weight_bits, **shape)
         return weight.mul_(scales[:, None]).to(dtype=dtype)
 
@@ -1451,7 +1517,8 @@ class OrbitQuantLinear(nn.Module):
         scale = quantizer.scale * weight_scale
         bias = self._bias_for(x.device, x.dtype)
         weight = self._int8_weight_for(x.device)
-        if weight is None and native_stq_rows_available(len(rows)):
+        few_rows = x.dtype != torch.float32 and native_stq_rows_available(len(rows))
+        if weight is None and few_rows:
             output = matmul_stq_rows_with_native_kernel(
                 codes,
                 token_scales,
@@ -1481,17 +1548,23 @@ class OrbitQuantLinear(nn.Module):
         )
         return output.reshape(*x.shape[:-1], self.out_features)
 
-    def _stq_cuda_available(self, x: torch.Tensor) -> bool:
-        if not x.is_cuda or _torch_uses_hip() or x.dtype not in (torch.bfloat16, torch.float16):
-            return False
+    def _stq_int8_obstacle(self, x: torch.Tensor) -> str | None:
+        """What keeps this input from the INT8 GEMM of STQ weights, or None."""
+        if not x.is_cuda or _torch_uses_hip():
+            return "it needs an NVIDIA GPU"
+        if x.dtype not in _STQ_DECODE_DTYPES:
+            return f"it does not take {x.dtype} inputs"
         # The INT8 surrogate exists for up to 6-bit activation codebooks.
         if self.activation_codebook is not None and self.activation_bits > 6:
-            return False
+            return (
+                f"it does not take {self.activation_bits}-bit Lloyd-Max activations; "
+                "activation_quantizer='absmax_int8' runs there"
+            )
         if self.rotation.block_size > 4096 and (
             self.rotation.block_size > 16384
             or (self.activation_codebook is None and self.in_features not in (8192, 16384))
         ):
-            return False
+            return f"it does not take RPBH blocks of {self.rotation.block_size}"
 
         def probe() -> bool:
             try:
@@ -1500,22 +1573,32 @@ class OrbitQuantLinear(nn.Module):
                 return False
             return True
 
-        return self._cached_runtime_probe("triton_stq", probe)
+        return None if self._cached_runtime_probe("triton_stq", probe) else "it needs Triton"
 
     def _resolve_stq_runtime(self, x: torch.Tensor) -> str:
         """STQ tiles run through the INT8 GEMM on CUDA; elsewhere, and for inputs that path does
         not take, each forward decodes the weight for one dense product."""
         mode = self.runtime_mode
-        if mode in {"auto_fused", "native_packed_matmul", "triton_packed_matmul"}:
-            if self._stq_cuda_available(x):
+        if mode not in {"auto_fused", "native_packed_matmul", "triton_packed_matmul"}:
+            return mode
+        obstacle = self._stq_int8_obstacle(x)
+        if mode == "triton_packed_matmul":
+            if obstacle is not None:
+                raise RuntimeError(f"triton_packed_matmul cannot run this STQ layer: {obstacle}")
+            return mode
+        if obstacle is None:
+            # Without tensor cores the dense product of PyTorch is faster for many rows.
+            if _rows(x) <= STQ_DIRECT_ROWS or _has_low_precision_tensor_cores(x.device):
                 return "triton_packed_matmul"
-            if mode == "triton_packed_matmul":
-                raise RuntimeError(
-                    "triton_packed_matmul of STQ weights requires BF16 or FP16 inputs on CUDA, "
-                    "Triton, and absmax INT8 or at most 6-bit Lloyd-Max activations"
-                )
-            return "dequant_transient"
-        return mode
+        elif x.is_cuda and sys.platform == "linux":
+            # PyTorch has no Triton on Windows, so nothing can be done there.
+            _warn_dense_stq_forward(obstacle)
+        if x.device.type == "cpu" and not native_stq_available():
+            # Decoding with PyTorch in every forward would dominate: keep the dense weight, as
+            # Lloyd-Max layers do without the native library.
+            _warn_dense_cpu_weights(library_detail("cpu"))
+            return "dequant_bf16"
+        return "dequant_transient"
 
     def _absmax_int8_activations(self, x: torch.Tensor) -> torch.Tensor:
         """Rotated input as per-token absmax INT8 values, the fused runtime's 8-bit numerics."""
@@ -2126,6 +2209,20 @@ class OrbitQuantLinear(nn.Module):
                 block_k=self.packed_matmul_block_k,
             )
 
+        if (
+            stq
+            and runtime_mode == "dequant_transient"
+            and x.device.type == "cpu"
+            and rotated_x.dtype in _STQ_DECODE_DTYPES
+            and native_stq_rows_available(_rows(x), "cpu")
+        ):
+            return matmul_stq_rows_with_native_cpu_kernel(
+                rotated_x,
+                self.packed_weight_indices,
+                self._stq_row_scales(x.device),
+                bits=self.weight_bits,
+                bias=bias,
+            )
         weight = self._dequantize_weight(
             device=x.device,
             dtype=rotated_x.dtype,

@@ -522,6 +522,15 @@ def _hf_artifact_audit_summary(payload: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
+def _add_weight_quantizer_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--weight-quantizer",
+        default="auto",
+        choices=["auto", "stq", "lloyd_max"],
+        help="weight format; auto takes stq at 2 to 4 bits and lloyd_max above",
+    )
+
+
 def _parse_block_size(value: str) -> int | str:
     if value == "paper":
         return value
@@ -760,6 +769,7 @@ def main(argv: list[str] | None = None) -> int:
     kernel_bench_parser.add_argument("--out-features", type=int, default=3072)
     kernel_bench_parser.add_argument("--weight-bits", type=int, default=4)
     kernel_bench_parser.add_argument("--activation-bits", type=int, default=4)
+    _add_weight_quantizer_argument(kernel_bench_parser)
     kernel_bench_parser.add_argument("--block-size", type=_parse_block_size, default="paper")
     kernel_bench_parser.add_argument(
         "--activation-kernel-backend",
@@ -791,6 +801,7 @@ def main(argv: list[str] | None = None) -> int:
     quantize_bench_parser.add_argument("--hidden-features", type=int)
     quantize_bench_parser.add_argument("--weight-bits", type=int, default=4)
     quantize_bench_parser.add_argument("--activation-bits", type=int, default=4)
+    _add_weight_quantizer_argument(quantize_bench_parser)
     quantize_bench_parser.add_argument("--block-size", type=_parse_block_size, default="paper")
     quantize_bench_parser.add_argument("--source-device", default="cpu")
     quantize_bench_parser.add_argument("--quantization-device", default="auto")
@@ -912,6 +923,7 @@ def main(argv: list[str] | None = None) -> int:
     quantize_parser.add_argument("--target-policy", default="auto")
     quantize_parser.add_argument("--weight-bits", type=int, default=4)
     quantize_parser.add_argument("--activation-bits", type=int, default=4)
+    _add_weight_quantizer_argument(quantize_parser)
     quantize_parser.add_argument("--rotation-seed", type=int, default=0)
     quantize_parser.add_argument("--block-size", type=_parse_block_size, default="paper")
     quantize_parser.add_argument(
@@ -1410,6 +1422,7 @@ def main(argv: list[str] | None = None) -> int:
                     out_features=args.out_features,
                     weight_bits=args.weight_bits,
                     activation_bits=args.activation_bits,
+                    weight_quantizer=args.weight_quantizer,
                     block_size=args.block_size,
                     activation_kernel_backend=args.activation_kernel_backend,
                     runtime_mode=args.runtime_mode,
@@ -1436,6 +1449,7 @@ def main(argv: list[str] | None = None) -> int:
                     hidden_features=args.hidden_features,
                     weight_bits=args.weight_bits,
                     activation_bits=args.activation_bits,
+                    weight_quantizer=args.weight_quantizer,
                     block_size=args.block_size,
                     source_device=args.source_device,
                     quantization_device=args.quantization_device,
@@ -1559,6 +1573,7 @@ def main(argv: list[str] | None = None) -> int:
         config = OrbitQuantConfig(
             weight_bits=args.weight_bits,
             activation_bits=args.activation_bits,
+            weight_quantizer=args.weight_quantizer,
             target_policy=target_policy,
             rotation_seed=args.rotation_seed,
             block_size=args.block_size,

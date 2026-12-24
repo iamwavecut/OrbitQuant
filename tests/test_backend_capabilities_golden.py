@@ -165,10 +165,10 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'device_types': ['cpu'],
                 'implementation': 'torch_reference',
                 'package_format': 'torch_reference',
-                'hf_kernel_builder_compliant': False,
                 'notes': 'Activation quantization uses the reference PyTorch CPU path. The main '
                          'linear matmul uses the reference PyTorch CPU path. AdaLN uses the '
-                         'explicit BF16 dequantization path.'},
+                         'explicit BF16 dequantization path. STQ weights decode to a dense '
+                         'floating-point matrix in every forward.'},
         "mps": {'available': False,
                 'claim_status': 'reference_only',
                 'optimized': False,
@@ -186,10 +186,9 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'implementation': 'torch_reference_mps',
                 'package_format': 'torch_reference',
                 'upstream_native_mps_op': False,
-                'hf_kernel_builder_compliant': False,
-                'notes': 'Runs the reference PyTorch path on MPS tensors; native Metal shader '
-                         'support and the native packed matmul package are not available in this '
-                         'environment.'},
+                'notes': 'Runs the reference PyTorch path on MPS tensors; Metal shaders are not '
+                         'available in this environment. STQ weights decode to a dense '
+                         'floating-point matrix in every forward.'},
         "triton_cuda": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -206,17 +205,17 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline',
                         'package_format': 'python_triton',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'Triton handles runtime activation norm, RPBH/FWHT rotation, '
                                  'codebook lookup/rescale, packed weight dequant, packed weight '
                                  'matmul, offline low-bit pack/unpack, offline weight RPBH/FWHT '
                                  'codebook indexing with direct low-bit packing, and AdaLN INT4 '
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
-                                 'auto_fused runtime prefers packed low-bit matmul when a native '
-                                 'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts. STQ '
-                                 'weights decode to a transient INT8 matrix for the Triton '
-                                 'INT8 GEMM.'},
+                                 'auto_fused runtime prefers packed low-bit matmul when a native'
+                                 ' or Triton packed kernel is available; full-model speedup '
+                                 'claims still require separate benchmark artifacts. STQ weights'
+                                 ' run as an INT8 GEMM: up to 8 rows against the packed tiles '
+                                 'with the CUDA library, more rows against a transient INT8 '
+                                 'matrix.'},
         "triton_rocm": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -233,7 +232,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline_rocm_candidate',
                         'package_format': 'python_triton_rocm',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'PyTorch exposes HIP tensors through the cuda device type. The '
                                  'candidate reuses the exact packed Triton pipeline without '
                                  'loading CUDA-native extensions. It remains experimental until '
@@ -255,7 +253,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                        'device_types': ['xpu'],
                        'implementation': 'python_triton_orbitquant_pipeline_xpu_candidate',
                        'package_format': 'python_triton_xpu',
-                       'hf_kernel_builder_compliant': False,
                        'notes': 'The candidate reuses the exact packed Triton pipeline on '
                                 'torch.xpu. It remains explicit-only and experimental until '
                                 'correctness, memory, profiler, and performance evidence is '
@@ -277,13 +274,13 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'adaln_packed_matmul_optimized': True,
                 'device_types': ['cpu'],
                 'implementation': _CPU_IMPL_NATIVE_ALL,
-                'package_format': 'native_kernel_package_torch_stable_abi',
-                'hf_kernel_builder_compliant': True,
+                'package_format': 'torch_stable_abi_library',
                 'notes': 'The native exact activation pipeline performs FP32 token norm, '
                          'RPBH/FWHT, codebook assignment, and rescale. Native exact packed '
                          'matmul consumes low-bit weights without a full floating-point cache. '
                          'Native packed INT4 AdaLN matmul consumes group-64 weights without a '
-                         'full floating-point cache.'},
+                         'full floating-point cache. STQ weights decode to a dense '
+                         'floating-point matrix in every forward.'},
         "mps": {'available': False,
                 'claim_status': 'reference_only',
                 'optimized': False,
@@ -301,10 +298,9 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'implementation': 'torch_reference_mps',
                 'package_format': 'torch_reference',
                 'upstream_native_mps_op': False,
-                'hf_kernel_builder_compliant': False,
-                'notes': 'Runs the reference PyTorch path on MPS tensors; native Metal shader '
-                         'support and the native packed matmul package are not available in this '
-                         'environment.'},
+                'notes': 'Runs the reference PyTorch path on MPS tensors; Metal shaders are not '
+                         'available in this environment. STQ weights decode to a dense '
+                         'floating-point matrix in every forward.'},
         "triton_cuda": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -321,17 +317,17 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline',
                         'package_format': 'python_triton',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'Triton handles runtime activation norm, RPBH/FWHT rotation, '
                                  'codebook lookup/rescale, packed weight dequant, packed weight '
                                  'matmul, offline low-bit pack/unpack, offline weight RPBH/FWHT '
                                  'codebook indexing with direct low-bit packing, and AdaLN INT4 '
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
-                                 'auto_fused runtime prefers packed low-bit matmul when a native '
-                                 'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts. STQ '
-                                 'weights decode to a transient INT8 matrix for the Triton '
-                                 'INT8 GEMM.'},
+                                 'auto_fused runtime prefers packed low-bit matmul when a native'
+                                 ' or Triton packed kernel is available; full-model speedup '
+                                 'claims still require separate benchmark artifacts. STQ weights'
+                                 ' run as an INT8 GEMM: up to 8 rows against the packed tiles '
+                                 'with the CUDA library, more rows against a transient INT8 '
+                                 'matrix.'},
         "triton_rocm": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -348,7 +344,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline_rocm_candidate',
                         'package_format': 'python_triton_rocm',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'PyTorch exposes HIP tensors through the cuda device type. The '
                                  'candidate reuses the exact packed Triton pipeline without '
                                  'loading CUDA-native extensions. It remains experimental until '
@@ -370,7 +365,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                        'device_types': ['xpu'],
                        'implementation': 'python_triton_orbitquant_pipeline_xpu_candidate',
                        'package_format': 'python_triton_xpu',
-                       'hf_kernel_builder_compliant': False,
                        'notes': 'The candidate reuses the exact packed Triton pipeline on '
                                 'torch.xpu. It remains explicit-only and experimental until '
                                 'correctness, memory, profiler, and performance evidence is '
@@ -392,12 +386,12 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'adaln_packed_matmul_optimized': False,
                 'device_types': ['cpu'],
                 'implementation': 'native_exact_activation+reference_weight_matmul',
-                'package_format': 'native_kernel_package_torch_stable_abi',
-                'hf_kernel_builder_compliant': True,
+                'package_format': 'torch_stable_abi_library',
                 'notes': 'The native exact activation pipeline performs FP32 token norm, '
                          'RPBH/FWHT, codebook assignment, and rescale. The main linear matmul '
                          'uses the reference PyTorch CPU path. AdaLN uses the explicit BF16 '
-                         'dequantization path.'},
+                         'dequantization path. STQ weights decode to a dense floating-point '
+                         'matrix in every forward.'},
         "mps": {'available': False,
                 'claim_status': 'reference_only',
                 'optimized': False,
@@ -415,10 +409,9 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'implementation': 'torch_reference_mps',
                 'package_format': 'torch_reference',
                 'upstream_native_mps_op': False,
-                'hf_kernel_builder_compliant': False,
-                'notes': 'Runs the reference PyTorch path on MPS tensors; native Metal shader '
-                         'support and the native packed matmul package are not available in this '
-                         'environment.'},
+                'notes': 'Runs the reference PyTorch path on MPS tensors; Metal shaders are not '
+                         'available in this environment. STQ weights decode to a dense '
+                         'floating-point matrix in every forward.'},
         "triton_cuda": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -435,17 +428,17 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline',
                         'package_format': 'python_triton',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'Triton handles runtime activation norm, RPBH/FWHT rotation, '
                                  'codebook lookup/rescale, packed weight dequant, packed weight '
                                  'matmul, offline low-bit pack/unpack, offline weight RPBH/FWHT '
                                  'codebook indexing with direct low-bit packing, and AdaLN INT4 '
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
-                                 'auto_fused runtime prefers packed low-bit matmul when a native '
-                                 'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts. STQ '
-                                 'weights decode to a transient INT8 matrix for the Triton '
-                                 'INT8 GEMM.'},
+                                 'auto_fused runtime prefers packed low-bit matmul when a native'
+                                 ' or Triton packed kernel is available; full-model speedup '
+                                 'claims still require separate benchmark artifacts. STQ weights'
+                                 ' run as an INT8 GEMM: up to 8 rows against the packed tiles '
+                                 'with the CUDA library, more rows against a transient INT8 '
+                                 'matrix.'},
         "triton_rocm": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -462,7 +455,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline_rocm_candidate',
                         'package_format': 'python_triton_rocm',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'PyTorch exposes HIP tensors through the cuda device type. The '
                                  'candidate reuses the exact packed Triton pipeline without '
                                  'loading CUDA-native extensions. It remains experimental until '
@@ -484,7 +476,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                        'device_types': ['xpu'],
                        'implementation': 'python_triton_orbitquant_pipeline_xpu_candidate',
                        'package_format': 'python_triton_xpu',
-                       'hf_kernel_builder_compliant': False,
                        'notes': 'The candidate reuses the exact packed Triton pipeline on '
                                 'torch.xpu. It remains explicit-only and experimental until '
                                 'correctness, memory, profiler, and performance evidence is '
@@ -506,12 +497,12 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'adaln_packed_matmul_optimized': True,
                 'device_types': ['cpu'],
                 'implementation': 'torch_reference+native_packed_adaln_int4',
-                'package_format': 'native_kernel_package_torch_stable_abi',
-                'hf_kernel_builder_compliant': True,
+                'package_format': 'torch_stable_abi_library',
                 'notes': 'Activation quantization uses the reference PyTorch CPU path. The main '
                          'linear matmul uses the reference PyTorch CPU path. Native packed INT4 '
                          'AdaLN matmul consumes group-64 weights without a full floating-point '
-                         'cache.'},
+                         'cache. STQ weights decode to a dense floating-point matrix in every '
+                         'forward.'},
         "mps": {'available': False,
                 'claim_status': 'reference_only',
                 'optimized': False,
@@ -529,10 +520,9 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'implementation': 'torch_reference_mps',
                 'package_format': 'torch_reference',
                 'upstream_native_mps_op': False,
-                'hf_kernel_builder_compliant': False,
-                'notes': 'Runs the reference PyTorch path on MPS tensors; native Metal shader '
-                         'support and the native packed matmul package are not available in this '
-                         'environment.'},
+                'notes': 'Runs the reference PyTorch path on MPS tensors; Metal shaders are not '
+                         'available in this environment. STQ weights decode to a dense '
+                         'floating-point matrix in every forward.'},
         "triton_cuda": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -549,17 +539,17 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline',
                         'package_format': 'python_triton',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'Triton handles runtime activation norm, RPBH/FWHT rotation, '
                                  'codebook lookup/rescale, packed weight dequant, packed weight '
                                  'matmul, offline low-bit pack/unpack, offline weight RPBH/FWHT '
                                  'codebook indexing with direct low-bit packing, and AdaLN INT4 '
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
-                                 'auto_fused runtime prefers packed low-bit matmul when a native '
-                                 'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts. STQ '
-                                 'weights decode to a transient INT8 matrix for the Triton '
-                                 'INT8 GEMM.'},
+                                 'auto_fused runtime prefers packed low-bit matmul when a native'
+                                 ' or Triton packed kernel is available; full-model speedup '
+                                 'claims still require separate benchmark artifacts. STQ weights'
+                                 ' run as an INT8 GEMM: up to 8 rows against the packed tiles '
+                                 'with the CUDA library, more rows against a transient INT8 '
+                                 'matrix.'},
         "triton_rocm": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -576,7 +566,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline_rocm_candidate',
                         'package_format': 'python_triton_rocm',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'PyTorch exposes HIP tensors through the cuda device type. The '
                                  'candidate reuses the exact packed Triton pipeline without '
                                  'loading CUDA-native extensions. It remains experimental until '
@@ -598,7 +587,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                        'device_types': ['xpu'],
                        'implementation': 'python_triton_orbitquant_pipeline_xpu_candidate',
                        'package_format': 'python_triton_xpu',
-                       'hf_kernel_builder_compliant': False,
                        'notes': 'The candidate reuses the exact packed Triton pipeline on '
                                 'torch.xpu. It remains explicit-only and experimental until '
                                 'correctness, memory, profiler, and performance evidence is '
@@ -621,10 +609,10 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'device_types': ['cpu'],
                 'implementation': 'torch_reference',
                 'package_format': 'torch_reference',
-                'hf_kernel_builder_compliant': False,
                 'notes': 'Activation quantization uses the reference PyTorch CPU path. The main '
                          'linear matmul uses the reference PyTorch CPU path. AdaLN uses the '
-                         'explicit BF16 dequantization path.'},
+                         'explicit BF16 dequantization path. STQ weights decode to a dense '
+                         'floating-point matrix in every forward.'},
         "mps": {'available': True,
                 'claim_status': 'partial_optimized',
                 'optimized': True,
@@ -640,12 +628,12 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'adaln_packed_matmul_optimized': False,
                 'device_types': ['mps'],
                 'implementation': 'torch_mps_compile_shader_fused_activation+native_packed_matmul',
-                'package_format': 'torch.mps.compile_shader,native_kernel_package',
+                'package_format': 'torch.mps.compile_shader',
                 'upstream_native_mps_op': False,
-                'hf_kernel_builder_compliant': False,
                 'notes': 'Fused Metal shaders handle activation norm, RPBH/FWHT rotation, '
-                         'codebook lookup/rescale, and packed weight dequant. The native packed '
-                         'matmul package handles packed low-bit matmul.'},
+                         'codebook lookup/rescale, packed weight dequant, and the packed matmul '
+                         'of Lloyd-Max weights. STQ weights decode to a dense floating-point '
+                         'matrix in every forward.'},
         "triton_cuda": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -662,17 +650,17 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline',
                         'package_format': 'python_triton',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'Triton handles runtime activation norm, RPBH/FWHT rotation, '
                                  'codebook lookup/rescale, packed weight dequant, packed weight '
                                  'matmul, offline low-bit pack/unpack, offline weight RPBH/FWHT '
                                  'codebook indexing with direct low-bit packing, and AdaLN INT4 '
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
-                                 'auto_fused runtime prefers packed low-bit matmul when a native '
-                                 'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts. STQ '
-                                 'weights decode to a transient INT8 matrix for the Triton '
-                                 'INT8 GEMM.'},
+                                 'auto_fused runtime prefers packed low-bit matmul when a native'
+                                 ' or Triton packed kernel is available; full-model speedup '
+                                 'claims still require separate benchmark artifacts. STQ weights'
+                                 ' run as an INT8 GEMM: up to 8 rows against the packed tiles '
+                                 'with the CUDA library, more rows against a transient INT8 '
+                                 'matrix.'},
         "triton_rocm": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -689,7 +677,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline_rocm_candidate',
                         'package_format': 'python_triton_rocm',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'PyTorch exposes HIP tensors through the cuda device type. The '
                                  'candidate reuses the exact packed Triton pipeline without '
                                  'loading CUDA-native extensions. It remains experimental until '
@@ -711,7 +698,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                        'device_types': ['xpu'],
                        'implementation': 'python_triton_orbitquant_pipeline_xpu_candidate',
                        'package_format': 'python_triton_xpu',
-                       'hf_kernel_builder_compliant': False,
                        'notes': 'The candidate reuses the exact packed Triton pipeline on '
                                 'torch.xpu. It remains explicit-only and experimental until '
                                 'correctness, memory, profiler, and performance evidence is '
@@ -734,10 +720,10 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'device_types': ['cpu'],
                 'implementation': 'torch_reference',
                 'package_format': 'torch_reference',
-                'hf_kernel_builder_compliant': False,
                 'notes': 'Activation quantization uses the reference PyTorch CPU path. The main '
                          'linear matmul uses the reference PyTorch CPU path. AdaLN uses the '
-                         'explicit BF16 dequantization path.'},
+                         'explicit BF16 dequantization path. STQ weights decode to a dense '
+                         'floating-point matrix in every forward.'},
         "mps": {'available': True,
                 'claim_status': 'partial_optimized',
                 'optimized': True,
@@ -753,12 +739,12 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'adaln_packed_matmul_optimized': False,
                 'device_types': ['mps'],
                 'implementation': 'native_packed_matmul',
-                'package_format': 'native_kernel_package',
+                'package_format': 'torch.mps.compile_shader',
                 'upstream_native_mps_op': False,
-                'hf_kernel_builder_compliant': False,
-                'notes': 'The native packed matmul package handles packed low-bit matmul. '
-                         'Activation quantization helpers use the reference PyTorch path in this '
-                         'environment.'},
+                'notes': 'A Metal shader handles the packed matmul of Lloyd-Max weights. '
+                         'Activation quantization helpers use the reference PyTorch path in this'
+                         ' environment. STQ weights decode to a dense floating-point matrix in '
+                         'every forward.'},
         "triton_cuda": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -775,17 +761,17 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline',
                         'package_format': 'python_triton',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'Triton handles runtime activation norm, RPBH/FWHT rotation, '
                                  'codebook lookup/rescale, packed weight dequant, packed weight '
                                  'matmul, offline low-bit pack/unpack, offline weight RPBH/FWHT '
                                  'codebook indexing with direct low-bit packing, and AdaLN INT4 '
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
-                                 'auto_fused runtime prefers packed low-bit matmul when a native '
-                                 'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts. STQ '
-                                 'weights decode to a transient INT8 matrix for the Triton '
-                                 'INT8 GEMM.'},
+                                 'auto_fused runtime prefers packed low-bit matmul when a native'
+                                 ' or Triton packed kernel is available; full-model speedup '
+                                 'claims still require separate benchmark artifacts. STQ weights'
+                                 ' run as an INT8 GEMM: up to 8 rows against the packed tiles '
+                                 'with the CUDA library, more rows against a transient INT8 '
+                                 'matrix.'},
         "triton_rocm": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -802,7 +788,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline_rocm_candidate',
                         'package_format': 'python_triton_rocm',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'PyTorch exposes HIP tensors through the cuda device type. The '
                                  'candidate reuses the exact packed Triton pipeline without '
                                  'loading CUDA-native extensions. It remains experimental until '
@@ -824,7 +809,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                        'device_types': ['xpu'],
                        'implementation': 'python_triton_orbitquant_pipeline_xpu_candidate',
                        'package_format': 'python_triton_xpu',
-                       'hf_kernel_builder_compliant': False,
                        'notes': 'The candidate reuses the exact packed Triton pipeline on '
                                 'torch.xpu. It remains explicit-only and experimental until '
                                 'correctness, memory, profiler, and performance evidence is '
@@ -847,10 +831,10 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'device_types': ['cpu'],
                 'implementation': 'torch_reference',
                 'package_format': 'torch_reference',
-                'hf_kernel_builder_compliant': False,
                 'notes': 'Activation quantization uses the reference PyTorch CPU path. The main '
                          'linear matmul uses the reference PyTorch CPU path. AdaLN uses the '
-                         'explicit BF16 dequantization path.'},
+                         'explicit BF16 dequantization path. STQ weights decode to a dense '
+                         'floating-point matrix in every forward.'},
         "mps": {'available': False,
                 'claim_status': 'reference_only',
                 'optimized': False,
@@ -868,10 +852,9 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'implementation': 'torch_reference_mps',
                 'package_format': 'torch_reference',
                 'upstream_native_mps_op': False,
-                'hf_kernel_builder_compliant': False,
-                'notes': 'Runs the reference PyTorch path on MPS tensors; native Metal shader '
-                         'support and the native packed matmul package are not available in this '
-                         'environment.'},
+                'notes': 'Runs the reference PyTorch path on MPS tensors; Metal shaders are not '
+                         'available in this environment. STQ weights decode to a dense '
+                         'floating-point matrix in every forward.'},
         "triton_cuda": {'available': True,
                         'claim_status': 'partial_optimized',
                         'optimized': True,
@@ -888,17 +871,17 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline',
                         'package_format': 'python_triton',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'Triton handles runtime activation norm, RPBH/FWHT rotation, '
                                  'codebook lookup/rescale, packed weight dequant, packed weight '
                                  'matmul, offline low-bit pack/unpack, offline weight RPBH/FWHT '
                                  'codebook indexing with direct low-bit packing, and AdaLN INT4 '
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
-                                 'auto_fused runtime prefers packed low-bit matmul when a native '
-                                 'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts. STQ '
-                                 'weights decode to a transient INT8 matrix for the Triton '
-                                 'INT8 GEMM.'},
+                                 'auto_fused runtime prefers packed low-bit matmul when a native'
+                                 ' or Triton packed kernel is available; full-model speedup '
+                                 'claims still require separate benchmark artifacts. STQ weights'
+                                 ' run as an INT8 GEMM: up to 8 rows against the packed tiles '
+                                 'with the CUDA library, more rows against a transient INT8 '
+                                 'matrix.'},
         "triton_rocm": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -915,7 +898,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline_rocm_candidate',
                         'package_format': 'python_triton_rocm',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'PyTorch exposes HIP tensors through the cuda device type. The '
                                  'candidate reuses the exact packed Triton pipeline without '
                                  'loading CUDA-native extensions. It remains experimental until '
@@ -937,7 +919,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                        'device_types': ['xpu'],
                        'implementation': 'python_triton_orbitquant_pipeline_xpu_candidate',
                        'package_format': 'python_triton_xpu',
-                       'hf_kernel_builder_compliant': False,
                        'notes': 'The candidate reuses the exact packed Triton pipeline on '
                                 'torch.xpu. It remains explicit-only and experimental until '
                                 'correctness, memory, profiler, and performance evidence is '
@@ -960,10 +941,10 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'device_types': ['cpu'],
                 'implementation': 'torch_reference',
                 'package_format': 'torch_reference',
-                'hf_kernel_builder_compliant': False,
                 'notes': 'Activation quantization uses the reference PyTorch CPU path. The main '
                          'linear matmul uses the reference PyTorch CPU path. AdaLN uses the '
-                         'explicit BF16 dequantization path.'},
+                         'explicit BF16 dequantization path. STQ weights decode to a dense '
+                         'floating-point matrix in every forward.'},
         "mps": {'available': False,
                 'claim_status': 'reference_only',
                 'optimized': False,
@@ -981,10 +962,9 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'implementation': 'torch_reference_mps',
                 'package_format': 'torch_reference',
                 'upstream_native_mps_op': False,
-                'hf_kernel_builder_compliant': False,
-                'notes': 'Runs the reference PyTorch path on MPS tensors; native Metal shader '
-                         'support and the native packed matmul package are not available in this '
-                         'environment.'},
+                'notes': 'Runs the reference PyTorch path on MPS tensors; Metal shaders are not '
+                         'available in this environment. STQ weights decode to a dense '
+                         'floating-point matrix in every forward.'},
         "triton_cuda": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -1001,17 +981,17 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline',
                         'package_format': 'python_triton',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'Triton handles runtime activation norm, RPBH/FWHT rotation, '
                                  'codebook lookup/rescale, packed weight dequant, packed weight '
                                  'matmul, offline low-bit pack/unpack, offline weight RPBH/FWHT '
                                  'codebook indexing with direct low-bit packing, and AdaLN INT4 '
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
-                                 'auto_fused runtime prefers packed low-bit matmul when a native '
-                                 'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts. STQ '
-                                 'weights decode to a transient INT8 matrix for the Triton '
-                                 'INT8 GEMM.'},
+                                 'auto_fused runtime prefers packed low-bit matmul when a native'
+                                 ' or Triton packed kernel is available; full-model speedup '
+                                 'claims still require separate benchmark artifacts. STQ weights'
+                                 ' run as an INT8 GEMM: up to 8 rows against the packed tiles '
+                                 'with the CUDA library, more rows against a transient INT8 '
+                                 'matrix.'},
         "triton_rocm": {'available': True,
                         'claim_status': 'experimental_unverified',
                         'optimized': False,
@@ -1028,7 +1008,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline_rocm_candidate',
                         'package_format': 'python_triton_rocm',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'PyTorch exposes HIP tensors through the cuda device type. The '
                                  'candidate reuses the exact packed Triton pipeline without '
                                  'loading CUDA-native extensions. It remains experimental until '
@@ -1050,7 +1029,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                        'device_types': ['xpu'],
                        'implementation': 'python_triton_orbitquant_pipeline_xpu_candidate',
                        'package_format': 'python_triton_xpu',
-                       'hf_kernel_builder_compliant': False,
                        'notes': 'The candidate reuses the exact packed Triton pipeline on '
                                 'torch.xpu. It remains explicit-only and experimental until '
                                 'correctness, memory, profiler, and performance evidence is '
@@ -1073,10 +1051,10 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'device_types': ['cpu'],
                 'implementation': 'torch_reference',
                 'package_format': 'torch_reference',
-                'hf_kernel_builder_compliant': False,
                 'notes': 'Activation quantization uses the reference PyTorch CPU path. The main '
                          'linear matmul uses the reference PyTorch CPU path. AdaLN uses the '
-                         'explicit BF16 dequantization path.'},
+                         'explicit BF16 dequantization path. STQ weights decode to a dense '
+                         'floating-point matrix in every forward.'},
         "mps": {'available': False,
                 'claim_status': 'reference_only',
                 'optimized': False,
@@ -1094,10 +1072,9 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'implementation': 'torch_reference_mps',
                 'package_format': 'torch_reference',
                 'upstream_native_mps_op': False,
-                'hf_kernel_builder_compliant': False,
-                'notes': 'Runs the reference PyTorch path on MPS tensors; native Metal shader '
-                         'support and the native packed matmul package are not available in this '
-                         'environment.'},
+                'notes': 'Runs the reference PyTorch path on MPS tensors; Metal shaders are not '
+                         'available in this environment. STQ weights decode to a dense '
+                         'floating-point matrix in every forward.'},
         "triton_cuda": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -1114,17 +1091,17 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline',
                         'package_format': 'python_triton',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'Triton handles runtime activation norm, RPBH/FWHT rotation, '
                                  'codebook lookup/rescale, packed weight dequant, packed weight '
                                  'matmul, offline low-bit pack/unpack, offline weight RPBH/FWHT '
                                  'codebook indexing with direct low-bit packing, and AdaLN INT4 '
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
-                                 'auto_fused runtime prefers packed low-bit matmul when a native '
-                                 'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts. STQ '
-                                 'weights decode to a transient INT8 matrix for the Triton '
-                                 'INT8 GEMM.'},
+                                 'auto_fused runtime prefers packed low-bit matmul when a native'
+                                 ' or Triton packed kernel is available; full-model speedup '
+                                 'claims still require separate benchmark artifacts. STQ weights'
+                                 ' run as an INT8 GEMM: up to 8 rows against the packed tiles '
+                                 'with the CUDA library, more rows against a transient INT8 '
+                                 'matrix.'},
         "triton_rocm": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -1141,7 +1118,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline_rocm_candidate',
                         'package_format': 'python_triton_rocm',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'PyTorch exposes HIP tensors through the cuda device type. The '
                                  'candidate reuses the exact packed Triton pipeline without '
                                  'loading CUDA-native extensions. It remains experimental until '
@@ -1163,7 +1139,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                        'device_types': ['xpu'],
                        'implementation': 'python_triton_orbitquant_pipeline_xpu_candidate',
                        'package_format': 'python_triton_xpu',
-                       'hf_kernel_builder_compliant': False,
                        'notes': 'The candidate reuses the exact packed Triton pipeline on '
                                 'torch.xpu. It remains explicit-only and experimental until '
                                 'correctness, memory, profiler, and performance evidence is '
@@ -1185,12 +1160,12 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'adaln_packed_matmul_optimized': True,
                 'device_types': ['cpu'],
                 'implementation': _CPU_IMPL_MATMUL_ADALN,
-                'package_format': 'native_kernel_package_torch_stable_abi',
-                'hf_kernel_builder_compliant': True,
+                'package_format': 'torch_stable_abi_library',
                 'notes': 'Activation quantization uses the reference PyTorch CPU path. Native '
                          'exact packed matmul consumes low-bit weights without a full '
                          'floating-point cache. Native packed INT4 AdaLN matmul consumes '
-                         'group-64 weights without a full floating-point cache.'},
+                         'group-64 weights without a full floating-point cache. STQ weights '
+                         'decode to a dense floating-point matrix in every forward.'},
         "mps": {'available': True,
                 'claim_status': 'partial_optimized',
                 'optimized': True,
@@ -1208,10 +1183,10 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                 'implementation': 'torch_mps_compile_shader_fused_activation',
                 'package_format': 'torch.mps.compile_shader',
                 'upstream_native_mps_op': False,
-                'hf_kernel_builder_compliant': False,
                 'notes': 'Fused Metal shaders handle activation norm, RPBH/FWHT rotation, '
-                         'codebook lookup/rescale, and packed weight dequant. The native packed '
-                         'matmul package is not available in this environment.'},
+                         'codebook lookup/rescale, and packed weight dequant. The packed matmul '
+                         'shader is not available in this environment. STQ weights decode to a '
+                         'dense floating-point matrix in every forward.'},
         "triton_cuda": {'available': True,
                         'claim_status': 'partial_optimized',
                         'optimized': True,
@@ -1228,17 +1203,17 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline',
                         'package_format': 'python_triton',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'Triton handles runtime activation norm, RPBH/FWHT rotation, '
                                  'codebook lookup/rescale, packed weight dequant, packed weight '
                                  'matmul, offline low-bit pack/unpack, offline weight RPBH/FWHT '
                                  'codebook indexing with direct low-bit packing, and AdaLN INT4 '
                                  'RTN quantize/pack, dequant, and packed matmul. The default '
-                                 'auto_fused runtime prefers packed low-bit matmul when a native '
-                                 'or Triton packed kernel is available; full-model speedup '
-                                 'claims still require separate benchmark artifacts. STQ '
-                                 'weights decode to a transient INT8 matrix for the Triton '
-                                 'INT8 GEMM.'},
+                                 'auto_fused runtime prefers packed low-bit matmul when a native'
+                                 ' or Triton packed kernel is available; full-model speedup '
+                                 'claims still require separate benchmark artifacts. STQ weights'
+                                 ' run as an INT8 GEMM: up to 8 rows against the packed tiles '
+                                 'with the CUDA library, more rows against a transient INT8 '
+                                 'matrix.'},
         "triton_rocm": {'available': False,
                         'claim_status': 'unavailable',
                         'optimized': False,
@@ -1255,7 +1230,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                         'device_types': ['cuda'],
                         'implementation': 'python_triton_orbitquant_pipeline_rocm_candidate',
                         'package_format': 'python_triton_rocm',
-                        'hf_kernel_builder_compliant': False,
                         'notes': 'PyTorch exposes HIP tensors through the cuda device type. The '
                                  'candidate reuses the exact packed Triton pipeline without '
                                  'loading CUDA-native extensions. It remains experimental until '
@@ -1277,7 +1251,6 @@ EXPECTED: dict[str, dict[str, dict[str, object]]] = {
                        'device_types': ['xpu'],
                        'implementation': 'python_triton_orbitquant_pipeline_xpu_candidate',
                        'package_format': 'python_triton_xpu',
-                       'hf_kernel_builder_compliant': False,
                        'notes': 'The candidate reuses the exact packed Triton pipeline on '
                                 'torch.xpu. It remains explicit-only and experimental until '
                                 'correctness, memory, profiler, and performance evidence is '

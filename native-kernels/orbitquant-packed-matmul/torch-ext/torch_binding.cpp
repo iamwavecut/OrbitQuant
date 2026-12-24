@@ -18,6 +18,9 @@ STABLE_TORCH_LIBRARY(orbitquant_cpu, ops) {
       "int in_features, int group_size) -> ()");
   ops.def("stq_encode_cpu(Tensor! packed, Tensor weight, int bits) -> ()");
   ops.def("stq_decode_cpu(Tensor! out, Tensor packed, Tensor row_scales, int bits) -> ()");
+  ops.def(
+      "matmul_stq_rows_cpu(Tensor! out, Tensor x, Tensor packed, Tensor row_scales, Tensor bias, "
+      "bool has_bias, int bits) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(orbitquant_cpu, CPU, ops) {
@@ -28,6 +31,7 @@ STABLE_TORCH_LIBRARY_IMPL(orbitquant_cpu, CPU, ops) {
       TORCH_BOX(&matmul_packed_adaln_int4_cpu));
   ops.impl("stq_encode_cpu", TORCH_BOX(&stq_encode_cpu));
   ops.impl("stq_decode_cpu", TORCH_BOX(&stq_decode_cpu));
+  ops.impl("matmul_stq_rows_cpu", TORCH_BOX(&matmul_stq_rows_cpu));
 }
 #elif defined(CUDA_KERNEL)
 STABLE_TORCH_LIBRARY(orbitquant_cuda, ops) {
@@ -58,6 +62,7 @@ STABLE_TORCH_LIBRARY(orbitquant_cuda, ops) {
       "matmul_stq_rows(Tensor! out, Tensor x, Tensor x_scales, Tensor packed, "
       "Tensor row_scales, Tensor bias, bool has_bias, float scale, int bits) -> ()");
   ops.def("stq_decode(Tensor! out, Tensor packed, Tensor row_scales, int bits) -> ()");
+  ops.def("has_code_for(Tensor tensor) -> bool");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(orbitquant_cuda, CUDA, ops) {
@@ -69,5 +74,6 @@ STABLE_TORCH_LIBRARY_IMPL(orbitquant_cuda, CUDA, ops) {
   ops.impl("matmul_int8_rows", TORCH_BOX(&matmul_int8_rows));
   ops.impl("matmul_stq_rows", TORCH_BOX(&matmul_stq_rows));
   ops.impl("stq_decode", TORCH_BOX(&stq_decode));
+  ops.impl("has_code_for", TORCH_BOX(&has_code_for));
 }
 #endif

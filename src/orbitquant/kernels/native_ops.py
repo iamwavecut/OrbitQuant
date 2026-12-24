@@ -15,8 +15,6 @@ import torch
 from orbitquant.kernels import provision
 
 _DEVICE_TYPES = ("cpu", "cuda", "mps")
-# Binaries exist for these GPU generations and newer ones of the same line.
-_CUDA_MINIMUM_CAPABILITY = (7, 0)
 
 
 @cache
@@ -24,16 +22,7 @@ def _library_ops(backend: str) -> Any | None:
     """Operators of the ``cpu`` or ``cuda`` library, or None when it is not there."""
     if backend == "cuda" and torch.version.cuda is None:
         return None
-    library = provision.find_library(backend)
-    if library is None:
-        return None
-    try:
-        torch.ops.load_library(str(library))
-    except OSError as exc:
-        # PyTorch wraps the message of the system loader, which names what is missing.
-        provision.record_load_error(backend, library, exc.__cause__ or exc)
-        return None
-    return getattr(torch.ops, f"orbitquant_{backend}")
+    return getattr(torch.ops, f"orbitquant_{backend}") if provision.load_library(backend) else None
 
 
 def _ops(backend: str) -> Any:
@@ -62,11 +51,14 @@ def supports_device(device_type: str) -> bool:
         raise ValueError(f"unknown device type {device_type!r}")
     if device_type == "mps":
         return torch.backends.mps.is_available() and hasattr(torch.mps, "compile_shader")
-    if device_type == "cuda" and (
-        torch.cuda.is_available()
-        and torch.cuda.get_device_capability() < _CUDA_MINIMUM_CAPABILITY
-    ):
-        return False
+    if device_type == "cuda" and torch.cuda.is_available():
+        capability = torch.cuda.get_device_capability()
+        if capability < provision.CUDA_MINIMUM_CAPABILITY or _library_ops("cuda") is None:
+            return False
+        if not _ops("cuda").has_code_for(torch.empty(0, device="cuda")):
+            provision.reject_library("cuda", "has no code for compute capability {}.{}; compile it "
+                                     "with `orbitquant kernels-install`".format(*capability))
+            return False
     return _library_ops(device_type) is not None
 
 
@@ -102,6 +94,25 @@ def stq_decode_cpu(
     """Packed STQ tiles -> ``[out, in]`` weights, each row times its scale."""
     out = torch.empty((out_features, in_features), dtype=dtype, device="cpu")
     _ops("cpu").stq_decode_cpu(out, packed.reshape(-1).contiguous(), row_scales.contiguous(), bits)
+    return out
+
+
+def matmul_stq_rows_cpu(
+    x: torch.Tensor,
+    packed: torch.Tensor,
+    row_scales: torch.Tensor,
+    out_features: int,
+    bits: int,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``x [rows, in]`` times :func:`stq_decode_cpu` weights, without storing them: for few rows."""
+    x = x.contiguous()
+    out = torch.empty((len(x), out_features), dtype=x.dtype, device="cpu")
+    offsets = row_scales if bias is None else bias.to(torch.float32).contiguous()
+    tiles = packed.reshape(-1).contiguous()
+    _ops("cpu").matmul_stq_rows_cpu(
+        out, x, tiles, row_scales.contiguous(), offsets, bias is not None, bits
+    )
     return out
 
 

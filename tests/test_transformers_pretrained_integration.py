@@ -1,11 +1,14 @@
 import gc
 import json
 import weakref
+from pathlib import Path
 
 import pytest
 import torch
+from safetensors.torch import load_file
 
 from orbitquant.adaln import RTNInt4Linear
+from orbitquant.artifacts import load_orbitquant_artifact
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.layers import OrbitQuantLinear
 from orbitquant.modeling import _auto_quantization_device
@@ -50,6 +53,25 @@ class TinyTransformersModel(transformers.PreTrainedModel):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         hidden = self.transformer_blocks[0]["attn"]["to_q"](x)
         return self.proj_out(hidden)
+
+
+@pytest.mark.parametrize("kind", ["checkpoint", "component"])
+def test_files_of_orbitquant_0_19_load_as_lloyd_max_weights(kind):
+    # Written by OrbitQuant 0.19.1 with its default W4A4 settings in the dequant_bf16 mode. STQ
+    # tiles of the same shape take the same number of bytes, so a wrong format gives no error.
+    register_hf_quantizers()
+    directory = Path(__file__).parent / "data" / "orbitquant-0.19.1"
+    if kind == "checkpoint":
+        model = TinyTransformersModel.from_pretrained(directory / "checkpoint")
+    else:
+        model = TinyTransformersModel(TinyTransformersConfig(hidden_size=32))
+        manifest = load_orbitquant_artifact(model, directory / "component")
+        assert manifest.weight_quantizer == "lloyd_max"
+    assert model.transformer_blocks[0]["attn"]["to_q"].weight_quantizer == "lloyd_max"
+    reference = load_file(directory / "reference.safetensors")
+    with torch.no_grad():
+        output = model(reference["input"])
+    torch.testing.assert_close(output, reference[kind], rtol=1e-6, atol=1e-6)
 
 
 def test_transformers_pretrained_from_pretrained_quantizes_on_load(tmp_path):
@@ -188,8 +210,10 @@ def test_transformers_streaming_respects_auto_device_map_and_max_memory(tmp_path
     assert loaded.proj_out.weight.device.type == "cpu"
 
 
-def test_transformers_streaming_respects_disk_offload_for_packed_state(tmp_path):
+def test_transformers_streaming_respects_disk_offload_for_packed_state(tmp_path, monkeypatch):
     register_hf_quantizers()
+    # One file for each converted layer.
+    monkeypatch.setattr("orbitquant.checkpoint_streaming._PART_BYTES", 1)
     source_dir = tmp_path / "source"
     offload_dir = tmp_path / "offload"
     TinyTransformersModel(TinyTransformersConfig()).save_pretrained(source_dir)

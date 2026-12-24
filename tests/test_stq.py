@@ -1,11 +1,14 @@
 import hashlib
 from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 from torch import nn
 
+from orbitquant import layers, trellis
 from orbitquant.artifacts.manifest import OrbitQuantManifest
 from orbitquant.codebooks.stq import (
     UNIT_SCALE,
@@ -17,14 +20,26 @@ from orbitquant.codebooks.stq import (
 )
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.gptq import HessianCollector, load_rounded_codes, round_groups
+from orbitquant.kernels import cuda_stq
 from orbitquant.kernels.mps import mps_metal_available
-from orbitquant.kernels.native_packed_matmul import native_stq_available
+from orbitquant.kernels.native_packed_matmul import (
+    native_stq_available,
+    native_stq_rows_available,
+)
 from orbitquant.layers import OrbitQuantLinear
 from orbitquant.modeling import quantize_model
 from orbitquant.recipes import recipe
-from orbitquant.trellis import _viterbi, encode_stq, search_stq_windows
+from orbitquant.trellis import encode_stq, search_stq_windows, stq_encoder
 
 BITS = (2, 3, 4)
+# Multiplier and masks per width, from the tables of https://github.com/beamivalice/sushi
+# (src/trellis_spec.zig at a1ffcba): pair1-w16-v1 at n = 32, spec1-w15 at n = 48 and n = 64.
+SUSHI_ROWS = {
+    2: (0x3B22BE15, 0x8ED78C13, 0x8ECE8C03),
+    3: (0x84181FB5, 0x8FE08F80),
+    4: (0x3FED4CEF, 0x8FF08FF0),
+}
+FORMAT_TEXT = Path("native-kernels/orbitquant-packed-matmul/orbitquant_stq/README.md")
 
 
 def _cuda_triton_available() -> bool:
@@ -57,12 +72,13 @@ def _reference_tile(tile_bytes: bytes, bits: int) -> np.ndarray:
             window = 0
             for at in range(end - 16, end):
                 window = window << 1 | stream[at % len(stream)]
+            multiplier, *masks = SUSHI_ROWS[bits]
             if bits == 2:
-                product = window * 0x3B22BE15 & 0xFFFFFFFF
+                product = window * multiplier & 0xFFFFFFFF
                 rotated = (product << 3 | product >> 29) & 0xFFFFFFFF
-                value = _half_pair(rotated & 0x8ECE8C03 if slot % 2 else product & 0x8ED78C13)
+                value = _half_pair(rotated & masks[1] if slot % 2 else product & masks[0])
             else:
-                value = _half_pair((window & 0x7FFF) * 0x3FED4CEF & 0x8FF08FF0)
+                value = _half_pair((window & 0x7FFF) * multiplier & masks[0])
             tile[lane // 4 + 8 * (j // 4), 2 * (lane % 4) + (0, 1, 8, 9)[j % 4]] = value
     return tile
 
@@ -86,11 +102,30 @@ def test_decoder_follows_the_format_bit_by_bit(bits):
         )
 
 
+@pytest.mark.skipif(not FORMAT_TEXT.is_file(), reason="needs the repository")
+def test_the_vectors_of_the_format_description():
+    rows = {
+        int(cells[1][0]): [[float(value) for value in cell.split(",")] for cell in cells[2:4]]
+        for line in FORMAT_TEXT.read_text(encoding="utf-8").splitlines()
+        if len(cells := line.split("|")) == 5 and "." in (cells := [c.strip() for c in cells])[2]
+    }
+    assert set(rows) == set(BITS)
+    for bits, (first, last) in rows.items():
+        data = bytes((37 * k + 11) % 256 for k in range(32 * bits))
+        decoded = decode_stq(
+            torch.frombuffer(bytearray(data), dtype=torch.uint8),
+            bits=bits, out_features=16, in_features=16,
+        )  # fmt: skip
+        expected = torch.tensor([first, last]) * UNIT_SCALE[bits]
+        assert torch.equal(decoded[[0, 0, 0, 0], range(4)], expected[0])
+        assert torch.equal(decoded[[15] * 4, range(12, 16)], expected[1])
+
+
 @pytest.mark.parametrize("bits", BITS)
 def test_int8_codes_approximate_the_weights(bits):
     codebook = get_stq_codebook(bits)
     values = codebook.int8_table.float() * codebook.int8_scale
-    assert codebook.int8_table.abs().max() == 127
+    assert 120 < codebook.int8_table.abs().max() <= 127
     assert (values - codebook.table).abs().max() <= 0.501 * codebook.int8_scale
 
 
@@ -112,25 +147,22 @@ def test_search_reaches_the_trellis_error_on_gaussian_weights(bits, limit):
 
 @pytest.mark.parametrize("bits", BITS)
 def test_search_is_optimal_for_its_closing_window(bits):
-    # Any other walk through the same closing window, here one with a changed step, costs more.
     codebook = get_stq_codebook(bits)
     slots = torch.randn(1, 256, generator=torch.Generator().manual_seed(9))
-    windows = search_stq_windows(slots, codebook)
-    steps, values = codebook.windows_per_tile, codebook.values_per_window
-    best = (codebook.table[windows[0]].reshape(-1) - slots[0]).square().sum()
-    table = codebook.table.T.contiguous()
-    pushed = slots.clone()
-    pushed[0, 100:108] += 3.0
-    other = _viterbi(
-        pushed.reshape(1, steps, values),
-        table,
-        table.square().sum(0),
-        codebook,
-        range(steps),
-        windows[:, -1],
-    )
-    assert not torch.equal(other, windows)
-    assert (codebook.table[other[0]].reshape(-1) - slots[0]).square().sum() > best
+    windows = search_stq_windows(slots, codebook)[0].numpy()
+    table = codebook.table.double().numpy()
+    targets = slots.double().numpy().reshape(-1, codebook.values_per_window)
+
+    # Lowest cost of a walk that ends in each window, over all walks from the closing window.
+    lowest = np.full(len(table), np.inf)
+    lowest[windows[-1]] = 0.0
+    follows = np.arange(len(table)) >> codebook.fresh_bits
+    for target in targets:
+        by_shared_bits = lowest.reshape(1 << codebook.fresh_bits, -1).min(0)
+        lowest = by_shared_bits[follows] + np.square(table - target).sum(1)
+
+    cost = np.square(table[windows] - targets).sum()
+    assert cost == pytest.approx(lowest[windows[-1]], rel=1e-6)
 
 
 def _devices():
@@ -155,6 +187,47 @@ def test_device_search_finds_the_reference_windows(device, bits):
     torch.testing.assert_close(error, expected, rtol=1e-5, atol=0)
 
 
+@pytest.mark.parametrize("device", ["cpu", *_devices()])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float64])
+def test_encoders_ignore_the_default_dtype(device, dtype):
+    # Transformers quantizes while the dtype of the checkpoint is the default one.
+    weight = torch.randn(32, 32, generator=torch.Generator().manual_seed(4)).to(device)
+    expected = encode_stq(weight, bits=4)
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        assert torch.equal(encode_stq(weight, bits=4), expected)
+    finally:
+        torch.set_default_dtype(default)
+
+
+@pytest.mark.parametrize("device", ["cpu", *_devices()])
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_a_broken_weight_is_an_error_that_names_the_layer(device, value):
+    linear = nn.Linear(64, 48)
+    linear.weight.data[20, 3] = value
+    with pytest.raises(ValueError, match="^p has NaN or infinite values in rows 0 to 47"):
+        _quantized(linear.to(device))
+
+
+@pytest.mark.skipif(not native_stq_available(), reason="native CPU library required")
+@pytest.mark.parametrize("bits", BITS)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_native_cpu_product_of_a_few_rows_reads_the_tiles(bits, dtype):
+    # 528 columns: two blocks of the kernel and a tile.
+    layer = _quantized(nn.Linear(528, 48), weight_bits=bits)
+    x = torch.randn(9, 528, dtype=dtype)
+    dense = layer(x)
+    limit = {torch.float32: 1e-10, torch.bfloat16: 1e-4, torch.float16: 1e-5}[dtype]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(layer, "_dequantize_weight", lambda **_: pytest.fail("decoded the matrix"))
+        for rows in (1, 3, 8):
+            output = layer(x[:rows])
+            assert output.shape == (rows, 48) and output.dtype == dtype
+            assert _relative_error(output.double(), dense[:rows].double()) < limit
+        assert layer(x[:4].reshape(2, 2, 528)).shape == (2, 2, 48)
+
+
 @pytest.mark.skipif(not native_stq_available(), reason="native CPU package with STQ required")
 @pytest.mark.parametrize("bits", BITS)
 def test_native_cpu_codec_matches_the_reference(bits):
@@ -173,7 +246,7 @@ def test_native_cpu_codec_matches_the_reference(bits):
         _relative_error(reference, slots), rel=1e-4
     )
     scales = torch.rand(32)
-    for dtype in (torch.float32, torch.bfloat16):
+    for dtype in (torch.float32, torch.bfloat16, torch.float16):
         native = decode_stq_with_native_kernel(
             packed, scales, bits=bits, out_features=32, in_features=64, dtype=dtype
         )
@@ -227,8 +300,9 @@ def test_new_packages_default_to_stq_and_legacy_ones_stay_lloyd_max():
     assert OrbitQuantConfig(weight_bits=2).weight_quantizer == "stq"
     assert OrbitQuantConfig(weight_bits=8).weight_quantizer == "lloyd_max"
     assert recipe("w4a4", paper=True).weight_quantizer == "lloyd_max"
-    legacy = OrbitQuantConfig().to_dict()
-    del legacy["weight_quantizer"]
+    # OrbitQuant 0.19 and older reject a configuration with the key, so only STQ writes it.
+    legacy = OrbitQuantConfig(weight_quantizer="lloyd_max").to_dict()
+    assert "weight_quantizer" not in legacy
     assert OrbitQuantConfig.from_dict(legacy).weight_quantizer == "lloyd_max"
     assert OrbitQuantConfig.from_dict(OrbitQuantConfig().to_dict()).weight_quantizer == "stq"
     with pytest.raises(ValueError, match="weight_quantizer"):
@@ -276,10 +350,8 @@ def test_legacy_packages_keep_their_bytes_and_their_reading(bits, digest):
     packed = written.packed_weight_indices.numpy().tobytes()
     assert hashlib.sha256(packed).hexdigest()[:16] == digest
 
-    payload = config.to_dict()
-    del payload["weight_quantizer"]
     loaded = OrbitQuantLinear.empty_from_linear(
-        source, config=OrbitQuantConfig.from_dict(payload), module_name="p"
+        source, config=OrbitQuantConfig.from_dict(config.to_dict()), module_name="p"
     )
     loaded.load_state_dict(written.state_dict())
     x = torch.randn(5, 128)
@@ -458,3 +530,112 @@ def test_layers_run_on_a_gpu_that_is_not_the_current_one(weight_quantizer, activ
         outputs.append(layer.to(device)(x.to(device)).cpu())
     assert torch.cuda.current_device() == 0
     torch.testing.assert_close(outputs[1], outputs[0], rtol=1e-2, atol=1e-2)
+
+
+def _quantized(linear: nn.Linear, **options) -> OrbitQuantLinear:
+    return OrbitQuantLinear.from_linear(
+        linear, config=OrbitQuantConfig(**options), module_name="p"
+    )
+
+
+@pytest.mark.skipif(torch.version.cuda is None, reason="CUDA build of PyTorch required")
+@pytest.mark.parametrize("bits", BITS)
+@pytest.mark.parametrize("architecture", ["sm_75", "sm_86", "sm_120"])
+def test_the_cuda_search_compiles_without_a_gpu(bits, architecture):
+    binary, name = cuda_stq._compile(bits, architecture)
+    assert binary.startswith(b"\x7fELF")
+    assert b"encode_kernel" in name
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("mps", marks=_devices()[0].marks)])
+def test_layers_off_cuda_decode_their_weight_for_each_forward(device):
+    layer = _quantized(nn.Linear(64, 32))
+    assert layer.weight_quantizer == "stq"
+    layer.to(device)(torch.randn(3, 64, device=device))
+    assert layer.last_effective_runtime_mode == "dequant_transient"
+
+
+@pytest.mark.parametrize(
+    ("change", "obstacle"),
+    [
+        ({}, None),
+        ({"dtype": torch.float16}, None),
+        ({"dtype": torch.float32}, None),
+        ({"activation_bits": 8}, None),
+        ({"dtype": torch.float64}, "torch.float64"),
+        ({"activation_bits": 8, "activation_quantizer": "lloyd_max"}, "8-bit Lloyd-Max"),
+        ({"hip": True}, "NVIDIA"),
+        ({"triton": False}, "Triton"),
+    ],
+)
+def test_cuda_runtime_follows_the_input_and_the_platform(monkeypatch, change, obstacle):
+    options = {key: value for key, value in change.items() if key.startswith("activation")}
+    layer = _quantized(nn.Linear(64, 32), **options)
+    monkeypatch.setattr(layers, "_torch_uses_hip", lambda: change.get("hip", False))
+    monkeypatch.setattr(layers, "_has_low_precision_tensor_cores", lambda device: True)
+    monkeypatch.setattr(
+        layer, "_cached_runtime_probe", lambda name, probe: change.get("triton", True)
+    )
+    x = SimpleNamespace(
+        is_cuda=True, device=torch.device("cuda"), dtype=change.get("dtype", torch.bfloat16),
+        shape=(40, 64), numel=lambda: 40 * 64,
+    )  # fmt: skip
+    expected = "dequant_transient" if obstacle else "triton_packed_matmul"
+    assert layer._resolve_stq_runtime(x) == expected
+    layer.runtime_mode = "triton_packed_matmul"
+    if obstacle is None:
+        assert layer._resolve_stq_runtime(x) == "triton_packed_matmul"
+    else:
+        with pytest.raises(RuntimeError, match=obstacle):
+            layer._resolve_stq_runtime(x)
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"), [(8, "triton_packed_matmul"), (9, "dequant_transient")]
+)
+def test_gpus_without_int8_tensor_cores_take_the_dense_product(monkeypatch, rows, expected):
+    layer = _quantized(nn.Linear(64, 32))
+    monkeypatch.setattr(layer, "_stq_int8_obstacle", lambda x: None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (7, 5))
+    x = SimpleNamespace(
+        is_cuda=True, device=torch.device("cuda"), shape=(rows, 64), numel=lambda: rows * 64
+    )
+    assert layer._resolve_stq_runtime(x) == expected
+
+
+def test_slow_fallbacks_are_announced_once(monkeypatch, caplog):
+    for module in (layers, trellis):
+        monkeypatch.setattr(module, "native_stq_available", lambda device_type="cpu": False)
+    trellis._warn_reference_search.cache_clear()
+    layers._warn_dense_cpu_weights.cache_clear()
+    layers._warn_reference_stq_decoder.cache_clear()
+    assert stq_encoder(torch.device("cpu")) == "torch_reference"
+    linear = nn.Linear(16, 16)
+    for _ in range(2):
+        layer = _quantized(linear)
+        layer(torch.randn(2, 16))
+        # The slow decoder runs once: the layer keeps its dense weight.
+        assert layer.last_effective_runtime_mode == "dequant_bf16"
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 3
+    assert "PyTorch search" in messages[0] and "weight_quantizer='lloyd_max'" in messages[0]
+    assert "keep a dense copy of their weights" in messages[1]
+    assert "decode with PyTorch operations" in messages[2]
+
+
+@pytest.mark.skipif(
+    not _cuda_triton_available() or not native_stq_rows_available(1),
+    reason="native CUDA library and Triton required",
+)
+@pytest.mark.parametrize("bits", BITS)
+@pytest.mark.parametrize("activation_bits", [4, 8])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_a_few_rows_give_the_rows_of_a_large_batch(bits, activation_bits, dtype):
+    # Up to eight rows multiply with the packed tiles, more with the decoded INT8 matrix.
+    torch.manual_seed(bits)
+    linear = nn.Linear(1040, 528).cuda()
+    layer = _quantized(linear, weight_bits=bits, activation_bits=activation_bits)
+    x = torch.randn(40, 1040, device="cuda", dtype=dtype)
+    batch = layer(x)
+    for rows in (1, 3, 4, 7, 8):
+        assert torch.equal(layer(x[:rows]), batch[:rows])

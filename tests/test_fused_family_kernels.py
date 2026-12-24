@@ -269,6 +269,26 @@ def test_mixed_width_group_is_one_gemm_matching_its_projections(weight_quantizer
     assert torch.equal(again, fused)
 
 
+def test_a_few_rows_of_an_stq_group_give_the_rows_of_a_large_batch():
+    _require_cuda()
+    from orbitquant.fused.groups import PackedGroup, RowSource
+    from orbitquant.fused.runtime import FusedRuntime
+
+    torch.manual_seed(8)
+    root = torch.nn.Module()
+    root.q, root.k = _projection("q", 256, 4, "stq"), _projection("k", 128, 4, "stq")
+    group = PackedGroup.from_sources(root, [RowSource("q"), RowSource("k")]).cuda()
+    runtime = FusedRuntime(
+        rotation_seed=0, block_size="paper", codebook_version=2, activation_eps=1e-10
+    )
+    x = torch.randn(40, 1024, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        batch = runtime.linear(group, runtime.input(x, 1024))
+        for rows in (1, 5, 8):
+            few = runtime.linear(group, runtime.input(x[:rows], 1024))
+            assert torch.equal(few, batch[:rows])
+
+
 def _absmax_reference(rotation, x):
     """Per-token absmax INT8 of the FP32 rotation with the kernel's numerics: IEEE divisions
     (tensor by tensor; PyTorch multiplies by the reciprocal of a Python scalar) and round half

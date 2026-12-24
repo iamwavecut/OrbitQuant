@@ -26,6 +26,7 @@ _TRITON_CUDA_IMPLEMENTED_STAGE = (
 )
 _TRITON_ROCM_IMPLEMENTED_STAGE = _TRITON_CUDA_IMPLEMENTED_STAGE
 _TRITON_XPU_IMPLEMENTED_STAGE = _TRITON_CUDA_IMPLEMENTED_STAGE
+_STQ_DENSE_NOTE = "STQ weights decode to a dense floating-point matrix in every forward."
 
 
 def current_gpu(device: torch.device):
@@ -161,7 +162,6 @@ def _capability_entry(
     device_types: list[str],
     implementation: str,
     package_format: str,
-    hf_kernel_builder_compliant: bool,
     notes: str,
     weight_dequant_optimized: bool = False,
     weight_pack_optimized: bool = False,
@@ -193,7 +193,6 @@ def _capability_entry(
     }
     if upstream_native_mps_op is not None:
         entry["upstream_native_mps_op"] = upstream_native_mps_op
-    entry["hf_kernel_builder_compliant"] = hf_kernel_builder_compliant
     entry["notes"] = notes
     return entry
 
@@ -262,11 +261,8 @@ def _cpu_capability(available: bool) -> dict[str, object]:
         adaln_packed_matmul_optimized=adaln_optimized,
         device_types=["cpu"],
         implementation=implementation,
-        package_format=(
-            "native_kernel_package_torch_stable_abi" if optimized else "torch_reference"
-        ),
-        hf_kernel_builder_compliant=optimized,
-        notes=notes,
+        package_format="torch_stable_abi_library" if optimized else "torch_reference",
+        notes=f"{notes} {_STQ_DENSE_NOTE}",
     )
 
 
@@ -275,31 +271,30 @@ def _cpu_capability(available: bool) -> dict[str, object]:
 _MPS_VARIANTS: dict[tuple[bool, bool], tuple[str, str, str]] = {
     (True, True): (
         "torch_mps_compile_shader_fused_activation+native_packed_matmul",
-        "torch.mps.compile_shader,native_kernel_package",
+        "torch.mps.compile_shader",
         "Fused Metal shaders handle activation norm, RPBH/FWHT rotation, codebook "
-        "lookup/rescale, and packed weight dequant. The native packed matmul "
-        "package handles packed low-bit matmul.",
+        "lookup/rescale, packed weight dequant, and the packed matmul of "
+        "Lloyd-Max weights.",
     ),
     (True, False): (
         "torch_mps_compile_shader_fused_activation",
         "torch.mps.compile_shader",
         "Fused Metal shaders handle activation norm, RPBH/FWHT rotation, codebook "
-        "lookup/rescale, and packed weight dequant. The native packed matmul "
-        "package is not available in this environment.",
+        "lookup/rescale, and packed weight dequant. The packed matmul shader is "
+        "not available in this environment.",
     ),
     (False, True): (
         "native_packed_matmul",
-        "native_kernel_package",
-        "The native packed matmul package handles packed low-bit matmul. "
+        "torch.mps.compile_shader",
+        "A Metal shader handles the packed matmul of Lloyd-Max weights. "
         "Activation quantization helpers use the reference PyTorch path in this "
         "environment.",
     ),
     (False, False): (
         "torch_reference_mps",
         "torch_reference",
-        "Runs the reference PyTorch path on MPS tensors; native Metal shader "
-        "support and the native packed matmul package are not available in this "
-        "environment.",
+        "Runs the reference PyTorch path on MPS tensors; Metal shaders are not "
+        "available in this environment.",
     ),
 }
 
@@ -328,8 +323,7 @@ def _mps_capability(available: bool) -> dict[str, object]:
         implementation=implementation,
         package_format=package_format,
         upstream_native_mps_op=False,
-        hf_kernel_builder_compliant=False,
-        notes=notes,
+        notes=f"{notes} {_STQ_DENSE_NOTE}",
     )
 
 
@@ -363,7 +357,8 @@ _TRITON_SPECS: dict[str, _TritonBackendSpec] = {
             "The default auto_fused runtime prefers packed low-bit matmul when a "
             "native or Triton packed kernel is available; full-model speedup claims "
             "still require separate benchmark artifacts. "
-            "STQ weights decode to a transient INT8 matrix for the Triton INT8 GEMM."
+            "STQ weights run as an INT8 GEMM: up to 8 rows against the packed tiles "
+            "with the CUDA library, more rows against a transient INT8 matrix."
         ),
     ),
     "triton_rocm": _TritonBackendSpec(
@@ -415,7 +410,6 @@ def _triton_capability(spec: _TritonBackendSpec, available: bool) -> dict[str, o
         device_types=[spec.device_type],
         implementation=spec.implementation,
         package_format=spec.package_format,
-        hf_kernel_builder_compliant=False,
         notes=spec.notes,
     )
 

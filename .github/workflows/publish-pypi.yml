@@ -1,5 +1,7 @@
 name: Publish PyPI
 
+# Uploads the files that the CI run of this commit built and tested. They can be downloaded from
+# that run and checked on an NVIDIA GPU before the release: the CI runners have none.
 on:
   workflow_dispatch:
     inputs:
@@ -8,29 +10,26 @@ on:
         required: true
 
 jobs:
-  check:
-    name: Check the release
+  publish:
+    name: Publish distributions
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/orbitquant
     permissions:
+      actions: read
       contents: read
+      id-token: write
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v8.3.0
 
       - name: Verify version
         shell: bash
         run: |
           version="$(
-            python - <<'PY'
+            python3 - <<'PY'
           import tomllib
 
           with open("pyproject.toml", "rb") as file:
@@ -38,43 +37,33 @@ jobs:
           PY
           )"
           test "$version" = "${{ inputs.version }}"
+          # PyPI cannot replace a file: a released version must not get files of another commit.
+          released="$(git ls-remote origin "refs/tags/v$version" "refs/tags/v$version^{}" \
+            | tail -n 1 | cut -f 1)"
+          if [[ -n "$released" && "$released" != "$GITHUB_SHA" ]]; then
+            echo "v$version is already released from commit $released"
+            exit 1
+          fi
 
-      - name: Install dependencies
-        run: uv sync --extra dev --extra hf --extra eval
-
-      - name: Lint
-        run: uv run ruff check .
-
-      - name: Compile the native CPU library
-        run: |
-          export ORBITQUANT_KERNELS_CACHE="$RUNNER_TEMP/kernels"
-          echo "ORBITQUANT_KERNELS_CACHE=$ORBITQUANT_KERNELS_CACHE" >> "$GITHUB_ENV"
-          uv run orbitquant kernels-install --cpu-only
-
-      - name: Test
-        run: uv run pytest -n 4
+      - name: Find the CI run of this commit
+        id: ci
+        shell: bash
         env:
-          OMP_NUM_THREADS: "1"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run="$(gh run list --workflow ci.yml --branch main --event push --commit "$GITHUB_SHA" \
+            --status success --limit 1 --json databaseId --jq '.[].databaseId')"
+          if [[ -z "$run" ]]; then
+            echo "commit $GITHUB_SHA has no successful CI run"
+            exit 1
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
 
-  wheels:
-    name: Build distributions
-    needs: check
-    uses: ./.github/workflows/wheels.yml
-
-  publish:
-    name: Publish distributions
-    needs: wheels
-    runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/p/orbitquant
-    permissions:
-      contents: read
-      id-token: write
-    steps:
       - name: Download distributions
         uses: actions/download-artifact@v8
         with:
+          run-id: ${{ steps.ci.outputs.run }}
+          github-token: ${{ github.token }}
           pattern: distribution-*
           merge-multiple: true
           path: dist
@@ -82,7 +71,7 @@ jobs:
       - name: Check that the set is complete
         run: |
           prefix="dist/orbitquant-${{ inputs.version }}"
-          ls -l dist
+          sha256sum dist/*
           ls "$prefix.tar.gz" "$prefix"-py3-none-any.whl "$prefix"-py3-none-*manylinux*_x86_64.whl \
             "$prefix"-py3-none-*manylinux*_aarch64.whl "$prefix"-py3-none-macosx_*_arm64.whl \
             "$prefix"-py3-none-win_amd64.whl

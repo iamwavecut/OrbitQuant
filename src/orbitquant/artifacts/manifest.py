@@ -39,6 +39,8 @@ class OrbitQuantManifest:
     # absent for uniform-precision artifacts, keeping the format unchanged.
     module_bits: dict[str, int] = field(default_factory=dict)
     checksums: dict[str, str] = field(default_factory=dict)
+    # The release that quantized the weights; absent in artifacts of 0.19 and older.
+    orbitquant_version: str = "unknown"
 
     @classmethod
     def from_config(
@@ -58,6 +60,8 @@ class OrbitQuantManifest:
         weight_quantization_backend: str = "unknown",
         quantization_staging_mode: str = "unknown",
     ) -> OrbitQuantManifest:
+        from orbitquant import __version__
+
         return cls(
             source_model_id=source_model_id,
             source_revision=source_revision,
@@ -87,11 +91,17 @@ class OrbitQuantManifest:
             module_shapes={} if module_shapes is None else dict(module_shapes),
             module_bits={} if module_bits is None else dict(module_bits),
             checksums={} if checksums is None else dict(checksums),
+            orbitquant_version=__version__,
         )
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "artifact_format": "orbitquant-v1",
+            **(
+                {"orbitquant_version": self.orbitquant_version}
+                if self.orbitquant_version != "unknown"
+                else {}
+            ),
             "source_model_id": self.source_model_id,
             "source_revision": self.source_revision,
             "source_license": self.source_license,
@@ -168,4 +178,5 @@ class OrbitQuantManifest:
                 for key, value in (data.get("module_bits") or {}).items()
             },
             checksums=dict(data.get("checksums", {})),
+            orbitquant_version=data.get("orbitquant_version", "unknown"),
         )

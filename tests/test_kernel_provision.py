@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -16,12 +17,15 @@ def isolated_lookup(monkeypatch, tmp_path):
     monkeypatch.delenv("ORBITQUANT_NATIVE_DIR", raising=False)
     monkeypatch.setenv("ORBITQUANT_KERNELS_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(provision, "__file__", str(tmp_path / "site/orbitquant/kernels/x.py"))
+    monkeypatch.setattr(provision, "_LOADED", {})
     monkeypatch.setattr(provision, "_LOAD_ERRORS", {})
     monkeypatch.setattr(provision, "_source_digest", lambda: "digest")
     monkeypatch.setattr(torch, "__version__", "2.16.0")
-    native_ops._library_ops.cache_clear()
+    for probe in (native_ops._library_ops, native_ops.supports_device):
+        probe.cache_clear()
     yield
-    native_ops._library_ops.cache_clear()
+    for probe in (native_ops._library_ops, native_ops.supports_device):
+        probe.cache_clear()
 
 
 def _library(directory: Path, backend: str = "cpu") -> Path:
@@ -84,6 +88,41 @@ def test_broken_library_is_reported(tmp_path):
     assert f"{library} failed to load" in provision.library_detail("cpu")
 
 
+def test_a_library_that_loads_replaces_a_broken_one(monkeypatch, tmp_path):
+    broken = _library(tmp_path / "site/orbitquant/_native")
+    compiled = _library(tmp_path / "cache/native/digest")
+
+    def load(path):
+        if path == str(broken):
+            raise OSError("not a library")
+
+    monkeypatch.setattr(torch.ops, "load_library", load)
+    status = provision.provision_status()
+    assert status["libraries"]["cpu"] == status["detail"]["cpu"] == str(compiled)
+
+
+def test_a_library_without_code_for_the_gpu_is_not_used(monkeypatch, tmp_path):
+    library = _library(tmp_path / "site/orbitquant/_native", "cuda")
+    supported = [False]
+    ops = SimpleNamespace(has_code_for=lambda tensor: supported[0])
+    monkeypatch.setattr(torch.version, "cuda", "13.2")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (11, 0))
+    monkeypatch.setattr(torch, "empty", lambda *size, device: None)
+    monkeypatch.setattr(torch.ops, "load_library", lambda path: None)
+    monkeypatch.setattr(torch.ops, "orbitquant_cuda", ops, raising=False)
+    assert not native_ops.supports_device("cuda")
+    detail = provision.library_detail("cuda")
+    assert str(library) in detail and "no code for compute capability 11.0" in detail
+
+    provision._LOAD_ERRORS.clear()
+    native_ops._library_ops.cache_clear()
+    native_ops.supports_device.cache_clear()
+    supported[0] = True
+    assert native_ops.supports_device("cuda")
+    assert provision.library_detail("cuda") == str(library)
+
+
 def test_load_error_names_the_reason_of_the_system_loader(monkeypatch, tmp_path):
     _library(tmp_path / "site/orbitquant/_native")
 
@@ -95,9 +134,27 @@ def test_load_error_names_the_reason_of_the_system_loader(monkeypatch, tmp_path)
     assert "missing cudart.dll" in provision.library_detail("cpu")
 
 
+def test_status_lists_only_libraries_that_load(tmp_path):
+    library = _library(tmp_path / "site/orbitquant/_native")
+    status = provision.provision_status()
+    assert status["libraries"]["cpu"] is None
+    assert f"{library} failed to load" in status["detail"]["cpu"]
+
+
+def test_status_names_a_gpu_that_is_too_old(monkeypatch, tmp_path):
+    _library(tmp_path / "site/orbitquant/_native", "cuda")
+    monkeypatch.setattr(torch.version, "cuda", "12.8")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (6, 1))
+    status = provision.provision_status()
+    assert status["libraries"]["cuda"] is None
+    assert "compute capability 7.0, found 6.1" in status["detail"]["cuda"]
+
+
 def test_missing_library_names_both_remedies():
     detail = provision.library_detail("cpu")
-    assert "platform wheel" in detail
+    # Without the first option pip keeps an installed pure wheel of the same version.
+    assert "--force-reinstall --no-deps --only-binary orbitquant" in detail
     assert "orbitquant kernels-install" in detail
 
 
@@ -121,6 +178,16 @@ def test_build_compiles_into_the_cache(monkeypatch, tmp_path):
     assert provision.find_library("cpu") == directory / provision._library_name("cpu")
     assert [path.name for path in directory.iterdir()] == [provision._library_name("cpu")]
     assert "-DORBITQUANT_CUDA=OFF" in commands[0]
+
+
+def test_build_checks_the_cache_before_it_compiles(monkeypatch, tmp_path):
+    (tmp_path / "file").touch()
+    monkeypatch.setenv("ORBITQUANT_KERNELS_CACHE", str(tmp_path / "file"))
+    monkeypatch.setattr(provision, "kernel_source_root", lambda: tmp_path / "sources")
+    monkeypatch.setattr(provision.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(provision, "_run", lambda command: pytest.fail("compiled"))
+    with pytest.raises(RuntimeError, match="set ORBITQUANT_KERNELS_CACHE"):
+        provision.build_libraries(cuda=False)
 
 
 def test_build_needs_cmake(monkeypatch, tmp_path):

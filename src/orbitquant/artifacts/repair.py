@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -59,30 +60,12 @@ def repair_artifact_metadata(
     next_weight_backend = weight_quantization_backend or manifest.weight_quantization_backend
     next_staging_mode = quantization_staging_mode or manifest.quantization_staging_mode
 
-    manifest = OrbitQuantManifest(
-        source_model_id=manifest.source_model_id,
-        source_revision=manifest.source_revision,
-        source_license=manifest.source_license,
-        weight_bits=manifest.weight_bits,
-        activation_bits=manifest.activation_bits,
-        rotation_seed=manifest.rotation_seed,
-        block_size=manifest.block_size,
-        block_size_policy=manifest.block_size_policy,
-        rotation_rounds=manifest.rotation_rounds,
-        activation_quantizer=manifest.activation_quantizer,
-        weight_quantizer=manifest.weight_quantizer,
-        codebook_version=manifest.codebook_version,
-        target_policy=manifest.target_policy,
-        runtime_mode=manifest.runtime_mode,
-        activation_kernel_backend=manifest.activation_kernel_backend,
+    manifest = replace(
+        manifest,
         activation_eps=float(manifest_payload.get("activation_eps", config.activation_eps)),
         quantization_device=next_quantization_device,
         weight_quantization_backend=next_weight_backend,
         quantization_staging_mode=next_staging_mode,
-        quantized_modules=manifest.quantized_modules,
-        adaln_modules=manifest.adaln_modules,
-        skipped_modules=manifest.skipped_modules,
-        module_shapes=manifest.module_shapes,
         checksums={
             relative_path: digest
             for relative_path, digest in manifest.checksums.items()

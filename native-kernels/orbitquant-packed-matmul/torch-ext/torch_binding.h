@@ -49,6 +49,15 @@ void stq_decode_cpu(
     OrbitQuantTensor const &packed,
     OrbitQuantTensor const &row_scales,
     int64_t bits);
+
+void matmul_stq_rows_cpu(
+    OrbitQuantTensor &out,
+    OrbitQuantTensor const &x,
+    OrbitQuantTensor const &packed,
+    OrbitQuantTensor const &row_scales,
+    OrbitQuantTensor const &bias,
+    bool has_bias,
+    int64_t bits);
 #endif
 
 #if defined(CUDA_KERNEL)
@@ -121,4 +130,6 @@ void stq_decode(
     OrbitQuantTensor const &packed,
     OrbitQuantTensor const &row_scales,
     int64_t bits);
+
+bool has_code_for(OrbitQuantTensor const &tensor);
 #endif

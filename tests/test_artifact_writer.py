@@ -502,6 +502,9 @@ def test_repair_artifact_metadata_updates_provenance_and_checksums(tmp_path):
     manifest_payload["quantization_device"] = None
     manifest_payload["weight_quantization_backend"] = None
     manifest_payload["quantization_staging_mode"] = None
+    quantized = manifest_payload["quantized_modules"][0]
+    kept = {"orbitquant_version": "0.0.1", "module_bits": {quantized: 4}}
+    manifest_payload |= kept
     manifest_path.write_text(json.dumps(manifest_payload, indent=2) + "\n")
     model_index_payload = json.loads(model_index_path.read_text())
     model_index_payload.pop("quantization_device")
@@ -540,6 +543,7 @@ def test_repair_artifact_metadata_updates_provenance_and_checksums(tmp_path):
     assert manifest["quantization_device"] == "cuda"
     assert manifest["weight_quantization_backend"] == "triton_cuda"
     assert manifest["quantization_staging_mode"] == "component"
+    assert {key: manifest[key] for key in kept} == kept
     assert model_index["quantization_device"] == "cuda"
     assert model_index["weight_quantization_backend"] == "triton_cuda"
     assert model_index["quantization_staging_mode"] == "component"

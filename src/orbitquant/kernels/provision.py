@@ -29,6 +29,8 @@ import torch
 
 BACKENDS = ("cpu", "cuda")
 TORCH_MINIMUM = (2, 10)
+# The CUDA library has code for these GPU generations and newer ones of the same line.
+CUDA_MINIMUM_CAPABILITY = (7, 0)
 
 _SOURCE_SUFFIXES = {".cpp", ".cu", ".cuh", ".h", ".metal", ".txt"}
 _SOURCE_DIRECTORIES = (
@@ -38,6 +40,7 @@ _SOURCE_DIRECTORIES = (
     "orbitquant_stq/include",
     "orbitquant_stq/src",
 )
+_LOADED: dict[str, Path] = {}
 _LOAD_ERRORS: dict[str, str] = {}
 
 
@@ -97,25 +100,43 @@ def _library_directories() -> list[Path]:
     return directories
 
 
-def find_library(backend: str) -> Path | None:
-    """Path of the ``cpu`` or ``cuda`` library, if this PyTorch can load it."""
+def library_candidates(backend: str) -> list[Path]:
+    """The ``cpu`` or ``cuda`` libraries of this machine for this PyTorch, in the order of use."""
     if backend not in BACKENDS:
         raise ValueError(f"unknown native backend {backend!r}")
     if _torch_version() < TORCH_MINIMUM:
-        return None
-    for directory in _library_directories():
-        library = directory / _library_name(backend)
-        if library.is_file():
-            return library
-    return None
+        return []
+    name = _library_name(backend)
+    return [path for path in (root / name for root in _library_directories()) if path.is_file()]
 
 
-def record_load_error(backend: str, library: Path, error: BaseException) -> None:
-    _LOAD_ERRORS[backend] = f"{library} failed to load: {error}"
+def find_library(backend: str) -> Path | None:
+    return next(iter(library_candidates(backend)), None)
+
+
+def load_library(backend: str) -> bool:
+    """Load the first library that works: one that does not falls back to the next."""
+    for library in library_candidates(backend):
+        try:
+            torch.ops.load_library(str(library))
+        except OSError as error:
+            # PyTorch wraps the message of the system loader, which names what is missing.
+            _LOAD_ERRORS[backend] = f"{library} failed to load: {error.__cause__ or error}"
+        else:
+            _LOADED[backend] = library
+            return True
+    return False
+
+
+def reject_library(backend: str, reason: str) -> None:
+    """Record why the loaded library does not work on this machine."""
+    _LOAD_ERRORS[backend] = f"{_LOADED.pop(backend)} {reason}"
 
 
 def library_detail(backend: str) -> str:
-    """Why the library is not available, for error messages."""
+    """The library in use, or why there is none."""
+    if backend in _LOADED:
+        return str(_LOADED[backend])
     if backend in _LOAD_ERRORS:
         return _LOAD_ERRORS[backend]
     if _torch_version() < TORCH_MINIMUM:
@@ -123,13 +144,20 @@ def library_detail(backend: str) -> str:
         return f"it needs torch>={minimum}, found torch {torch.__version__}"
     if backend == "cuda" and torch.version.cuda is None:
         return f"torch {torch.__version__} is built without CUDA"
+    if backend == "cuda" and torch.cuda.is_available():
+        capability = torch.cuda.get_device_capability()
+        if capability < CUDA_MINIMUM_CAPABILITY:
+            found, minimum = (".".join(map(str, v)) for v in (capability, CUDA_MINIMUM_CAPABILITY))
+            return f"it needs a GPU of compute capability {minimum}, found {found}"
     library = find_library(backend)
     if library is not None:
         return str(library)
+    from orbitquant import __version__
+
     return (
-        "this installation has no compiled library. Install a platform wheel "
-        "(`pip install --only-binary orbitquant orbitquant`) or compile it with "
-        "`orbitquant kernels-install`"
+        "this installation has no compiled library. Install a platform wheel (`pip install "
+        f"--force-reinstall --no-deps --only-binary orbitquant orbitquant=={__version__}`) or "
+        "compile it with `orbitquant kernels-install`"
     )
 
 
@@ -162,6 +190,14 @@ def build_libraries(*, cuda: bool | None = None) -> Path:
             "nvcc is required for the CUDA library: install the CUDA toolkit, or compile only the "
             "CPU library with `orbitquant kernels-install --cpu-only`"
         )
+    try:
+        destination.mkdir(parents=True, exist_ok=True)
+        tempfile.TemporaryFile(dir=destination).close()
+    except OSError as error:
+        raise RuntimeError(
+            f"cannot write to {destination} ({error}); set ORBITQUANT_KERNELS_CACHE to another "
+            "directory"
+        ) from error
     with tempfile.TemporaryDirectory(prefix="orbitquant-build-") as work:
         configure = [
             cmake,
@@ -183,7 +219,6 @@ def build_libraries(*, cuda: bool | None = None) -> Path:
         _run([cmake, "--build", f"{work}/build", "--config", "Release", "--parallel", "2"])
         install = [cmake, "--install", f"{work}/build", "--config", "Release"]
         _run([*install, "--prefix", f"{work}/out"])
-        destination.mkdir(parents=True, exist_ok=True)
         for library in Path(f"{work}/out").iterdir():
             # Replace in one step: another process may have the old file loaded.
             staged = destination / f".{library.name}.{os.getpid()}"
@@ -193,14 +228,16 @@ def build_libraries(*, cuda: bool | None = None) -> Path:
 
 
 def provision_status() -> dict[str, Any]:
-    """The native libraries of this installation, for ``orbitquant kernels-status``."""
+    """The native libraries that this process loads, for ``orbitquant kernels-status``."""
+    from orbitquant.kernels.native_ops import supports_device
+
     root = kernel_source_root()
     return {
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
         "torch_minimum": ".".join(map(str, TORCH_MINIMUM)),
         "libraries": {
-            backend: None if (path := find_library(backend)) is None else str(path)
+            backend: str(_LOADED[backend]) if supports_device(backend) else None
             for backend in BACKENDS
         },
         "detail": {backend: library_detail(backend) for backend in BACKENDS},

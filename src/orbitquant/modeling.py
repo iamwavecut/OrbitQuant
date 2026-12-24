@@ -20,6 +20,8 @@ from orbitquant.linear_adapters import (
 )
 from orbitquant.policies import PolicyDecision, classify_linear_modules, resolve_target_policy
 from orbitquant.policies.lowbit_protection import apply_lowbit_protection
+from orbitquant.progress import quantization_progress
+from orbitquant.trellis import stq_encoder
 
 _TORCH_DTYPE_BY_NAME = {
     "bfloat16": torch.bfloat16,
@@ -206,9 +208,14 @@ def _quantization_device(device: str | torch.device | None) -> torch.device | No
     return torch_device
 
 
-def _weight_quantization_backend(device: torch.device | None) -> str:
+def _weight_quantization_backend(
+    device: torch.device | None, weight_quantizer: str = "lloyd_max"
+) -> str:
+    """The implementation that finds the codes of the weights, for the artifact metadata."""
     if device is None:
         return "module_device"
+    if weight_quantizer == "stq" and device.type in {"cpu", "mps"}:
+        return stq_encoder(device)
     if device.type == "cuda":
         backend = _cuda_quantization_backend()
         if backend is None:
@@ -218,7 +225,7 @@ def _weight_quantization_backend(device: torch.device | None) -> str:
                 "matching PyTorch Triton package or use --device cpu for the "
                 "reference quantization path."
             )
-        return backend
+        return stq_encoder(device) if weight_quantizer == "stq" else backend
     if device.type == "mps":
         return "torch_reference_mps"
     if device.type == "xpu":
@@ -299,7 +306,9 @@ def quantize_linear_modules(
     target_device = _quantization_device(quantization_device)
     summary = QuantizationSummary(
         quantization_device="preserve" if target_device is None else str(target_device),
-        weight_quantization_backend=_weight_quantization_backend(target_device),
+        weight_quantization_backend=_weight_quantization_backend(
+            target_device, config.weight_quantizer
+        ),
         quantization_staging_mode=staging_mode,
         synchronize_per_module=synchronize_per_module,
     )
@@ -310,10 +319,14 @@ def quantize_linear_modules(
     if quantization_device == "auto" and target_device.type == "mps":
         borrowed_device, target_device = target_device, None
 
-    for name in decisions:
+    weights = 0
+    for name, decision in decisions.items():
         module = model.get_submodule(name)
         if is_linear_module(module):
             _record_source_linear_device(summary, module)
+            if decision.action in {"orbitquant", "adaln_int4_rtn"}:
+                weights += module.weight.numel()
+    progress = quantization_progress(weights, borrowed_device or target_device)
 
     if target_device is not None and staging_mode == "component":
         _move_module_to_device(
@@ -346,6 +359,7 @@ def quantize_linear_modules(
             parent, child_name = _parent_and_child(model, name)
             _set_child(parent, child_name, replacement)
             summary.quantized_modules.append(name)
+            progress.update(module.weight.numel())
         elif decision.action == "adaln_int4_rtn":
             if target_device is not None and staging_mode == "streaming":
                 _move_module_to_device(
@@ -365,10 +379,12 @@ def quantize_linear_modules(
             parent, child_name = _parent_and_child(model, name)
             _set_child(parent, child_name, replacement)
             summary.adaln_modules.append(name)
+            progress.update(module.weight.numel())
         else:
             _apply_dtype_override(module, decision)
             summary.skipped_modules.append(name)
 
+    progress.close()
     if target_device is not None:
         _synchronize_if_needed(target_device)
     summary.elapsed_seconds = time.perf_counter() - started_at

@@ -9,6 +9,7 @@ description = "Calibration-free OrbitQuant for transformer linear projections"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
+license-files = ["LICENSE", "native-kernels/orbitquant-packed-matmul/orbitquant_stq/NOTICE"]
 authors = [{ name = "WaveCut" }]
 keywords = ["diffusion", "quantization", "transformers", "diffusers", "orbitquant"]
 classifiers = [
@@ -91,6 +92,8 @@ include = [
   "README.md",
   "LICENSE",
 ]
+# Pictures of the documentation, 11 MB.
+exclude = ["docs/assets"]
 
 [tool.ruff]
 line-length = 100
@@ -102,4 +105,3 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
-markers = ["kernels_ci: native kernel package checks run by kernel-builder CI"]

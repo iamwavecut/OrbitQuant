@@ -35,6 +35,10 @@ const std::vector<float>& codebook(int bits);
 void encode(const float* weight, std::int64_t stride, std::int64_t outputs, std::int64_t inputs,
             int bits, TileOrder order, std::uint8_t* packed, const ParallelFor& parallel = {});
 
+// Decodes one tile into 16 rows of integers, `stride` apart: decode_window() * 4096, which is exact.
+// The building block of products that never hold the whole matrix.
+void decode_tile(const std::uint8_t* tile, int bits, std::int16_t* values, std::int64_t stride);
+
 // Decodes to weights of unit variance (codebook units times unit_scale).
 void decode(const std::uint8_t* packed, std::int64_t outputs, std::int64_t inputs, int bits,
             TileOrder order, float* weight, std::int64_t stride, const ParallelFor& parallel = {});

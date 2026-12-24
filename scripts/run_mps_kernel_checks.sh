@@ -17,6 +17,15 @@ WARMUP="${ORBITQUANT_BENCH_WARMUP:-1}"
 ITERATIONS="${ORBITQUANT_BENCH_ITERATIONS:-3}"
 NATIVE_KERNEL_SOURCE_DIR="$ROOT_DIR/native-kernels/orbitquant-packed-matmul"
 
+# Prints a kernel-bench report and fails unless the forwards used the native packed matmul.
+require_native_runtime() {
+  python -c 'import json, sys
+report = json.load(sys.stdin)
+print(json.dumps(report, indent=2))
+if report["effective_runtime_mode"] != "native_packed_matmul":
+    sys.exit("the benchmark ran " + report["effective_runtime_mode"])'
+}
+
 cd "$ROOT_DIR"
 
 stage env-start
@@ -53,7 +62,7 @@ stage env-done
 stage kernel-tests-start
 pytest tests/test_kernels.py tests/test_orbit_linear.py -q -k 'mps or backend_capabilities'
 pytest tests/test_stq.py -q
-pytest "$NATIVE_KERNEL_SOURCE_DIR/tests/test_packed_matmul.py" -q -k 'mps or packed_matmul_weight'
+pytest "$NATIVE_KERNEL_SOURCE_DIR/tests/test_packed_matmul.py" -q
 stage kernel-tests-done
 
 stage kernel-info-start
@@ -75,8 +84,6 @@ if not capability["optimized"]:
     raise SystemExit("mps backend is not optimized in this environment")
 if capability["full_fusion"]:
     raise SystemExit("mps should not claim full_fusion")
-if capability["hf_kernel_builder_compliant"]:
-    raise SystemExit("mps should not claim HF kernel-builder compliance")
 if capability["upstream_native_mps_op"]:
     raise SystemExit("mps should not claim an upstream native op")
 if missing:
@@ -109,9 +116,10 @@ orbitquant kernel-bench \
   --activation-bits 4 \
   --block-size "$BLOCK_SIZE" \
   --activation-kernel-backend mps \
+  --weight-quantizer lloyd_max \
   --runtime-mode native_packed_matmul \
   --device mps \
   --dtype bfloat16 \
   --warmup "$WARMUP" \
-  --iterations "$ITERATIONS"
+  --iterations "$ITERATIONS" | require_native_runtime
 stage native-packed-matmul-bench-done

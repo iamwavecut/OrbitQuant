@@ -4,11 +4,15 @@ import tempfile
 import pytest
 
 import orbitquant.kernels.dispatch as _dispatch_module
+from orbitquant.kernels import provision
 
-# The suite must neither read nor change the libraries in the user's cache.
-os.environ.setdefault(
-    "ORBITQUANT_KERNELS_CACHE", tempfile.mkdtemp(prefix="orbitquant-test-kernels-")
-)
+if "ORBITQUANT_KERNELS_CACHE" not in os.environ:
+    # The suite tests the libraries that `orbitquant kernels-install` compiled from these sources,
+    # but must not change the user's cache.
+    _compiled = provision.cache_directory()
+    if _compiled is not None and _compiled.is_dir():
+        os.environ.setdefault("ORBITQUANT_NATIVE_DIR", str(_compiled))
+    os.environ["ORBITQUANT_KERNELS_CACHE"] = tempfile.mkdtemp(prefix="orbitquant-test-kernels-")
 
 
 @pytest.fixture(autouse=True)

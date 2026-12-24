@@ -76,6 +76,21 @@ ORBITQUANT_STQ_HD inline std::uint32_t read_window(const std::uint32_t* words, F
   return std::uint32_t(pair >> (48 - offset)) & ((1u << f.window_bits) - 1u);
 }
 
+// The codebook of a format: which bits of the hash `window * multiplier` hold the two binary16
+// numbers whose sum is the weight. The second value of a PAIR1 window takes them from the hash
+// rotated left by three bits. The rows are those of sushi's tables pair1-w16-v1 (2 bits) and
+// spec1-w15 (3 and 4 bits), which have one row per width.
+struct Codebook {
+  std::uint32_t multiplier;
+  std::uint32_t masks[2];
+};
+
+ORBITQUANT_STQ_HD constexpr Codebook codebook_constants(int bits) {
+  return bits == 2   ? Codebook{0x3B22BE15u, {0x8ED78C13u, 0x8ECE8C03u}}
+         : bits == 3 ? Codebook{0x84181FB5u, {0x8FE08F80u, 0u}}
+                     : Codebook{0x3FED4CEFu, {0x8FF08FF0u, 0u}};
+}
+
 // A binary16 number below 2^-11, the range the codebook masks leave, in units of 2^-24.
 ORBITQUANT_STQ_HD constexpr int half_units(std::uint32_t half) {
   const int exponent = int((half >> 10) & 31u), mantissa = int(half & 1023u);
@@ -111,12 +126,10 @@ ORBITQUANT_STQ_HD inline float half_sum(std::uint32_t product) {
 
 // The weights of a window, in codebook units: value `index` (0, or 0 and 1 for PAIR1).
 ORBITQUANT_STQ_HD inline float decode_window(Format f, std::uint32_t window, int index) {
-  if (f.values_per_window == 1) {
-    return half_sum((window * 0x3FED4CEFu) & 0x8FF08FF0u);
-  }
-  const std::uint32_t product = window * 0x3B22BE15u;
-  return index == 0 ? half_sum(product & 0x8ED78C13u)
-                    : half_sum(((product << 3) | (product >> 29)) & 0x8ECE8C03u);
+  const Codebook c = codebook_constants(f.bits);
+  const std::uint32_t hash = window * c.multiplier;
+  return index == 0 ? half_sum(hash & c.masks[0])
+                    : half_sum(((hash << 3) | (hash >> 29)) & c.masks[1]);
 }
 
 }  // namespace orbitquant::stq
