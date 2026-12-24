@@ -32,13 +32,18 @@ jobs:
       - name: Lint
         run: uv run ruff check .
 
+      - name: Compile the native CPU library
+        run: |
+          # The tests look for the library only where this variable points. Without it, STQ
+          # weights go through the slow reference search.
+          export ORBITQUANT_KERNELS_CACHE="$RUNNER_TEMP/kernels"
+          echo "ORBITQUANT_KERNELS_CACHE=$ORBITQUANT_KERNELS_CACHE" >> "$GITHUB_ENV"
+          uv run orbitquant kernels-install --cpu-only
+
       - name: HF integration tests
         shell: bash
         run: |
           scripts/run_hf_compat_checks.sh --mode current
-
-      - name: Compile the native CPU library
-        run: uv run orbitquant kernels-install --cpu-only
 
       - name: Test
         run: uv run pytest -n 4 --durations=15

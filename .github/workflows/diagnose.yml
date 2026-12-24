@@ -5,27 +5,41 @@ on:
     branches: [dev/nostalgic-robinson-d6c619]
 permissions:
   contents: read
+  actions: read
 jobs:
   windows:
     runs-on: windows-2025
     strategy:
       fail-fast: false
       matrix:
-        sample: [1, 2, 3, 4, 5]
+        sample: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v8.3.0
+      - uses: actions/download-artifact@v8
+        with:
+          name: distribution-windows-x86_64
+          path: dist
+          run-id: 51550500359
+          github-token: ${{ github.token }}
       - shell: bash
         run: |
           powershell -Command "(Get-CimInstance Win32_Processor).Name"
-          cat > probe.py <<'PY'
+          uv venv --python 3.12 "$RUNNER_TEMP/v"
+          python="$RUNNER_TEMP/v/Scripts/python"
+          uv pip install --python "$python" torch --index-url https://download.pytorch.org/whl/cu132
+          uv pip install --python "$python" numpy dist/*.whl pytest psutil
+          cat > "$RUNNER_TEMP/probe.py" <<'PY'
           import subprocess, sys, torch
-          print(torch.__version__, torch.backends.cpu.get_cpu_capability())
+          print(torch.__version__, torch.backends.cpu.get_cpu_capability(), torch.__config__.show().replace("\n", " ")[:600])
           one = "import sys, torch; r, i, o = map(int, sys.argv[1:]); f = torch.nn.functional.linear; x, w, b = (torch.randn(*s).bfloat16() for s in ((r, i), (o, i), (o,))); f(x, w, b)"
           for i, o in ((32, 32), (37, 29), (64, 64), (128, 256)):
               for r in (1, 2, 3, 8, 9, 15, 64):
                   code = subprocess.run([sys.executable, "-c", one, str(r), str(i), str(o)]).returncode
-                  print(f"rows {r} in {i} out {o}: exit code {code & 0xffffffff:#x}", flush=True)
+                  print(f"PURE rows {r} in {i} out {o}: exit code {code & 0xffffffff:#x}", flush=True)
           PY
-          for torch in "torch==2.10.0" "torch==2.12.1" torch; do
-            uv run --no-project --python 3.12 --with "$torch" --with numpy --index https://download.pytorch.org/whl/cpu python probe.py || true
-          done
+          cd "$RUNNER_TEMP"
+          "$python" probe.py || true
+          git -C "$GITHUB_WORKSPACE" show 743246a:native-kernels/orbitquant-packed-matmul/tests/test_packed_matmul.py > test_old.py || curl -fsSL -o test_old.py https://raw.githubusercontent.com/$GITHUB_REPOSITORY/743246a/native-kernels/orbitquant-packed-matmul/tests/test_packed_matmul.py
+          "$python" -m pytest -q -p no:cacheprovider test_old.py -k short_sequence 2>&1 | head -20 || true
+          echo "TEST exit ${PIPESTATUS[0]}"

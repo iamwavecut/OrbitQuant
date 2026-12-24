@@ -4,9 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version to publish
+        description: Version to publish, the one in pyproject.toml
         required: true
-        default: "0.4.0"
 
 jobs:
   check:
@@ -46,8 +45,16 @@ jobs:
       - name: Lint
         run: uv run ruff check .
 
+      - name: Compile the native CPU library
+        run: |
+          export ORBITQUANT_KERNELS_CACHE="$RUNNER_TEMP/kernels"
+          echo "ORBITQUANT_KERNELS_CACHE=$ORBITQUANT_KERNELS_CACHE" >> "$GITHUB_ENV"
+          uv run orbitquant kernels-install --cpu-only
+
       - name: Test
-        run: uv run pytest
+        run: uv run pytest -n 4
+        env:
+          OMP_NUM_THREADS: "1"
 
   wheels:
     name: Build distributions
