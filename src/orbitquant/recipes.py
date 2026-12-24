@@ -21,10 +21,11 @@ _RECIPE_FIELDS: dict[str, dict[str, Any]] = {
 
 
 # The paper's method (arXiv 2607.02461) where the defaults go beyond it: one RPBH round,
-# Lloyd-Max activation codes at every width, no output gain correction.
+# Lloyd-Max weight and activation codes at every width, no output gain correction.
 PAPER_FIELDS: dict[str, Any] = {
     "rotation_rounds": 1,
     "activation_quantizer": "lloyd_max",
+    "weight_quantizer": "lloyd_max",
     "output_gain_correction": False,
 }
 
@@ -33,7 +34,9 @@ def recipe(name: str, *, paper: bool = False, **overrides: Any) -> OrbitQuantCon
     """Create a universal OrbitQuant config from a named bit profile.
 
     The defaults include the measured improvements over the paper; ``paper=True`` gives the
-    paper's method as the baseline to compare against."""
+    paper's method as the baseline to compare against. The known models have policies of their
+    own: ``target_policy="auto"`` selects them. At W2 the boundary blocks use W4 under every
+    policy; ``lowbit_boundary_protection=0`` gives the paper's uniform width."""
 
     normalized_name = name.lower().replace("-", "")
     try:

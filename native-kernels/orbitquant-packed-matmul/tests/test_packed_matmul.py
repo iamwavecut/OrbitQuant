@@ -4,7 +4,8 @@ import platform
 
 import pytest
 import torch
-from orbitquant_packed_matmul import (
+
+from orbitquant.kernels.native_ops import (
     matmul_packed_adaln_int4_cpu,
     matmul_packed_w4a4_int8,
     matmul_packed_weight,
@@ -28,6 +29,16 @@ def _pack(values: torch.Tensor, bits: int) -> torch.Tensor:
         if shift + bits > 8:
             packed[byte_index + 1] |= value >> (8 - shift)
     return packed
+
+
+def _bf16_weight_reference(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor:
+    """The FP32 product with a BF16 weight. PyTorch's own BF16 product is not used: the one of
+    PyTorch 2.16 stops with an illegal instruction on some CPUs under Windows."""
+    weight = weight.to(torch.bfloat16).float()
+    product = torch.nn.functional.linear(x.float(), weight, None if bias is None else bias.float())
+    return product.to(torch.bfloat16)
 
 
 def _device() -> str:
@@ -102,7 +113,6 @@ def _fwht_reference(values: torch.Tensor) -> torch.Tensor:
     return output
 
 
-@pytest.mark.kernels_ci
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_quantize_activations_cpu_matches_independent_reference(dtype: torch.dtype) -> None:
     if not supports_cpu_activation():
@@ -142,7 +152,6 @@ def test_quantize_activations_cpu_matches_independent_reference(dtype: torch.dty
     assert torch.equal(actual[0, 0], torch.zeros(dim, dtype=dtype))
 
 
-@pytest.mark.kernels_ci
 def test_cpu_runtime_isa_dispatch_matches_scalar_reference(monkeypatch) -> None:
     if not supports_device("cpu") or not supports_cpu_activation():
         pytest.skip("the built variant has no complete native CPU pipeline")
@@ -190,7 +199,6 @@ def test_cpu_runtime_isa_dispatch_matches_scalar_reference(monkeypatch) -> None:
         torch.testing.assert_close(outputs[isa], outputs["scalar"], atol=2e-5, rtol=2e-5)
 
 
-@pytest.mark.kernels_ci
 @pytest.mark.parametrize("bits", [2, 3, 6])
 @pytest.mark.parametrize("in_features", [64, 84])
 def test_cpu_isa_matmul_matches_scalar_for_low_bit_widths(
@@ -227,7 +235,6 @@ def test_cpu_isa_matmul_matches_scalar_for_low_bit_widths(
         torch.testing.assert_close(outputs[isa], outputs["scalar"], atol=2e-5, rtol=2e-5)
 
 
-@pytest.mark.kernels_ci
 @pytest.mark.parametrize("rows", [16, 24, 32, 33])
 def test_cpu_avx2_bf16_realistic_row_tiles_match_reference(monkeypatch, rows: int) -> None:
     if "avx2" not in _runnable_cpu_isas() or not supports_device("cpu"):
@@ -257,7 +264,6 @@ def test_cpu_avx2_bf16_realistic_row_tiles_match_reference(monkeypatch, rows: in
     torch.testing.assert_close(actual, expected, atol=0.25, rtol=3e-2)
 
 
-@pytest.mark.kernels_ci
 def test_cpu_avx512_bf16_realistic_row_tile_matches_reference(monkeypatch) -> None:
     if "avx512" not in _runnable_cpu_isas() or not supports_device("cpu"):
         pytest.skip("the built variant has no runnable AVX-512 CPU path")
@@ -287,7 +293,6 @@ def test_cpu_avx512_bf16_realistic_row_tile_matches_reference(monkeypatch) -> No
     torch.testing.assert_close(actual, expected, atol=0.125, rtol=3e-2)
 
 
-@pytest.mark.kernels_ci
 @pytest.mark.parametrize("group_size", [8, 64])
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_matmul_packed_adaln_cpu_matches_independent_bf16_reference(
@@ -317,7 +322,7 @@ def test_matmul_packed_adaln_cpu_matches_independent_bf16_reference(
     weight = (signed * scales.float()[..., None]).reshape(out_features, padded_in_features)[
         :, :in_features
     ]
-    expected = torch.nn.functional.linear(x, weight.to(torch.bfloat16), bias)
+    expected = _bf16_weight_reference(x, weight, bias)
     actual = matmul_packed_adaln_int4_cpu(
         x,
         packed,
@@ -333,7 +338,6 @@ def test_matmul_packed_adaln_cpu_matches_independent_bf16_reference(
     torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
 
 
-@pytest.mark.kernels_ci
 def test_cpu_adaln_runtime_isa_dispatch_matches_scalar_reference(monkeypatch) -> None:
     if not supports_cpu_adaln():
         pytest.skip("the built variant has no native CPU AdaLN kernel")
@@ -370,7 +374,6 @@ def test_cpu_adaln_runtime_isa_dispatch_matches_scalar_reference(monkeypatch) ->
         torch.testing.assert_close(outputs[isa], outputs["scalar"], atol=3e-2, rtol=3e-2)
 
 
-@pytest.mark.kernels_ci
 @pytest.mark.parametrize("bits", [2, 3, 4, 6])
 @pytest.mark.parametrize("in_features", [16, 19])
 @pytest.mark.parametrize("with_bias", [False, True])
@@ -378,6 +381,7 @@ def test_matmul_packed_weight_matches_dequantized_reference(
     bits: int, in_features: int, with_bias: bool
 ) -> None:
     device = _device()
+    torch.manual_seed(61 + bits + in_features)
     dtype = torch.float16 if device == "mps" else torch.bfloat16
     rows = 9
     out_features = 7
@@ -413,7 +417,6 @@ def test_matmul_packed_weight_matches_dequantized_reference(
     assert torch.allclose(actual.float().cpu(), expected, atol=2e-2, rtol=2e-2)
 
 
-@pytest.mark.kernels_ci
 @pytest.mark.parametrize("bits", [2, 3, 4, 6])
 @pytest.mark.parametrize("rows", [1, 2, 3, 8, 9, 15])
 @pytest.mark.parametrize(
@@ -438,11 +441,7 @@ def test_matmul_packed_weight_short_sequence_matches_reference(
 
     expected_weight = row_norms.cpu()[:, None] * centroids.cpu()[indices.long()]
     if device == "cpu":
-        expected = torch.nn.functional.linear(
-            x.cpu(),
-            expected_weight.to(torch.bfloat16),
-            bias.cpu(),
-        ).float()
+        expected = _bf16_weight_reference(x, expected_weight, bias).float()
     else:
         expected = torch.nn.functional.linear(x.float().cpu(), expected_weight, bias.float().cpu())
     actual = matmul_packed_weight(
@@ -460,7 +459,6 @@ def test_matmul_packed_weight_short_sequence_matches_reference(
     assert torch.allclose(actual.float().cpu(), expected, atol=3e-2, rtol=3e-2)
 
 
-@pytest.mark.kernels_ci
 def test_matmul_packed_weight_explicit_mps_path_matches_dequantized_reference() -> None:
     device = _mps_device()
     bits = 4
@@ -498,7 +496,6 @@ def test_matmul_packed_weight_explicit_mps_path_matches_dequantized_reference() 
     assert torch.allclose(actual.float().cpu(), expected, atol=2e-2, rtol=2e-2)
 
 
-@pytest.mark.kernels_ci
 def test_matmul_packed_weight_explicit_mps_bfloat16_path_matches_dequantized_reference() -> None:
     device = _mps_bfloat16_device()
     bits = 4
@@ -536,7 +533,6 @@ def test_matmul_packed_weight_explicit_mps_bfloat16_path_matches_dequantized_ref
     assert torch.allclose(actual.float().cpu(), expected, atol=3e-2, rtol=3e-2)
 
 
-@pytest.mark.kernels_ci
 @pytest.mark.parametrize("bits", [2, 3, 4, 6])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_matmul_packed_weight_mps_aligned_mma_path_matches_dequantized_reference(
@@ -572,7 +568,6 @@ def test_matmul_packed_weight_mps_aligned_mma_path_matches_dequantized_reference
     assert torch.allclose(actual.float().cpu(), expected, atol=tolerance, rtol=tolerance)
 
 
-@pytest.mark.kernels_ci
 @pytest.mark.parametrize("bits", [2, 3, 4, 6])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_matmul_packed_weight_cuda_mma64_path_matches_dequantized_reference(
@@ -610,7 +605,6 @@ def test_matmul_packed_weight_cuda_mma64_path_matches_dequantized_reference(
     assert torch.allclose(actual.float(), expected.float(), atol=tolerance, rtol=tolerance)
 
 
-@pytest.mark.kernels_ci
 @pytest.mark.parametrize(
     ("rows", "out_features", "tile_m", "tile_n"),
     [
@@ -693,7 +687,6 @@ def test_matmul_packed_w4a4_async_matches_sync_and_float_reference(
     assert torch.allclose(asynchronous.float(), reference, atol=0.25, rtol=1e-2)
 
 
-@pytest.mark.kernels_ci
 @pytest.mark.parametrize(("dim", "threads"), [(512, 128), (4096, 256), (16384, 512)])
 def test_quantize_activations_packed_w4_matches_torch_reference(
     dim: int,
@@ -741,7 +734,6 @@ def test_quantize_activations_packed_w4_matches_torch_reference(
     assert torch.allclose(norms, expected_norms, atol=1e-6, rtol=1e-6)
 
 
-@pytest.mark.kernels_ci
 def test_quantize_activations_packed_w4_accepts_int32_permutation() -> None:
     device = _cuda_device()
     dim = 512
@@ -778,7 +770,6 @@ def test_quantize_activations_packed_w4_accepts_int32_permutation() -> None:
     assert torch.equal(norms_int32, norms_int64)
 
 
-@pytest.mark.kernels_ci
 @pytest.mark.parametrize(("dim", "threads"), [(512, 128), (4096, 256), (16384, 512)])
 def test_quantize_activations_int8_matches_packed_codes(
     dim: int,
@@ -829,7 +820,6 @@ def test_quantize_activations_int8_matches_packed_codes(
     assert torch.equal(int8_norms, packed_norms)
 
 
-@pytest.mark.kernels_ci
 def test_quantize_activations_int8_matches_blocked_rpbh_reference() -> None:
     device = _cuda_device()
     rows = 2
@@ -875,3 +865,18 @@ def test_quantize_activations_int8_matches_blocked_rpbh_reference() -> None:
 
     assert torch.equal(quantized, expected)
     assert torch.allclose(norms, expected_norms, atol=1e-5, rtol=1e-6)
+
+
+def test_large_block_k_does_not_change_the_result() -> None:
+    device = _device()
+    torch.manual_seed(67)
+    x = torch.randn(9, 512, device=device, dtype=torch.float32 if device == "mps" else None)
+    if device == "cuda":
+        x = x.bfloat16()
+    packed = _pack(torch.randint(0, 16, (7, 512), dtype=torch.uint8), 4).to(device)
+    centroids = torch.linspace(-1.0, 1.0, 16, device=device)
+    args = (x, packed, _row_norms(device, 7), centroids)
+    sizes = {"bits": 4, "out_features": 7, "in_features": 512}
+    expected = matmul_packed_weight(*args, **sizes, block_k=128)
+    actual = matmul_packed_weight(*args, **sizes, block_k=512)
+    torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-3)

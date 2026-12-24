@@ -26,6 +26,8 @@ class OrbitQuantManifest:
     rotation_rounds: int | str = 1
     # Written only when not the paper's Lloyd-Max activation codebook.
     activation_quantizer: str = "lloyd_max"
+    # Written only when not the paper's Lloyd-Max weight codebook.
+    weight_quantizer: str = "lloyd_max"
     quantization_device: str = "unknown"
     weight_quantization_backend: str = "unknown"
     quantization_staging_mode: str = "unknown"
@@ -37,6 +39,8 @@ class OrbitQuantManifest:
     # absent for uniform-precision artifacts, keeping the format unchanged.
     module_bits: dict[str, int] = field(default_factory=dict)
     checksums: dict[str, str] = field(default_factory=dict)
+    # The release that quantized the weights; absent in artifacts of 0.19 and older.
+    orbitquant_version: str = "unknown"
 
     @classmethod
     def from_config(
@@ -56,6 +60,8 @@ class OrbitQuantManifest:
         weight_quantization_backend: str = "unknown",
         quantization_staging_mode: str = "unknown",
     ) -> OrbitQuantManifest:
+        from orbitquant import __version__
+
         return cls(
             source_model_id=source_model_id,
             source_revision=source_revision,
@@ -75,6 +81,7 @@ class OrbitQuantManifest:
             adaln_group_size=config.adaln_group_size,
             rotation_rounds=config.rotation_rounds,
             activation_quantizer=config.activation_quantizer,
+            weight_quantizer=config.weight_quantizer,
             quantization_device=quantization_device,
             weight_quantization_backend=weight_quantization_backend,
             quantization_staging_mode=quantization_staging_mode,
@@ -84,11 +91,17 @@ class OrbitQuantManifest:
             module_shapes={} if module_shapes is None else dict(module_shapes),
             module_bits={} if module_bits is None else dict(module_bits),
             checksums={} if checksums is None else dict(checksums),
+            orbitquant_version=__version__,
         )
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "artifact_format": "orbitquant-v1",
+            **(
+                {"orbitquant_version": self.orbitquant_version}
+                if self.orbitquant_version != "unknown"
+                else {}
+            ),
             "source_model_id": self.source_model_id,
             "source_revision": self.source_revision,
             "source_license": self.source_license,
@@ -106,6 +119,11 @@ class OrbitQuantManifest:
             **(
                 {"activation_quantizer": self.activation_quantizer}
                 if self.activation_quantizer != "lloyd_max"
+                else {}
+            ),
+            **(
+                {"weight_quantizer": self.weight_quantizer}
+                if self.weight_quantizer != "lloyd_max"
                 else {}
             ),
             "row_norm_dtype": "bfloat16",
@@ -147,6 +165,7 @@ class OrbitQuantManifest:
             adaln_group_size=int(data.get("adaln_group_size", 64)),
             rotation_rounds=data.get("rotation_rounds", 1),
             activation_quantizer=data.get("activation_quantizer", "lloyd_max"),
+            weight_quantizer=data.get("weight_quantizer", "lloyd_max"),
             quantization_device=data.get("quantization_device", "unknown"),
             weight_quantization_backend=data.get("weight_quantization_backend", "unknown"),
             quantization_staging_mode=data.get("quantization_staging_mode", "unknown"),
@@ -159,4 +178,5 @@ class OrbitQuantManifest:
                 for key, value in (data.get("module_bits") or {}).items()
             },
             checksums=dict(data.get("checksums", {})),
+            orbitquant_version=data.get("orbitquant_version", "unknown"),
         )

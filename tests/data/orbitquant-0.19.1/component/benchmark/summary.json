@@ -1,0 +1,27 @@
+{
+  "status": "not_run",
+  "source_model_id": "orbitquant/tiny",
+  "source_revision": "main",
+  "weight_bits": 4,
+  "activation_bits": 4,
+  "codebook_version": 3,
+  "target_policy": "generic_dit",
+  "runtime_mode": "dequant_bf16",
+  "activation_kernel_backend": "cpu",
+  "activation_eps": 1e-10,
+  "quantization_device": "cpu",
+  "weight_quantization_backend": "torch_reference",
+  "quantization_staging_mode": "streaming",
+  "synchronize_per_module": false,
+  "quantization_elapsed_seconds": 0.058027374994708225,
+  "orbitquant_seconds": 0.05761458299821243,
+  "adaln_seconds": 0.00023691699607297778,
+  "device_transfer_seconds": 0.0,
+  "module_device_transfer_count": 0,
+  "source_linear_device_counts": {
+    "cpu": 3
+  },
+  "quantized_buffer_device_counts": {
+    "cpu": 6
+  }
+}

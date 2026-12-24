@@ -1,320 +1,225 @@
-import hashlib
-import importlib
-import io
-import json
+from __future__ import annotations
+
 import sys
-import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import torch
 
-from orbitquant.kernels import provision
+from orbitquant.cli.main import main
+from orbitquant.kernels import native_ops, provision
 
 
 @pytest.fixture(autouse=True)
-def _reset_provision_state(monkeypatch, tmp_path):
-    provision._reset_provision_memo_for_tests()
-    # Earlier tests may leave a fake orbitquant_packed_matmul in sys.modules
-    # (importlib.util.find_spec consults it first), so isolate module state.
-    sys.modules.pop("orbitquant_packed_matmul", None)
-    importlib.invalidate_caches()
-    monkeypatch.setenv("ORBITQUANT_KERNELS_CACHE", str(tmp_path / "kernels-cache"))
-    monkeypatch.delenv("LOCAL_KERNELS", raising=False)
-    monkeypatch.delenv("ORBITQUANT_KERNELS_AUTOFETCH", raising=False)
-    monkeypatch.delenv("ORBITQUANT_KERNELS_AUTOBUILD", raising=False)
-    monkeypatch.delenv("ORBITQUANT_KERNELS_RELEASE_BASE", raising=False)
-    original_sys_path = list(sys.path)
+def isolated_lookup(monkeypatch, tmp_path):
+    """No library of this machine takes part in the lookup."""
+    monkeypatch.delenv("ORBITQUANT_NATIVE_DIR", raising=False)
+    monkeypatch.setenv("ORBITQUANT_KERNELS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(provision, "__file__", str(tmp_path / "site/orbitquant/kernels/x.py"))
+    monkeypatch.setattr(provision, "_LOADED", {})
+    monkeypatch.setattr(provision, "_LOAD_ERRORS", {})
+    monkeypatch.setattr(provision, "_source_digest", lambda: "digest")
+    monkeypatch.setattr(torch, "__version__", "2.16.0")
+    for probe in (native_ops._library_ops, native_ops.supports_device):
+        probe.cache_clear()
     yield
-    sys.path[:] = original_sys_path
-    sys.modules.pop("orbitquant_packed_matmul", None)
-    importlib.invalidate_caches()
-    provision._reset_provision_memo_for_tests()
-
-
-def _patch_runtime(
-    monkeypatch,
-    *,
-    torch_version="2.12.1",
-    cuda=None,
-    platform_name="linux",
-    machine="x86_64",
-):
-    monkeypatch.setattr(provision.torch, "__version__", torch_version)
-    monkeypatch.setattr(provision.torch.version, "cuda", cuda)
-    monkeypatch.setattr(provision.sys, "platform", platform_name)
-    monkeypatch.setattr(provision.platform, "machine", lambda: machine)
-
-
-def test_cuda_variant_name_linux(monkeypatch):
-    _patch_runtime(monkeypatch, torch_version="2.9.1", cuda="12.8")
-    assert provision.cuda_variant_name() == "torch29-cxx11-cu128-x86_64-linux"
-
-
-def test_cuda_variant_name_windows_has_no_cxx11_segment(monkeypatch):
-    _patch_runtime(
-        monkeypatch, torch_version="2.13.0", cuda="13.0", platform_name="win32", machine="AMD64"
-    )
-    assert provision.cuda_variant_name() == "torch213-cu130-x86_64-windows"
-
-
-def test_metal_variant_name(monkeypatch):
-    _patch_runtime(monkeypatch, torch_version="2.12.1", platform_name="darwin", machine="arm64")
-    assert provision.metal_variant_name() == "torch212-metal-aarch64-darwin"
-
-
-def test_cpu_variant_name_uses_stable_abi_prefix(monkeypatch):
-    _patch_runtime(monkeypatch, torch_version="2.12.1")
-    assert provision.cpu_variant_name() == "torch-stable-abi211-cpu-x86_64-linux"
-
-
-def test_cpu_variant_name_requires_stable_abi_torch(monkeypatch):
-    _patch_runtime(monkeypatch, torch_version="2.9.1")
-    assert provision.cpu_variant_name() is None
-
-
-def test_candidate_order_prefers_accelerator(monkeypatch):
-    _patch_runtime(monkeypatch, torch_version="2.12.1", cuda="12.6")
-    assert provision.candidate_variant_names() == (
-        "torch212-cxx11-cu126-x86_64-linux",
-        "torch-stable-abi211-cpu-x86_64-linux",
-    )
-
-
-def _make_variant_dir(root: Path, variant: str, *, marker=True) -> Path:
-    variant_dir = root / variant
-    package_dir = variant_dir / provision.KERNEL_PACKAGE_NAME
-    package_dir.mkdir(parents=True)
-    (package_dir / "__init__.py").write_text(
-        "PROVISION_TEST_SENTINEL = True\n", encoding="utf-8"
-    )
-    if marker:
-        (variant_dir / provision._PROVISION_MARKER).write_text("{}", encoding="utf-8")
-    return variant_dir
-
-
-def test_provision_uses_cached_variant(monkeypatch):
-    _patch_runtime(monkeypatch, torch_version="2.12.1")
-    cache_root = provision._managed_cache_root() / "prebuilt"
-    variant = provision.cpu_variant_name()
-    variant_dir = _make_variant_dir(cache_root, variant)
-
-    report = provision.provision_native_kernel_package(allow_fetch=False, allow_build=False)
-
-    assert report.source == "cache"
-    assert report.variant == variant
-    assert report.sys_path_entry == str(variant_dir)
-    assert str(variant_dir) in sys.path
-
-
-def test_provision_ignores_cache_without_marker(monkeypatch):
-    _patch_runtime(monkeypatch, torch_version="2.12.1")
-    cache_root = provision._managed_cache_root() / "prebuilt"
-    _make_variant_dir(cache_root, provision.cpu_variant_name(), marker=False)
-
-    report = provision.provision_native_kernel_package(allow_fetch=False, allow_build=False)
-
-    assert report.source == "unavailable"
-
-
-@pytest.mark.parametrize("namespace", ["", "1.0.3", "1.0.4"])
-def test_upgrade_preserves_but_does_not_load_older_managed_cache(monkeypatch, namespace):
-    _patch_runtime(monkeypatch, torch_version="2.12.1")
-    old_root = provision.kernels_cache_root() / f"v{provision.KERNEL_VERSION}" / namespace
-    old_dir = _make_variant_dir(old_root / "prebuilt", provision.cpu_variant_name())
-
-    report = provision.provision_native_kernel_package(allow_fetch=False, allow_build=False)
-
-    assert report.source == "unavailable"
-    assert old_dir.is_dir()
-    assert str(old_dir) not in sys.path
-    assert provision.provision_status()["cached_variants"] == {}
-
-
-def test_explicit_importable_package_keeps_priority(monkeypatch, tmp_path):
-    _patch_runtime(monkeypatch, torch_version="2.12.1")
-    installed = _make_variant_dir(tmp_path, "installed", marker=False)
-    monkeypatch.syspath_prepend(str(installed))
-
-    report = provision.provision_native_kernel_package(allow_fetch=False, allow_build=False)
-
-    assert report.source == "already-importable"
-
-
-def test_provision_uses_local_kernels_env(monkeypatch, tmp_path):
-    _patch_runtime(monkeypatch, torch_version="2.12.1")
-    local_dir = _make_variant_dir(tmp_path, "torch212-cxx11-cu126-x86_64-linux", marker=False)
-    monkeypatch.setenv("LOCAL_KERNELS", f"{provision.KERNEL_REPO_ID}={local_dir}")
-
-    report = provision.provision_native_kernel_package(allow_fetch=False, allow_build=False)
-
-    assert report.source == "local-kernels"
-    assert report.sys_path_entry == str(local_dir)
-
-
-def test_provision_memoizes_negative_result(monkeypatch):
-    _patch_runtime(monkeypatch, torch_version="2.12.1")
-    calls = []
-
-    def counting_fetch(variant):
-        calls.append(variant)
-        return None, "offline"
-
-    monkeypatch.setattr(provision, "_fetch_prebuilt_variant", counting_fetch)
-    first = provision.provision_native_kernel_package(allow_build=False)
-    second = provision.provision_native_kernel_package(allow_build=False)
-
-    assert first.source == "unavailable"
-    assert second is first
-    assert len(calls) == 1
-
-
-def _wheel_bytes() -> bytes:
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as wheel:
-        wheel.writestr(
-            f"{provision.KERNEL_PACKAGE_NAME}/__init__.py",
-            "PROVISION_TEST_SENTINEL = True\n",
-        )
-        wheel.writestr("orbitquant_packed_matmul-1.0.dist-info/METADATA", "stub")
-    return buffer.getvalue()
-
-
-def _serve_release(
-    monkeypatch, variant: str, wheel_payload: bytes, *, sha256=None,
-    version=provision.NATIVE_RELEASE_MINIMUM,
-):
-    filename = f"orbitquant_packed_matmul-{version}-cp39-abi3-manylinux_2_34_x86_64.whl"
-    manifest = {
-        "kernel_version": provision.KERNEL_VERSION,
-        "variants": {
-            variant: {
-                "filename": filename,
-                "sha256": sha256 or hashlib.sha256(wheel_payload).hexdigest(),
-            }
-        },
-    }
-
-    def fake_http_get(url, timeout):
-        if url.endswith(provision._MANIFEST_FILENAME):
-            return json.dumps(manifest).encode("utf-8")
-        if url.endswith(filename):
-            return wheel_payload
-        raise AssertionError(f"unexpected URL {url}")
-
-    monkeypatch.setattr(provision, "_http_get", fake_http_get)
-
-
-def test_provision_fetches_release_wheel(monkeypatch):
-    _patch_runtime(monkeypatch, torch_version="2.12.1")
-    variant = provision.cpu_variant_name()
-    _serve_release(monkeypatch, variant, _wheel_bytes())
-
-    report = provision.provision_native_kernel_package(allow_build=False)
-
-    assert report.source == "release"
-    assert report.variant == variant
-    variant_dir = Path(report.sys_path_entry)
-    assert (variant_dir / provision.KERNEL_PACKAGE_NAME / "__init__.py").is_file()
-    assert (variant_dir / provision._PROVISION_MARKER).is_file()
-
-    provision._reset_provision_memo_for_tests()
-    sys.path.remove(str(variant_dir))
-    importlib.invalidate_caches()
-    monkeypatch.setattr(
-        provision, "_http_get", lambda url, timeout: (_ for _ in ()).throw(OSError("offline"))
-    )
-    cached = provision.provision_native_kernel_package(allow_build=False)
-    assert cached.source == "cache"
-    assert cached.variant == variant
-
-
-def test_provision_rejects_checksum_mismatch(monkeypatch):
-    _patch_runtime(monkeypatch, torch_version="2.12.1")
-    variant = provision.cpu_variant_name()
-    _serve_release(monkeypatch, variant, _wheel_bytes(), sha256="0" * 64)
-
-    report = provision.provision_native_kernel_package(allow_build=False)
-
-    assert report.source == "unavailable"
-    assert "checksum mismatch" in report.detail
-    cache_dir = (
-        provision._managed_cache_root() / "prebuilt" / variant
-    )
-    assert not cache_dir.exists()
-
-
-@pytest.mark.parametrize("version", ["1.0.3", "1.0.4"])
-def test_provision_rejects_older_release_before_download(monkeypatch, version):
-    _patch_runtime(monkeypatch, torch_version="2.12.1")
-    variant = provision.cpu_variant_name()
-    _serve_release(monkeypatch, variant, _wheel_bytes(), version=version)
-    original_get = provision._http_get
-
-    def manifest_only(url, timeout):
-        assert url.endswith(provision._MANIFEST_FILENAME)
-        return original_get(url, timeout)
-
-    monkeypatch.setattr(provision, "_http_get", manifest_only)
-    report = provision.provision_native_kernel_package(allow_build=False)
-
-    assert report.source == "unavailable"
-    assert "does not satisfy" in report.detail
-    assert not provision._managed_cache_root().exists()
-
-
-def test_provision_accepts_newer_compatible_release(monkeypatch):
-    _patch_runtime(monkeypatch, torch_version="2.12.1")
-    _serve_release(monkeypatch, provision.cpu_variant_name(), _wheel_bytes(), version="1.1.0")
-
-    report = provision.provision_native_kernel_package(allow_build=False)
-
-    assert report.source == "release"
-    marker = Path(report.sys_path_entry) / provision._PROVISION_MARKER
-    assert json.loads(marker.read_text())["native_release"] == "1.1.0"
-
-
-def test_provision_respects_autofetch_disable(monkeypatch):
-    _patch_runtime(monkeypatch, torch_version="2.12.1")
-    monkeypatch.setenv("ORBITQUANT_KERNELS_AUTOFETCH", "0")
-
-    def unexpected_fetch(variant):
-        raise AssertionError("fetch must not run when autofetch is disabled")
-
-    monkeypatch.setattr(provision, "_fetch_prebuilt_variant", unexpected_fetch)
-    report = provision.provision_native_kernel_package(allow_build=False)
-
-    assert report.source == "unavailable"
-    assert "AUTOFETCH=0" in report.detail
-
-
-def test_extract_wheel_rejects_traversal(tmp_path):
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as wheel:
-        wheel.writestr("../escape.py", "payload")
-    wheel_path = tmp_path / "bad.whl"
-    wheel_path.write_bytes(buffer.getvalue())
-
-    with pytest.raises(RuntimeError, match="unsafe wheel member"):
-        provision._extract_wheel(wheel_path, tmp_path / "out")
-
-
-def test_provision_status_reports_without_side_effects(monkeypatch):
-    _patch_runtime(monkeypatch, torch_version="2.12.1", cuda="12.8")
+    for probe in (native_ops._library_ops, native_ops.supports_device):
+        probe.cache_clear()
+
+
+def _library(directory: Path, backend: str = "cpu") -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / provision._library_name(backend)
+    path.write_bytes(b"not a library")
+    return path
+
+
+@pytest.mark.parametrize(
+    "system,name",
+    [
+        ("linux", "orbitquant_cuda.so"),
+        ("darwin", "orbitquant_cuda.dylib"),
+        ("win32", "orbitquant_cuda.dll"),
+    ],
+)
+def test_library_name_follows_the_platform(monkeypatch, system, name):
+    monkeypatch.setattr(sys, "platform", system)
+    assert provision._library_name("cuda") == name
+
+
+def test_lookup_prefers_the_override_then_the_cache_then_the_wheel(monkeypatch, tmp_path):
+    assert provision.find_library("cpu") is None
+    bundled = _library(tmp_path / "site/orbitquant/_native")
+    assert provision.find_library("cpu") == bundled
+    # The user compiled it because the wheel's library does not work here.
+    cached = _library(tmp_path / "cache/native/digest")
+    assert provision.find_library("cpu") == cached
+    override = _library(tmp_path / "override")
+    monkeypatch.setenv("ORBITQUANT_NATIVE_DIR", str(override.parent))
+    assert provision.find_library("cpu") == override
+    # A directory without this backend does not hide the next one.
+    assert provision.find_library("cuda") is None
+
+
+def test_cache_of_other_sources_is_not_used(tmp_path):
+    _library(tmp_path / "cache/native/other")
+    assert provision.find_library("cpu") is None
+
+
+@pytest.mark.parametrize("version,found", [("2.9.1+cu128", False), ("2.10.0", True)])
+def test_library_needs_the_stable_abi_of_torch(monkeypatch, tmp_path, version, found):
+    _library(tmp_path / "site/orbitquant/_native")
+    monkeypatch.setattr(torch, "__version__", version)
+    assert (provision.find_library("cpu") is not None) is found
+    if not found:
+        assert "needs torch>=2.10" in provision.library_detail("cpu")
+
+
+def test_cuda_library_is_not_loaded_into_a_cpu_build_of_torch(monkeypatch, tmp_path):
+    _library(tmp_path / "site/orbitquant/_native", "cuda")
+    monkeypatch.setattr(torch.version, "cuda", None)
+    assert native_ops._library_ops("cuda") is None
+    assert "built without CUDA" in provision.library_detail("cuda")
+
+
+def test_broken_library_is_reported(tmp_path):
+    library = _library(tmp_path / "site/orbitquant/_native")
+    assert native_ops._library_ops("cpu") is None
+    assert f"{library} failed to load" in provision.library_detail("cpu")
+
+
+def test_a_library_that_loads_replaces_a_broken_one(monkeypatch, tmp_path):
+    broken = _library(tmp_path / "site/orbitquant/_native")
+    compiled = _library(tmp_path / "cache/native/digest")
+
+    def load(path):
+        if path == str(broken):
+            raise OSError("not a library")
+
+    monkeypatch.setattr(torch.ops, "load_library", load)
     status = provision.provision_status()
-
-    assert status["kernel_version"] == provision.KERNEL_VERSION
-    assert status["candidate_variants"] == [
-        "torch212-cxx11-cu128-x86_64-linux",
-        "torch-stable-abi211-cpu-x86_64-linux",
-    ]
-    assert status["autofetch"] is True
-    assert status["autobuild"] is False
-    # A repository checkout resolves to native-kernels/orbitquant-packed-matmul,
-    # an installed wheel resolves to the bundled orbitquant/_kernel_src copy.
-    assert Path(status["bundled_sources"]).name in {"orbitquant-packed-matmul", "_kernel_src"}
+    assert status["libraries"]["cpu"] == status["detail"]["cpu"] == str(compiled)
 
 
-def test_bundled_source_root_prefers_repo_checkout():
-    root = provision._bundled_kernel_source_root()
-    assert root is not None
-    assert (root / "torch-ext" / "torch_binding.cpp").is_file()
+def test_a_library_without_code_for_the_gpu_is_not_used(monkeypatch, tmp_path):
+    library = _library(tmp_path / "site/orbitquant/_native", "cuda")
+    supported = [False]
+    ops = SimpleNamespace(has_code_for=lambda tensor: supported[0])
+    monkeypatch.setattr(torch.version, "cuda", "13.2")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (11, 0))
+    monkeypatch.setattr(torch, "empty", lambda *size, device: None)
+    monkeypatch.setattr(torch.ops, "load_library", lambda path: None)
+    monkeypatch.setattr(torch.ops, "orbitquant_cuda", ops, raising=False)
+    assert not native_ops.supports_device("cuda")
+    detail = provision.library_detail("cuda")
+    assert str(library) in detail and "no code for compute capability 11.0" in detail
+
+    provision._LOAD_ERRORS.clear()
+    native_ops._library_ops.cache_clear()
+    native_ops.supports_device.cache_clear()
+    supported[0] = True
+    assert native_ops.supports_device("cuda")
+    assert provision.library_detail("cuda") == str(library)
+
+
+def test_load_error_names_the_reason_of_the_system_loader(monkeypatch, tmp_path):
+    _library(tmp_path / "site/orbitquant/_native")
+
+    def fail(path):
+        raise OSError(f"Could not load this library: {path}") from OSError("missing cudart.dll")
+
+    monkeypatch.setattr(torch.ops, "load_library", fail)
+    assert native_ops._library_ops("cpu") is None
+    assert "missing cudart.dll" in provision.library_detail("cpu")
+
+
+def test_status_lists_only_libraries_that_load(tmp_path):
+    library = _library(tmp_path / "site/orbitquant/_native")
+    status = provision.provision_status()
+    assert status["libraries"]["cpu"] is None
+    assert f"{library} failed to load" in status["detail"]["cpu"]
+
+
+def test_status_names_a_gpu_that_is_too_old(monkeypatch, tmp_path):
+    _library(tmp_path / "site/orbitquant/_native", "cuda")
+    monkeypatch.setattr(torch.version, "cuda", "12.8")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (6, 1))
+    status = provision.provision_status()
+    assert status["libraries"]["cuda"] is None
+    assert "compute capability 7.0, found 6.1" in status["detail"]["cuda"]
+
+
+def test_missing_library_names_both_remedies():
+    detail = provision.library_detail("cpu")
+    # Without the first option pip keeps an installed pure wheel of the same version.
+    assert "--force-reinstall --no-deps --only-binary orbitquant" in detail
+    assert "orbitquant kernels-install" in detail
+
+
+def test_unknown_backend_is_rejected():
+    with pytest.raises(ValueError, match="unknown native backend"):
+        provision.find_library("metal")
+
+
+def test_build_compiles_into_the_cache(monkeypatch, tmp_path):
+    commands = []
+
+    def fake_run(command):
+        commands.append(command)
+        if "--install" in command:
+            _library(Path(command[command.index("--prefix") + 1]))
+
+    monkeypatch.setattr(provision, "kernel_source_root", lambda: tmp_path / "sources")
+    monkeypatch.setattr(provision.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(provision, "_run", fake_run)
+    directory = provision.build_libraries(cuda=False)
+    assert provision.find_library("cpu") == directory / provision._library_name("cpu")
+    assert [path.name for path in directory.iterdir()] == [provision._library_name("cpu")]
+    assert "-DORBITQUANT_CUDA=OFF" in commands[0]
+
+
+def test_build_checks_the_cache_before_it_compiles(monkeypatch, tmp_path):
+    (tmp_path / "file").touch()
+    monkeypatch.setenv("ORBITQUANT_KERNELS_CACHE", str(tmp_path / "file"))
+    monkeypatch.setattr(provision, "kernel_source_root", lambda: tmp_path / "sources")
+    monkeypatch.setattr(provision.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(provision, "_run", lambda command: pytest.fail("compiled"))
+    with pytest.raises(RuntimeError, match="set ORBITQUANT_KERNELS_CACHE"):
+        provision.build_libraries(cuda=False)
+
+
+def test_build_needs_cmake(monkeypatch, tmp_path):
+    monkeypatch.setattr(provision, "kernel_source_root", lambda: tmp_path)
+    monkeypatch.setattr(provision.shutil, "which", lambda name: None)
+    with pytest.raises(RuntimeError, match="CMake is required"):
+        provision.build_libraries()
+
+
+def test_build_does_not_skip_cuda_silently(monkeypatch, tmp_path):
+    monkeypatch.setattr(provision, "kernel_source_root", lambda: tmp_path)
+    monkeypatch.setattr(
+        provision.shutil, "which", lambda name: None if name == "nvcc" else f"/bin/{name}"
+    )
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    with pytest.raises(RuntimeError, match="--cpu-only"):
+        provision.build_libraries()
+
+
+def test_failed_build_shows_the_compiler_output():
+    with pytest.raises(RuntimeError, match="the reason"):
+        provision._run([sys.executable, "-c", "import sys; sys.exit('the reason')"])
+
+
+def test_cli_reports_status_and_build_failure(monkeypatch, capsys):
+    assert main(["kernels-status"]) == 0
+    assert '"torch_minimum": "2.10"' in capsys.readouterr().out
+
+    def fail(**kwargs):
+        raise RuntimeError("no compiler")
+
+    monkeypatch.setattr(provision, "build_libraries", fail)
+    assert main(["kernels-install"]) == 1
+    assert "no compiler" in capsys.readouterr().err

@@ -71,8 +71,7 @@ matrix is 10.85 GB.
 
 All three variants ran back-to-back on the same card, one separate process
 per variant, with the pinned checkpoint revisions above. The OrbitQuant rows
-used a locally built ABI3 CUDA package from
-`native-kernels/orbitquant-packed-matmul`; Kernel Hub was not involved. All
+used the CUDA kernels of `native-kernels/orbitquant-packed-matmul`. All
 396 packed projections selected `native_packed_matmul` and the optimized
 W4A4 path.
 
@@ -97,8 +96,8 @@ packed CUDA MMA implementation remains the fallback for unsupported shapes.
 The optimized path adds a small runtime approximation beyond the paper
 equation: fixed Lloyd-Max centroids are represented by symmetric INT8 codes and
 one scalar per codebook. Packed indices and the checkpoint are unchanged;
-`runtime_mode="dequant_bf16"` remains the exact-centroid reference. Local build
-and verification instructions are in [the kernel audit](kernel-audit.md#local-native-package).
+`runtime_mode="dequant_bf16"` remains the exact-centroid reference. Build and
+verification instructions are in [the kernel audit](kernel-audit.md#native-libraries).
 
 ## Paired Visual Comparison
 

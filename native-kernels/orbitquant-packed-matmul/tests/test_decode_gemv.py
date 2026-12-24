@@ -4,10 +4,10 @@ import json
 
 import pytest
 import torch
-from orbitquant_packed_matmul import matmul_packed_w4a4_int8, supports_device
+
+from orbitquant.kernels.native_ops import matmul_packed_w4a4_int8, supports_device
 
 
-@pytest.mark.kernels_ci
 @pytest.mark.parametrize(
     "rows,n,k",
     [
@@ -103,7 +103,6 @@ def test_decode_against_integer_oracle(rows, n, k, dtype, offset, bias_enabled, 
     torch.testing.assert_close(captured, actual, rtol=0, atol=0)
 
 
-@pytest.mark.kernels_ci
 @pytest.mark.parametrize("rows", [1, 2])
 def test_register_decode_dispatch_on_validated_devices(rows, tmp_path):
     if not torch.cuda.is_available() or not supports_device("cuda"):

@@ -14,6 +14,7 @@ from orbitquant.modeling import (
     prewarm_quantized_linear_modules,
     quantize_linear_modules,
 )
+from orbitquant.trellis import stq_encoder
 
 _PACKED_MATMUL_RUNTIME_MODES = {
     "triton_packed_matmul",
@@ -148,6 +149,7 @@ def _weight_quantization_backend_label(device: torch.device) -> str:
         backend = "triton_rocm" if getattr(torch.version, "hip", None) else "triton_cuda"
         if backend_capabilities()[backend]["available"]:
             return backend
+        return "torch_cuda"
     if device.type == "mps":
         return "torch_reference_mps"
     if device.type == "xpu" and backend_capabilities()["triton_xpu"]["available"]:
@@ -162,6 +164,7 @@ def benchmark_orbit_linear(
     out_features: int = 3072,
     weight_bits: int = 4,
     activation_bits: int = 4,
+    weight_quantizer: str = "auto",
     block_size: int | str = "paper",
     activation_kernel_backend: str = "auto",
     runtime_mode: str = "auto_fused",
@@ -201,6 +204,7 @@ def benchmark_orbit_linear(
     config = OrbitQuantConfig(
         weight_bits=weight_bits,
         activation_bits=activation_bits,
+        weight_quantizer=weight_quantizer,
         block_size=block_size,
         activation_kernel_backend=activation_kernel_backend,
         runtime_mode=runtime_mode,
@@ -349,13 +353,19 @@ def benchmark_orbit_linear(
         "out_features": out_features,
         "weight_bits": weight_bits,
         "activation_bits": activation_bits,
+        "weight_quantizer": quantized.weight_quantizer,
         "block_size": quantized.rotation.block_size,
         "activation_kernel_backend": activation_kernel_backend,
         "selected_activation_kernel_backend": select_backend(
             target_device, requested=activation_kernel_backend
         ),
-        "weight_quantization_backend": _weight_quantization_backend_label(target_device),
+        "weight_quantization_backend": (
+            stq_encoder(target_device)
+            if quantized.weight_quantizer == "stq"
+            else _weight_quantization_backend_label(target_device)
+        ),
         "runtime_mode": config.runtime_mode,
+        "effective_runtime_mode": quantized.last_effective_runtime_mode,
         "packed_matmul_tile": {
             "block_m": config.packed_matmul_block_m,
             "block_n": config.packed_matmul_block_n,
@@ -403,11 +413,10 @@ def benchmark_orbit_linear(
             "weight_quantize_pack_cold_ms includes first-use backend compilation "
             "where applicable. On Triton accelerators this can be CPU-heavy and show "
             "low device utilization; weight_quantize_pack_hot_ms measures the already "
-            "compiled path. In dequant_bf16 mode, forward_prewarmed_ms uses "
-            "OrbitQuant activation kernels plus cached dequantized weights and "
-            "PyTorch linear. In auto_fused and packed matmul runtime modes, "
-            "forward_prewarmed_ms uses packed-weight matmul instead of the cached "
-            "dequantized-weight path."
+            "compiled path. effective_runtime_mode names the path of the measured "
+            "forwards: dequant_bf16 multiplies with a cached dequantized weight, "
+            "dequant_transient decodes the weight in every forward, and the packed "
+            "matmul modes read the packed weight without a dense floating-point copy."
         ),
     }
 
@@ -468,6 +477,7 @@ def benchmark_model_quantization(
     hidden_features: int | None = None,
     weight_bits: int = 4,
     activation_bits: int = 4,
+    weight_quantizer: str = "auto",
     block_size: int | str = "paper",
     source_device: str | torch.device = "cpu",
     quantization_device: str | torch.device = "auto",
@@ -517,6 +527,7 @@ def benchmark_model_quantization(
     config = OrbitQuantConfig(
         weight_bits=weight_bits,
         activation_bits=activation_bits,
+        weight_quantizer=weight_quantizer,
         block_size=block_size,
         target_policy="flux2",
         activation_kernel_backend=(
@@ -553,6 +564,7 @@ def benchmark_model_quantization(
         "hidden_features": hidden_features,
         "weight_bits": weight_bits,
         "activation_bits": activation_bits,
+        "weight_quantizer": config.weight_quantizer,
         "block_size": block_size,
         "staging_mode": staging_mode,
         "synchronize_per_module": synchronize_per_module,

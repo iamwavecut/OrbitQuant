@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -87,7 +89,7 @@ def test_hessian_collector_shares_one_hessian_per_group():
 def test_rounded_codes_load_into_the_quantized_model():
     torch.manual_seed(0)
     block = _Block()
-    config = _config()
+    config = replace(_config(), weight_quantizer="lloyd_max")
     groups = [["q", "k"], ["o"]]
     with HessianCollector(block, groups, config) as hessians:
         block(_calibration())
@@ -111,8 +113,8 @@ def test_rounded_codes_load_into_the_quantized_model():
     )
 
 
-def test_projection_without_input_reports_zero_error():
-    # q and k output zero, so o never sees an input: its Hessian is zero and GPTQ zeroes its weight.
+def test_zero_weights_have_no_error_and_zero_inputs_give_no_codes():
+    # q and k output zero, so o sees only zeros: its codes would erase its weight.
     block = _Block()
     with torch.no_grad():
         block.q.weight.zero_()
@@ -122,14 +124,14 @@ def test_projection_without_input_reports_zero_error():
     with HessianCollector(block, groups, config) as hessians:
         block(_calibration())
     codes = round_groups(block, groups, hessians, config)
-    assert codes["o"].rtn_error == 0.0
-    assert codes["o"].gptq_error == 0.0
+    assert list(codes) == ["q", "k"]
+    assert codes["q"].rtn_error == codes["q"].gptq_error == 0.0
 
 
 def test_sequential_rounding_writes_rounded_weights_back():
     torch.manual_seed(0)
     block = _Block()
-    config = _config()
+    config = replace(_config(), weight_quantizer="lloyd_max")
     with HessianCollector(block, [["o"]], config) as hessians:
         block(_calibration())
     codes = round_groups(block, [["o"]], hessians, config, sequential=True)
@@ -150,7 +152,11 @@ def test_update_state_dict_keeps_shapes_and_dtypes():
         "o.packed_weight_indices": torch.zeros(DIM * DIM // 2, dtype=torch.uint8),
         "o.row_norms": torch.zeros(DIM, dtype=torch.bfloat16),
     }
-    update_state_dict(state, codes)
+    with pytest.raises(ValueError, match="artifact config"):
+        update_state_dict(state, codes)
+    with pytest.raises(ValueError, match="lloyd_max artifact"):
+        update_state_dict(state, codes, replace(config, weight_quantizer="lloyd_max"))
+    update_state_dict(state, codes, config)
     assert state["o.packed_weight_indices"].shape == (DIM * DIM // 2,)
     assert state["o.row_norms"].dtype == torch.bfloat16
     assert torch.equal(state["o.packed_weight_indices"], codes["o"].packed)

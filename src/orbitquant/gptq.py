@@ -1,10 +1,13 @@
 """Optional calibration: GPTQ rounding of OrbitQuant weight codes.
 
-Plain OrbitQuant rounds every rotated, row-normalized weight to its nearest Lloyd-Max centroid
-and needs no data. GPTQ keeps the codebook, rotation, bit width, row-norm scale and packed layout,
-and chooses the codes column by column against the Hessian ``X^T X`` of the projection's rotated
-calibration inputs: the rounding error of each column is compensated in the columns not yet
-rounded. The packed result loads and runs through every existing runtime path unchanged.
+Plain OrbitQuant codes every rotated, row-normalized weight without data: as STQ trellis tiles
+(``weight_quantizer="stq"``) or as the nearest Lloyd-Max centroid. GPTQ keeps the codebook,
+rotation, bit width and packed layout, and chooses the codes against the Hessian ``X^T X`` of the
+projection's rotated calibration inputs: the rounding error of each column is compensated in the
+columns not yet rounded. Lloyd-Max codes are chosen column by column and keep the row norm as
+their scale. STQ tiles are searched 16 columns at a time, the error of the whole block moves on,
+and the row scales are refit to the result. The packed result loads and runs through every
+existing runtime path unchanged.
 
 Flow, with the BF16 model on the GPU::
 
@@ -24,15 +27,21 @@ weights back into the BF16 model so that later blocks are calibrated on rounded 
 from __future__ import annotations
 
 import contextlib
+import logging
 from dataclasses import dataclass
 
 import torch
 from torch import nn
 
 from orbitquant.codebooks.lloyd_max import get_codebook
+from orbitquant.codebooks.stq import TILE, decode_stq, stq_row_fit
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.packing import pack_lowbit
 from orbitquant.rotations.rpbh import get_pre_rotation, get_rpbh_rotation
+from orbitquant.streaming import cast_then_move
+from orbitquant.trellis import encode_stq, uses_stq
+
+logger = logging.getLogger("orbitquant")
 
 __all__ = [
     "HessianCollector",
@@ -40,6 +49,7 @@ __all__ = [
     "gptq_round",
     "load_rounded_codes",
     "round_groups",
+    "stq_round",
     "update_state_dict",
 ]
 
@@ -47,8 +57,8 @@ __all__ = [
 @dataclass
 class RoundedCodes:
     """Packed codes and BF16 row norms of one projection, with the Hessian-weighted relative
-    output error of nearest rounding (``rtn_error``) and of GPTQ rounding (``gptq_error``) and
-    the relative damping its Hessian needed."""
+    output error of the codes chosen without data (``rtn_error``) and of GPTQ rounding
+    (``gptq_error``) and the relative damping its Hessian needed."""
 
     packed: torch.Tensor
     row_norms: torch.Tensor
@@ -56,6 +66,7 @@ class RoundedCodes:
     rtn_error: float
     gptq_error: float
     damping: float = 0.0
+    weight_quantizer: str = "lloyd_max"
 
 
 @contextlib.contextmanager
@@ -174,6 +185,54 @@ def _gptq_round(
     out.scatter_(2, perm[:, None, :].expand(groups, rows, cols), codes)
     result = (out, scale, used_damp) if batched else (out[0], scale[0], used_damp[0])
     return result if return_damping else result[:2]
+
+
+def stq_round(
+    weight: torch.Tensor,
+    hessian: torch.Tensor,
+    *,
+    bits: int,
+    damp: float = 0.01,
+    eps: float = 1e-10,
+):
+    """Calibrated STQ tiles of ``[G, rows, cols]`` rotated weights against ``[G, cols, cols]``
+    Hessians of their rotated inputs.
+
+    Returns the packed tiles ``[G, rows / 16, bytes]``, the unscaled decoded weights, the row
+    scales ``[G, rows]`` (BF16-representable float32) and the damping each Hessian needed."""
+    with _full_fp32():
+        W, H = weight.clone(), hessian.to(torch.float32).clone()
+        groups, rows, cols = W.shape
+        if H.shape != (groups, cols, cols):
+            raise ValueError("weight must be [G, rows, cols] and hessian [G, cols, cols]")
+        if rows % TILE or cols % TILE:
+            raise ValueError(f"STQ tiles need dimensions divisible by {TILE}")
+        dead = torch.diagonal(H, dim1=1, dim2=2) == 0
+        H += torch.diag_embed(dead.to(H.dtype))
+        W = W.masked_fill(dead[:, None, :], 0)
+        scale = weight.norm(dim=2).clamp_min(eps) * cols**-0.5
+        factor, used_damp = _inverse_factor(H, damp)
+        packed, decoded = [], torch.empty_like(W)
+        for start in range(0, cols, TILE):
+            stop = start + TILE
+            block = W[:, :, start:stop] / scale[:, :, None]
+            tiles = encode_stq(block.reshape(-1, TILE), bits=bits)
+            packed.append(tiles.reshape(groups, rows // TILE, 1, -1))
+            part = decode_stq(tiles, bits=bits, out_features=groups * rows, in_features=TILE)
+            decoded[:, :, start:stop] = part.reshape(groups, rows, TILE)
+            error = W[:, :, start:stop] - decoded[:, :, start:stop] * scale[:, :, None]
+            error = torch.linalg.solve_triangular(
+                factor[:, start:stop, start:stop], error, upper=True, left=False
+            )
+            W[:, :, stop:] -= error @ factor[:, start:stop, stop:]
+        # The scale with the lowest output error for these codes, row by row.
+        response = decoded @ H
+        energy = (response * decoded).sum(2)
+        fit = (response * weight.masked_fill(dead[:, None, :], 0)).sum(2) / energy.clamp_min(eps)
+        scale = torch.where((energy > 0) & (fit > 0), fit, scale)
+        # Row scales are stored in BF16 as norms of the whole row.
+        scale = (scale * cols**0.5).to(torch.bfloat16).to(torch.float32)
+        return torch.cat(packed, dim=2).flatten(2), decoded * cols**-0.5, scale, used_damp
 
 
 class HessianCollector:
@@ -303,12 +362,24 @@ def round_groups(
         if len(bits) != 1:
             raise ValueError(f"group {group} mixes weight widths {sorted(bits)}")
         sizes = [m.out_features for m in modules]
-        prepared.append((group, modules, sizes, bits.pop(), sum(sizes), modules[0].in_features))
-    buckets: dict[tuple[int, int, int], list] = {}
+        width, cols = bits.pop(), modules[0].in_features
+        quantizers = {uses_stq(config, width, size, cols) for size in sizes}
+        if len(quantizers) != 1:
+            raise ValueError(f"group {group} mixes STQ and Lloyd-Max projections")
+        if not hessians[group[0]].any():
+            logger.warning(
+                "GPTQ: no calibration input, or only zeros, reached %s. It keeps its codes.",
+                ", ".join(group),
+            )
+            if release:
+                hessians.release(group[0])
+            continue
+        prepared.append((group, modules, sizes, width, sum(sizes), cols, quantizers.pop()))
+    buckets: dict[tuple[int, int, int, bool], list] = {}
     for item in prepared:
-        buckets.setdefault((item[3], item[4], item[5]), []).append(item)
+        buckets.setdefault(item[3:], []).append(item)
     result: dict[str, RoundedCodes] = {}
-    for (bits, rows, dim), items in buckets.items():
+    for (bits, rows, dim, stq), items in buckets.items():
         rotation = get_rpbh_rotation(
             dim=dim, seed=config.rotation_seed, block_size=config.block_size
         )
@@ -319,7 +390,7 @@ def round_groups(
             rotation_rounds=config.rotation_rounds,
         )
 
-        codebook = get_codebook(dim, bits, config.codebook_version)
+        codebook = None if stq else get_codebook(dim, bits, config.codebook_version)
         # Per group: about five [cols, cols] (Hessian copies, Cholesky factors) and eight
         # [rows, cols] float32 work tensors; the batch also stays within half the free GPU memory.
         per_group = 4 * dim * (5 * dim + 8 * rows)
@@ -348,30 +419,48 @@ def round_groups(
                     for item in chunk
                 ]
             )
-            codes, scale, used = gptq_round(
-                weight,
-                H,
-                bits=bits,
-                codebook_version=config.codebook_version,
-                damp=damp,
-                block=block,
-                act_order=act_order,
-                eps=config.activation_eps,
-                return_damping=True,
-            )
-            centroids = codebook.centroids.to(weight.device)
-            boundaries = codebook.boundaries.to(weight.device)
-            for g, (group, modules, sizes, _, _, _) in enumerate(chunk):
-                rounded = centroids[codes[g].long()] * scale[g, :, None]
-                nearest = centroids[torch.bucketize(weight[g] / scale[g, :, None], boundaries)]
-                rtn_error = _weighted_error(weight[g], nearest * scale[g, :, None], H[g])
+            if stq:
+                codes, decoded, scale, used = stq_round(
+                    weight, H, bits=bits, damp=damp, eps=config.activation_eps
+                )
+            else:
+                codes, scale, used = gptq_round(
+                    weight,
+                    H,
+                    bits=bits,
+                    codebook_version=config.codebook_version,
+                    damp=damp,
+                    block=block,
+                    act_order=act_order,
+                    eps=config.activation_eps,
+                    return_damping=True,
+                )
+                centroids = codebook.centroids.to(weight.device)
+                boundaries = codebook.boundaries.to(weight.device)
+            for g, (group, modules, sizes, *_) in enumerate(chunk):
+                if stq:
+                    rounded = decoded[g] * scale[g, :, None]
+                    nearest = _uncalibrated_stq(weight[g], bits, config.activation_eps)
+                else:
+                    rounded = centroids[codes[g].long()] * scale[g, :, None]
+                    nearest = centroids[torch.bucketize(weight[g] / scale[g, :, None], boundaries)]
+                    nearest = nearest * scale[g, :, None]
+                rtn_error = _weighted_error(weight[g], nearest, H[g])
                 gptq_error = _weighted_error(weight[g], rounded, H[g])
                 del nearest
                 for name, part, part_scale in zip(
-                    group, codes[g].split(sizes), scale[g].split(sizes), strict=True
+                    group,
+                    codes[g].split([size // TILE for size in sizes] if stq else sizes),
+                    scale[g].split(sizes),
+                    strict=True,
                 ):
                     result[name] = RoundedCodes(
-                        packed=pack_lowbit(part.contiguous(), bits=bits),
+                        packed=(
+                            part.reshape(-1).contiguous()
+                            if stq
+                            else pack_lowbit(part.contiguous(), bits=bits)
+                        ),
+                        weight_quantizer="stq" if stq else "lloyd_max",
                         row_norms=part_scale.to(torch.bfloat16),
                         bits=bits,
                         rtn_error=rtn_error,
@@ -387,8 +476,8 @@ def round_groups(
                             index = torch.tensor(outliers, device=part.device)
                             source = module.weight.detach().to(part.device, part.dtype)
                             part = part.index_copy(1, index, source.index_select(1, index))
-                        module.weight.data = part.to(
-                            device=module.weight.device, dtype=module.weight.dtype
+                        module.weight.data = cast_then_move(
+                            part, module.weight.device, module.weight.dtype
                         )
                 if release:
                     hessians.release(group[0])
@@ -397,6 +486,15 @@ def round_groups(
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
     return result
+
+
+def _uncalibrated_stq(weight: torch.Tensor, bits: int, eps: float) -> torch.Tensor:
+    """``weight`` after the STQ search that uses no Hessian."""
+    rows, cols = weight.shape
+    scale = weight.norm(dim=1, keepdim=True).clamp_min(eps) * cols**-0.5
+    packed = encode_stq(weight / scale, bits=bits)
+    decoded = decode_stq(packed, bits=bits, out_features=rows, in_features=cols)
+    return decoded * stq_row_fit(weight, decoded)[:, None]
 
 
 def load_rounded_codes(model: nn.Module, codes: dict[str, RoundedCodes]) -> None:
@@ -409,22 +507,42 @@ def load_rounded_codes(model: nn.Module, codes: dict[str, RoundedCodes]) -> None
             raise TypeError(f"{name} is not a packed OrbitQuantLinear")
         if module.weight_bits != rounded.bits:
             raise ValueError(f"{name}: {module.weight_bits}-bit module, {rounded.bits}-bit codes")
+        if module.weight_quantizer != rounded.weight_quantizer:
+            raise ValueError(
+                f"{name}: {module.weight_quantizer} module, {rounded.weight_quantizer} codes"
+            )
         target = module.packed_weight_indices
         if target.numel() != rounded.packed.numel():
             raise ValueError(f"{name}: packed size {rounded.packed.numel()} != {target.numel()}")
         target.data.copy_(rounded.packed.reshape(target.shape).to(target.device))
-        row_norms = rounded.row_norms.to(module.row_norms.device, torch.float32)
+        row_norms = rounded.row_norms.to(torch.float32).to(module.row_norms.device)
         module.row_norms.data.copy_((row_norms * module.output_gain).to(module.row_norms.dtype))
         module.clear_dequantized_cache()
 
 
-def update_state_dict(state: dict[str, torch.Tensor], codes: dict[str, RoundedCodes]) -> None:
+def update_state_dict(
+    state: dict[str, torch.Tensor],
+    codes: dict[str, RoundedCodes],
+    config: OrbitQuantConfig | None = None,
+) -> None:
     """Write rounded codes into a quantized state dict (``<name>.packed_weight_indices`` and
-    ``<name>.row_norms``), keeping each tensor's shape and dtype."""
+    ``<name>.row_norms``), keeping each tensor's shape and dtype. ``config`` is the config of the
+    artifact. STQ codes need it: the tensors alone do not tell the weight formats apart."""
     for name, rounded in codes.items():
+        if config is None:
+            if rounded.weight_quantizer != "lloyd_max":
+                raise ValueError(f"{name}: pass the artifact config to write STQ codes")
+        else:
+            rows = rounded.row_norms.numel()
+            cols = rounded.packed.numel() * 8 // rounded.bits // rows
+            expected = "stq" if uses_stq(config, rounded.bits, rows, cols) else "lloyd_max"
+            if rounded.weight_quantizer != expected:
+                raise ValueError(f"{name}: {expected} artifact, {rounded.weight_quantizer} codes")
         packed_key, norms_key = f"{name}.packed_weight_indices", f"{name}.row_norms"
         packed = state[packed_key]
         if packed.numel() != rounded.packed.numel():
             raise ValueError(f"{name}: packed size {rounded.packed.numel()} != {packed.numel()}")
         state[packed_key] = rounded.packed.reshape(packed.shape).to("cpu")
-        state[norms_key] = rounded.row_norms.to("cpu", state[norms_key].dtype)
+        state[norms_key] = cast_then_move(
+            rounded.row_norms, torch.device("cpu"), state[norms_key].dtype
+        )

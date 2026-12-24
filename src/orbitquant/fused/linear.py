@@ -16,6 +16,7 @@ from torch import nn
 
 from orbitquant.fused.groups import PackedGroup, RowSource
 from orbitquant.fused.runtime import FusedRuntime
+from orbitquant.kernels import on_input_gpu
 from orbitquant.layers import OrbitQuantLinear
 
 
@@ -29,6 +30,7 @@ class FusedLinear(nn.Module):
         self.out_features = group.out_features
         self.__dict__["oq_runtime"] = runtime
 
+    @on_input_gpu
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         rows = x.reshape(-1, self.in_features)
         if rows.dtype != torch.bfloat16 or not rows.is_contiguous():

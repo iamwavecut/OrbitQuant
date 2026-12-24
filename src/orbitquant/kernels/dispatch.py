@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import functools
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
 
 from orbitquant.codebooks import LloydMaxCodebook
 from orbitquant.functional import quantize_activations
@@ -24,6 +27,42 @@ _TRITON_CUDA_IMPLEMENTED_STAGE = (
 )
 _TRITON_ROCM_IMPLEMENTED_STAGE = _TRITON_CUDA_IMPLEMENTED_STAGE
 _TRITON_XPU_IMPLEMENTED_STAGE = _TRITON_CUDA_IMPLEMENTED_STAGE
+_STQ_DENSE_NOTE = "STQ weights decode to a dense floating-point matrix in every forward."
+_STQ_CPU_NOTES = {
+    True: "STQ weights multiply directly up to 8 rows and decode in bands of outputs above.",
+    False: "Layers keep a dense copy of STQ weights.",
+}
+
+
+def dense_product(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor:
+    """``torch.nn.functional.linear``. Some Apple GPUs, such as the virtual one of the macOS runners
+    of GitHub, lose the bias of that call, so it is added on its own there."""
+    if bias is None or x.device.type != "mps":
+        return F.linear(x, weight, bias)
+    output = F.linear(x, weight)
+    return output + bias.to(output.dtype)
+
+
+def current_gpu(device: torch.device):
+    """Context in which ``device`` is the current GPU. Triton launches its kernels on the current
+    GPU, and a device map can place a layer on another one."""
+    if device.type == "cuda" and device.index not in (None, torch.cuda.current_device()):
+        return torch.cuda.device(device)
+    return nullcontext()
+
+
+def on_input_gpu(forward):
+    """Runs ``forward`` with the GPU of its first tensor argument as the current one."""
+
+    @functools.wraps(forward)
+    def wrapper(module, *args, **kwargs):
+        x = next(value for value in (*args, *kwargs.values()) if isinstance(value, torch.Tensor))
+        with current_gpu(x.device):
+            return forward(module, *args, **kwargs)
+
+    return wrapper
 
 
 def _torch_uses_hip() -> bool:
@@ -54,12 +93,13 @@ def _mps_metal_available() -> bool:
 
 def _native_packed_matmul_available() -> bool:
     try:
-        from orbitquant.kernels.native_packed_matmul import load_native_packed_matmul_kernel
+        from orbitquant.kernels.native_packed_matmul import (
+            native_packed_matmul_device_available,
+        )
 
-        load_native_packed_matmul_kernel()
+        return native_packed_matmul_device_available("mps")
     except Exception:
         return False
-    return True
 
 
 def _native_cpu_packed_matmul_available() -> bool:
@@ -138,7 +178,6 @@ def _capability_entry(
     device_types: list[str],
     implementation: str,
     package_format: str,
-    hf_kernel_builder_compliant: bool,
     notes: str,
     weight_dequant_optimized: bool = False,
     weight_pack_optimized: bool = False,
@@ -170,7 +209,6 @@ def _capability_entry(
     }
     if upstream_native_mps_op is not None:
         entry["upstream_native_mps_op"] = upstream_native_mps_op
-    entry["hf_kernel_builder_compliant"] = hf_kernel_builder_compliant
     entry["notes"] = notes
     return entry
 
@@ -239,11 +277,8 @@ def _cpu_capability(available: bool) -> dict[str, object]:
         adaln_packed_matmul_optimized=adaln_optimized,
         device_types=["cpu"],
         implementation=implementation,
-        package_format=(
-            "native_kernel_package_torch_stable_abi" if optimized else "torch_reference"
-        ),
-        hf_kernel_builder_compliant=optimized,
-        notes=notes,
+        package_format="torch_stable_abi_library" if optimized else "torch_reference",
+        notes=f"{notes} {_STQ_CPU_NOTES[matmul_optimized]}",
     )
 
 
@@ -252,31 +287,30 @@ def _cpu_capability(available: bool) -> dict[str, object]:
 _MPS_VARIANTS: dict[tuple[bool, bool], tuple[str, str, str]] = {
     (True, True): (
         "torch_mps_compile_shader_fused_activation+native_packed_matmul",
-        "torch.mps.compile_shader,native_kernel_package",
+        "torch.mps.compile_shader",
         "Fused Metal shaders handle activation norm, RPBH/FWHT rotation, codebook "
-        "lookup/rescale, and packed weight dequant. The native packed matmul "
-        "package handles packed low-bit matmul.",
+        "lookup/rescale, packed weight dequant, and the packed matmul of "
+        "Lloyd-Max weights.",
     ),
     (True, False): (
         "torch_mps_compile_shader_fused_activation",
         "torch.mps.compile_shader",
         "Fused Metal shaders handle activation norm, RPBH/FWHT rotation, codebook "
-        "lookup/rescale, and packed weight dequant. The native packed matmul "
-        "package is not available in this environment.",
+        "lookup/rescale, and packed weight dequant. The packed matmul shader is "
+        "not available in this environment.",
     ),
     (False, True): (
         "native_packed_matmul",
-        "native_kernel_package",
-        "The native packed matmul package handles packed low-bit matmul. "
+        "torch.mps.compile_shader",
+        "A Metal shader handles the packed matmul of Lloyd-Max weights. "
         "Activation quantization helpers use the reference PyTorch path in this "
         "environment.",
     ),
     (False, False): (
         "torch_reference_mps",
         "torch_reference",
-        "Runs the reference PyTorch path on MPS tensors; native Metal shader "
-        "support and the native packed matmul package are not available in this "
-        "environment.",
+        "Runs the reference PyTorch path on MPS tensors; Metal shaders are not "
+        "available in this environment.",
     ),
 }
 
@@ -305,8 +339,7 @@ def _mps_capability(available: bool) -> dict[str, object]:
         implementation=implementation,
         package_format=package_format,
         upstream_native_mps_op=False,
-        hf_kernel_builder_compliant=False,
-        notes=notes,
+        notes=f"{notes} {_STQ_DENSE_NOTE}",
     )
 
 
@@ -339,7 +372,9 @@ _TRITON_SPECS: dict[str, _TritonBackendSpec] = {
             "dequant, and packed matmul. "
             "The default auto_fused runtime prefers packed low-bit matmul when a "
             "native or Triton packed kernel is available; full-model speedup claims "
-            "still require separate benchmark artifacts."
+            "still require separate benchmark artifacts. "
+            "STQ weights run as an INT8 GEMM: up to 8 rows against the packed tiles "
+            "with the CUDA library, more rows against a transient INT8 matrix."
         ),
     ),
     "triton_rocm": _TritonBackendSpec(
@@ -391,7 +426,6 @@ def _triton_capability(spec: _TritonBackendSpec, available: bool) -> dict[str, o
         device_types=[spec.device_type],
         implementation=spec.implementation,
         package_format=spec.package_format,
-        hf_kernel_builder_compliant=False,
         notes=spec.notes,
     )
 

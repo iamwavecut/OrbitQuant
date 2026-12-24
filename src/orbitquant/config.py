@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
+
+from orbitquant.codebooks.stq import STQ_BITS
 
 try:
     from diffusers.quantizers.quantization_config import QuantizationConfigMixin
@@ -53,8 +55,11 @@ _SUPPORTED_ACTIVATION_NORM_DTYPES = {"float32", "fp32"}
 _SUPPORTED_WEIGHT_PACK_DTYPES = {"uint8"}
 _SUPPORTED_ADALN_POLICIES = {"int4_rtn"}
 _SUPPORTED_ACTIVATION_QUANTIZERS = {"lloyd_max", "absmax_int8"}
+_SUPPORTED_WEIGHT_QUANTIZERS = {"lloyd_max", "stq"}
 _SUPPORTED_ADALN_SCALES = {"absmax", "mse"}
 _MAX_OUTLIER_CHANNELS = 64
+# Formats that this version reads: 1 has Lloyd-Max weights, 2 (from 0.20 on) has STQ weights.
+ARTIFACT_FORMAT_VERSION = 2
 
 
 class _QuantMethodName(str):
@@ -98,6 +103,14 @@ class OrbitQuantConfig(QuantizationConfigMixin):
     # INT8 GEMM, and to "lloyd_max" below. Loaded artifacts without the field
     # are read as "lloyd_max".
     activation_quantizer: str = "auto"
+    # "lloyd_max" is the paper's weight codebook: every weight rounds to the nearest
+    # centroid. "stq" codes 16x16 tiles of the same rotated weights as trellis paths
+    # (orbitquant.codebooks.stq): the packed size is the same and the squared weight error
+    # is 1.7 to 2.1 times lower at 2 to 4 bits, but quantization runs a trellis search. "auto"
+    # (default) resolves to "stq" when weight_bits is 2, 3 or 4 and to "lloyd_max" above.
+    # Projections of other widths or with a dimension not divisible by 16 keep Lloyd-Max
+    # codes. Loaded artifacts without the field are read as "lloyd_max".
+    weight_quantizer: str = "auto"
     weight_pack_dtype: str = "uint8"
     target_policy: str = "auto"
     # Layer-classification revision. 1 detects AdaLN projections by module-name
@@ -131,6 +144,7 @@ class OrbitQuantConfig(QuantizationConfigMixin):
     # few codebook levels; these columns run as a BF16 side GEMM instead. Find
     # them with orbitquant.outliers.find_outlier_channels.
     outlier_channels: dict[str, list[int]] = field(default_factory=dict)
+    # Set by ``to_dict`` from the weight format. A reader refuses a version above its own.
     artifact_format_version: int = 1
     runtime_mode: str = "auto_fused"
     activation_kernel_backend: str = "auto"
@@ -195,6 +209,16 @@ class OrbitQuantConfig(QuantizationConfigMixin):
             )
         if self.activation_quantizer == "absmax_int8" and self.activation_bits != 8:
             raise ValueError("activation_quantizer='absmax_int8' requires activation_bits=8")
+        if self.weight_quantizer == "auto":
+            self.weight_quantizer = "stq" if self.weight_bits in STQ_BITS else "lloyd_max"
+        if self.weight_quantizer not in _SUPPORTED_WEIGHT_QUANTIZERS:
+            raise ValueError(
+                f"weight_quantizer must be one of {sorted(_SUPPORTED_WEIGHT_QUANTIZERS)}"
+            )
+        if self.weight_bits not in STQ_BITS:
+            # STQ has no other widths. dataclasses.replace() also passes the choice of "auto" for
+            # the width before.
+            self.weight_quantizer = "lloyd_max"
         if self.weight_pack_dtype.lower() not in _SUPPORTED_WEIGHT_PACK_DTYPES:
             raise ValueError("weight_pack_dtype must be 'uint8'")
         if self.adaln_policy not in _SUPPORTED_ADALN_POLICIES:
@@ -267,7 +291,13 @@ class OrbitQuantConfig(QuantizationConfigMixin):
         self.modules_dtype_dict = normalized_dtype_dict
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        values = asdict(self)
+        # OrbitQuant 0.19 and older read Lloyd-Max weights, but reject a configuration with this
+        # key. ``from_dict`` reads a missing key as "lloyd_max".
+        if self.weight_quantizer == "lloyd_max":
+            del values["weight_quantizer"]
+        values["artifact_format_version"] = 2 if self.weight_quantizer == "stq" else 1
+        return values
 
     def to_diff_dict(self) -> dict[str, Any]:
         return self.to_dict()
@@ -284,6 +314,14 @@ class OrbitQuantConfig(QuantizationConfigMixin):
         values = dict(data)
         values.pop("_class_name", None)
         values.pop("_diffusers_version", None)
+        version = int(values.get("artifact_format_version", 1))
+        unknown = sorted(values.keys() - {option.name for option in fields(cls)})
+        if version > ARTIFACT_FORMAT_VERSION or unknown:
+            detail = f"format {version}" + (f", unknown options {unknown}" if unknown else "")
+            raise ValueError(
+                f"this release cannot read the OrbitQuant configuration ({detail}): a newer "
+                "release wrote it (`pip install -U orbitquant`), or an option is misspelt"
+            )
         # Artifacts produced before codebook versioning used the legacy v1
         # centroids. Preserve their packed-index interpretation on load.
         values.setdefault("codebook_version", 1)
@@ -297,4 +335,5 @@ class OrbitQuantConfig(QuantizationConfigMixin):
         # RPBH round and Lloyd-Max activation codes.
         values.setdefault("rotation_rounds", 1)
         values.setdefault("activation_quantizer", "lloyd_max")
+        values.setdefault("weight_quantizer", "lloyd_max")
         return cls(**values)

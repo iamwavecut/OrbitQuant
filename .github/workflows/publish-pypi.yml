@@ -1,37 +1,35 @@
 name: Publish PyPI
 
+# Uploads the files that the CI run of this commit built and tested. They can be downloaded from
+# that run and checked on an NVIDIA GPU before the release: the CI runners have none.
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version to publish
+        description: Version to publish, the one in pyproject.toml
         required: true
-        default: "0.4.0"
 
 jobs:
-  build:
-    name: Build distributions
+  publish:
+    name: Publish distributions
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/orbitquant
     permissions:
+      actions: read
       contents: read
+      id-token: write
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v8.3.0
 
       - name: Verify version
         shell: bash
         run: |
           version="$(
-            python - <<'PY'
+            python3 - <<'PY'
           import tomllib
 
           with open("pyproject.toml", "rb") as file:
@@ -40,54 +38,42 @@ jobs:
           )"
           test "$version" = "${{ inputs.version }}"
 
-      - name: Install dependencies
-        run: uv sync --extra dev --extra hf --extra eval
-
-      - name: Lint
-        run: uv run ruff check .
-
-      - name: Test
-        run: uv run pytest
-
-      - name: Build package
-        run: uv run --with build python -m build
-
-      - name: Check package metadata
-        run: uv run --with twine python -m twine check dist/*
-
-      - name: Smoke test wheel
+      - name: Find the CI run of this commit
+        id: ci
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          tmpdir="$(mktemp -d)"
-          uv venv "$tmpdir/.venv"
-          uv pip install --python "$tmpdir/.venv/bin/python" dist/*.whl
-          source "$tmpdir/.venv/bin/activate"
-          "$tmpdir/.venv/bin/python" -c "import orbitquant; print(orbitquant.__version__)"
-          orbitquant --version
+          run="$(gh run list --workflow ci.yml --branch main --event push --commit "$GITHUB_SHA" \
+            --status success --limit 1 --json databaseId --jq '.[].databaseId')"
+          if [[ -z "$run" ]]; then
+            echo "commit $GITHUB_SHA has no successful CI run"
+            exit 1
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
 
-      - name: Upload distributions
-        uses: actions/upload-artifact@v7
-        with:
-          name: python-distributions
-          path: dist/*
-          if-no-files-found: error
-
-  publish:
-    name: Publish distributions
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/p/orbitquant
-    permissions:
-      contents: read
-      id-token: write
-    steps:
       - name: Download distributions
         uses: actions/download-artifact@v8
         with:
-          name: python-distributions
+          run-id: ${{ steps.ci.outputs.run }}
+          github-token: ${{ github.token }}
+          pattern: distribution-*
+          merge-multiple: true
           path: dist
+
+      - name: Check that the set is complete
+        run: |
+          prefix="dist/orbitquant-${{ inputs.version }}"
+          sha256sum dist/*
+          ls "$prefix.tar.gz" "$prefix"-py3-none-any.whl "$prefix"-py3-none-*manylinux*_x86_64.whl \
+            "$prefix"-py3-none-*manylinux*_aarch64.whl "$prefix"-py3-none-macosx_*_arm64.whl \
+            "$prefix"-py3-none-win_amd64.whl
+          files=(dist/*)
+          test "${#files[@]}" -eq 6
+          python3 scripts/check_release_files.py "${{ inputs.version }}" dist
 
       - name: Publish package distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # PyPI takes the files one by one: a repeated run adds the ones that are missing.
+          skip-existing: true

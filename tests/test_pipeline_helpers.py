@@ -67,6 +67,16 @@ def test_build_diffusers_pipeline_quantization_config_uses_component_mapping():
     ) is None
 
 
+@pytest.mark.parametrize("weight_quantizer", ["stq", "lloyd_max"])
+def test_backend_mode_keeps_the_weight_format(weight_quantizer):
+    pytest.importorskip("diffusers")
+    pipeline_config = build_diffusers_pipeline_quantization_config(
+        OrbitQuantConfig(weight_quantizer=weight_quantizer), granular=False
+    )
+    resolved = pipeline_config._resolve_quant_config(is_diffusers=True, module_name="transformer")
+    assert resolved.weight_quantizer == weight_quantizer
+
+
 def test_build_diffusers_pipeline_quantization_config_can_use_backend_mode():
     pytest.importorskip("diffusers")
     config = OrbitQuantConfig(block_size=4, target_policy="generic_dit")

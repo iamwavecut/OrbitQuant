@@ -214,16 +214,22 @@ def test_int8_attention_handles_wide_heads_and_separate_kv(head_dim, kv_len):
     assert error.item() < 5e-2
 
 
-def _projection(name, rows, bits, dim=1024):
+def _projection(name, rows, bits, weight_quantizer, dim=1024):
     from orbitquant import OrbitQuantConfig
     from orbitquant.layers import OrbitQuantLinear
 
     linear = torch.nn.Linear(dim, rows, bias=False, dtype=torch.bfloat16)
-    config = OrbitQuantConfig(weight_bits=bits, activation_bits=4, codebook_version=2)
+    config = OrbitQuantConfig(
+        weight_bits=bits,
+        activation_bits=4,
+        codebook_version=2,
+        weight_quantizer=weight_quantizer,
+    )
     return OrbitQuantLinear.from_linear(linear, config=config, module_name=name).cuda()
 
 
-def test_mixed_width_group_is_one_gemm_matching_its_projections():
+@pytest.mark.parametrize("weight_quantizer", ["lloyd_max", "stq"])
+def test_mixed_width_group_is_one_gemm_matching_its_projections(weight_quantizer):
     _require_cuda()
     from orbitquant.fused.groups import PackedGroup, RowSource
     from orbitquant.fused.runtime import FusedRuntime
@@ -231,9 +237,9 @@ def test_mixed_width_group_is_one_gemm_matching_its_projections():
     torch.manual_seed(6)
     root = torch.nn.Module()
     root.q, root.k, root.v = (
-        _projection("q", 256, 2),
-        _projection("k", 128, 2),
-        _projection("v", 128, 3),
+        _projection("q", 256, 2, weight_quantizer),
+        _projection("k", 128, 2, weight_quantizer),
+        _projection("v", 128, 3, weight_quantizer),
     )
     sources = [RowSource("q"), RowSource("k"), RowSource("v")]
     group = PackedGroup.from_sources(root, sources).cuda()
@@ -254,12 +260,33 @@ def test_mixed_width_group_is_one_gemm_matching_its_projections():
         activation_bits=4,
         codebook_version=2,
         device="meta",
+        weight_quantizer=PackedGroup.source_quantizer([root.q, root.k, root.v], sources),
     )
     skeleton.load_state_dict(group.state_dict(), assign=True)
     skeleton.cuda()
     with torch.no_grad():
         again = runtime.linear(skeleton, runtime.input(x, 1024))
     assert torch.equal(again, fused)
+
+
+def test_a_few_rows_of_an_stq_group_give_the_rows_of_a_large_batch():
+    _require_cuda()
+    from orbitquant.fused.groups import PackedGroup, RowSource
+    from orbitquant.fused.runtime import FusedRuntime
+
+    torch.manual_seed(8)
+    root = torch.nn.Module()
+    root.q, root.k = _projection("q", 256, 4, "stq"), _projection("k", 128, 4, "stq")
+    group = PackedGroup.from_sources(root, [RowSource("q"), RowSource("k")]).cuda()
+    runtime = FusedRuntime(
+        rotation_seed=0, block_size="paper", codebook_version=2, activation_eps=1e-10
+    )
+    x = torch.randn(40, 1024, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        batch = runtime.linear(group, runtime.input(x, 1024))
+        for rows in (1, 5, 8):
+            few = runtime.linear(group, runtime.input(x[:rows], 1024))
+            assert torch.equal(few, batch[:rows])
 
 
 def _absmax_reference(rotation, x):

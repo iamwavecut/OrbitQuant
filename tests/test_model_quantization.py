@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 import orbitquant.modeling as modeling_module
@@ -7,6 +8,7 @@ from orbitquant.modeling import (
     inspect_linear_module_policy,
     prewarm_quantized_linear_modules,
     quantize_linear_modules,
+    quantize_model,
 )
 
 
@@ -38,9 +40,12 @@ def test_quantize_linear_modules_replaces_orbit_and_adaln_targets_only():
     assert summary.quantized_modules == ["transformer_blocks.0.attn.to_q"]
     assert summary.adaln_modules == ["transformer_blocks.0.modulation"]
     assert summary.skipped_modules == ["proj_out"]
-    assert summary.quantization_device == ("cuda" if torch.cuda.is_available() else "cpu")
+    assert summary.quantization_device == str(modeling_module._auto_quantization_device())
     assert summary.weight_quantization_backend in {
         "torch_reference",
+        "native_cpu",
+        "metal",
+        "nvrtc_cuda",
         "triton_cuda",
         "triton_rocm",
         "triton_xpu",
@@ -162,7 +167,7 @@ def test_quantize_linear_modules_fails_loud_for_unavailable_xpu_device(monkeypat
         raise AssertionError("unavailable XPU quantization device was accepted")
 
 
-def test_quantize_linear_modules_fails_loud_for_cuda_without_triton(monkeypatch):
+def test_quantize_linear_modules_fails_loud_for_cuda_without_triton_and_nvrtc(monkeypatch):
     model = TinyPipelineTransformer()
     config = OrbitQuantConfig(block_size=8)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -176,6 +181,7 @@ def test_quantize_linear_modules_fails_loud_for_cuda_without_triton(monkeypatch)
             "triton_rocm": False,
         },
     )
+    monkeypatch.setattr(modeling_module, "cuda_stq_available", lambda device: False)
 
     try:
         quantize_linear_modules(model, config, quantization_device="cuda")
@@ -217,13 +223,41 @@ def test_weight_quantization_backend_labels_explicit_xpu(monkeypatch):
     assert modeling_module._weight_quantization_backend(torch.device("xpu")) == "triton_xpu"
 
 
-def test_auto_quantization_device_prefers_verified_cuda_and_keeps_xpu_explicit(monkeypatch):
+def test_auto_quantization_device_takes_nvidia_then_apple_then_cpu(monkeypatch):
+    def backends(triton):
+        monkeypatch.setattr(modeling_module, "available_backends", lambda: {"triton_cuda": triton})
+
+    # The Intel GPU stays explicit.
+    monkeypatch.setattr(torch.xpu, "is_available", lambda: True)
+    monkeypatch.setattr(modeling_module, "mps_metal_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    backends(True)
     assert modeling_module._quantization_device("auto") == torch.device("cuda")
 
+    # Without Triton, as on Windows, PyTorch and the NVRTC-compiled search take over.
+    backends(False)
+    monkeypatch.setattr(modeling_module, "cuda_stq_available", lambda device: True)
+    assert modeling_module._quantization_device("auto") == torch.device("cuda")
+    assert modeling_module._weight_quantization_backend(torch.device("cuda")) == "torch_cuda"
+    monkeypatch.setattr(modeling_module, "cuda_stq_available", lambda device: False)
+    assert modeling_module._quantization_device("auto") == torch.device("mps")
+
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(torch.xpu, "is_available", lambda: True)
+    assert modeling_module._quantization_device("auto") == torch.device("mps")
+    monkeypatch.setattr(modeling_module, "mps_metal_available", lambda: False)
     assert modeling_module._quantization_device("auto") == torch.device("cpu")
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs an Apple GPU")
+def test_auto_quantization_on_the_apple_gpu_leaves_the_model_on_its_device():
+    model = torch.nn.ModuleDict({"blocks": torch.nn.ModuleList([torch.nn.Linear(64, 32)])})
+    config = OrbitQuantConfig(block_size=64, target_policy="universal")
+
+    summary = quantize_model(model, config)
+
+    assert summary.quantization_device == "mps"
+    assert summary.quantized_buffer_device_counts == {"cpu": 3}
+    assert model["blocks"][0](torch.randn(2, 64)).shape == (2, 32)
 
 
 def test_quantize_linear_modules_preserve_device_mode_records_reference_backend():

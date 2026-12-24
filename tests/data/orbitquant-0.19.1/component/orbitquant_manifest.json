@@ -1,0 +1,73 @@
+{
+  "artifact_format": "orbitquant-v1",
+  "source_model_id": "orbitquant/tiny",
+  "source_revision": "main",
+  "source_license": "mit",
+  "quant_method": "orbitquant",
+  "paper": "https://arxiv.org/abs/2607.02461",
+  "weight_bits": 4,
+  "activation_bits": 4,
+  "rotation": "rpbh",
+  "rotation_seed": 0,
+  "block_size": "paper",
+  "block_size_policy": "largest_power_of_two_dividing_dim",
+  "rotation_rounds": "auto",
+  "codebook": "lloyd_max",
+  "codebook_version": 3,
+  "row_norm_dtype": "bfloat16",
+  "runtime_mode": "dequant_bf16",
+  "activation_kernel_backend": "cpu",
+  "activation_eps": 1e-10,
+  "adaln_group_size": 64,
+  "quantization_device": "cpu",
+  "weight_quantization_backend": "torch_reference",
+  "quantization_staging_mode": "streaming",
+  "target_policy": "generic_dit",
+  "adaln_policy": "int4_rtn_group64_bf16_activation",
+  "quantized_modules": [
+    "transformer_blocks.0.attn.to_q"
+  ],
+  "adaln_modules": [
+    "transformer_blocks.0.modulation"
+  ],
+  "skipped_modules": [
+    "proj_out"
+  ],
+  "module_shapes": {
+    "transformer_blocks.0.attn.to_q.bias": [
+      32
+    ],
+    "transformer_blocks.0.attn.to_q.packed_weight_indices": [
+      512
+    ],
+    "transformer_blocks.0.attn.to_q.row_norms": [
+      32
+    ],
+    "transformer_blocks.0.modulation.packed_weight": [
+      1024
+    ],
+    "transformer_blocks.0.modulation.scales": [
+      32,
+      1
+    ],
+    "transformer_blocks.0.modulation.bias": [
+      32
+    ],
+    "proj_out.weight": [
+      32,
+      32
+    ],
+    "proj_out.bias": [
+      32
+    ]
+  },
+  "checksums": {
+    "model.safetensors": "33eb1995040cf6e35ca76dfa46c65d1e2283b616e218647034e4eea6d3a56ef6",
+    "orbitquant_codebooks.safetensors": "dc49dae701294ed516d8c430c0a273592aeddaf0de166dc153640fa3a437f8e5",
+    "orbitquant_rotations.safetensors": "7b4a20522a6660316548763d66920b6f3f4f56e085e6e36162b434907035c6a2",
+    "quantization_config.json": "f8f2dbecb897dd3ee94015870bf2ca8a141f21fe1572ad1c6f66c1fceb505848",
+    "model_index.json": "0d05c320567eeb71936c962268d720f9cf8cd9dd0ab8f809bfb15ef3f7c0a198",
+    "prompts.json": "762698640bbd103a29dca916ace730a112cf1424e769f282d877973b0c534f23",
+    "benchmark/summary.json": "bd2a35422d024df443cd9e15f7816a0479ebf859f1931fe53a15d2add15d6120"
+  }
+}

@@ -1,66 +1,140 @@
+"""Python calls of the native kernels: the CPU and CUDA libraries and the Metal shader.
+
+The libraries bind through the LibTorch stable ABI, so the ones in the installed wheel work with
+every PyTorch release from ``provision.TORCH_MINIMUM`` on. The Metal shader is compiled by PyTorch
+on first use.
+"""
+
 from __future__ import annotations
+
+from functools import cache
+from typing import Any
 
 import torch
 
-from ._ops import ops
+from orbitquant.kernels import provision
 
-__all__ = [
-    "matmul_packed_w4a4_int8",
-    "matmul_packed_adaln_int4_cpu",
-    "matmul_packed_weight",
-    "quantize_activations_cpu",
-    "quantize_activations_int8",
-    "quantize_activations_packed_w4",
-    "supports_cpu_activation",
-    "supports_cpu_adaln",
-    "supports_device",
-]
+_DEVICE_TYPES = ("cpu", "cuda", "mps")
 
 
-def supports_device(device_type: str) -> bool:
-    dispatch_keys = {
-        "cpu": "CPU",
-        "cuda": "CUDA",
-        "mps": "MPS",
-    }
-    try:
-        dispatch_key = dispatch_keys[device_type]
-    except KeyError as exc:
-        raise ValueError(f"unknown device type {device_type!r}") from exc
-    return bool(
-        torch._C._dispatch_has_kernel_for_dispatch_key(  # noqa: SLF001
-            ops.matmul_packed_weight._qualified_op_name,  # noqa: SLF001
-            dispatch_key,
+@cache
+def _library_ops(backend: str) -> Any | None:
+    """Operators of the ``cpu`` or ``cuda`` library, or None when it is not there."""
+    if backend == "cuda" and torch.version.cuda is None:
+        return None
+    return getattr(torch.ops, f"orbitquant_{backend}") if provision.load_library(backend) else None
+
+
+def _ops(backend: str) -> Any:
+    ops = _library_ops(backend)
+    if ops is None:
+        raise RuntimeError(
+            f"the native {backend.upper()} library of OrbitQuant is not available: "
+            f"{provision.library_detail(backend)}"
         )
-    )
+    return ops
+
+
+@cache
+def _metal_library() -> Any:
+    source = provision.kernel_source_root()
+    if source is None:
+        raise RuntimeError("the Metal kernel source is missing; reinstall orbitquant")
+    path = source / "orbitquant_packed_matmul_metal" / "packed_matmul.metal"
+    return torch.mps.compile_shader(path.read_text(encoding="utf-8"))
+
+
+@cache
+def supports_device(device_type: str) -> bool:
+    """Whether this process can run the packed matmul on the device type."""
+    if device_type not in _DEVICE_TYPES:
+        raise ValueError(f"unknown device type {device_type!r}")
+    if device_type == "mps":
+        return torch.backends.mps.is_available() and hasattr(torch.mps, "compile_shader")
+    if device_type == "cuda" and torch.cuda.is_available():
+        capability = torch.cuda.get_device_capability()
+        if capability < provision.CUDA_MINIMUM_CAPABILITY or _library_ops("cuda") is None:
+            return False
+        if not _ops("cuda").has_code_for(torch.empty(0, device="cuda")):
+            provision.reject_library("cuda", "has no code for compute capability {}.{}; compile it "
+                                     "with `orbitquant kernels-install`".format(*capability))
+            return False
+    return _library_ops(device_type) is not None
 
 
 def supports_cpu_activation() -> bool:
-    try:
-        operation = ops.quantize_activations_cpu
-        qualified_name = operation._qualified_op_name  # noqa: SLF001
-    except (AttributeError, RuntimeError):
-        return False
-    return bool(
-        torch._C._dispatch_has_kernel_for_dispatch_key(  # noqa: SLF001
-            qualified_name,
-            "CPU",
-        )
-    )
+    return supports_device("cpu")
 
 
 def supports_cpu_adaln() -> bool:
-    try:
-        operation = ops.matmul_packed_adaln_int4_cpu
-        qualified_name = operation._qualified_op_name  # noqa: SLF001
-    except (AttributeError, RuntimeError):
-        return False
-    return bool(
-        torch._C._dispatch_has_kernel_for_dispatch_key(  # noqa: SLF001
-            qualified_name,
-            "CPU",
-        )
+    return supports_device("cpu")
+
+
+def supports_cpu_stq() -> bool:
+    return supports_device("cpu")
+
+
+def stq_encode_cpu(weight: torch.Tensor, bits: int) -> torch.Tensor:
+    """Unit-variance float32 ``[out, in]`` weights -> packed STQ tiles."""
+    if bits not in (2, 3, 4) or weight.ndim != 2 or any(size % 16 for size in weight.shape):
+        raise ValueError("STQ takes 2 to 4 bits and dimensions divisible by 16")
+    packed = torch.empty(weight.numel() * bits // 8, dtype=torch.uint8, device="cpu")
+    _ops("cpu").stq_encode_cpu(packed, weight.contiguous(), bits)
+    return packed
+
+
+def stq_decode_cpu(
+    packed: torch.Tensor,
+    row_scales: torch.Tensor,
+    out_features: int,
+    in_features: int,
+    bits: int,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Packed STQ tiles -> ``[out, in]`` weights, each row times its scale."""
+    out = torch.empty((out_features, in_features), dtype=dtype, device="cpu")
+    _ops("cpu").stq_decode_cpu(out, packed.reshape(-1).contiguous(), row_scales.contiguous(), bits)
+    return out
+
+
+def matmul_stq_rows_cpu(
+    x: torch.Tensor,
+    packed: torch.Tensor,
+    row_scales: torch.Tensor,
+    out_features: int,
+    bits: int,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``x [rows, in]`` times :func:`stq_decode_cpu` weights, without storing them: for few rows."""
+    x = x.contiguous()
+    out = torch.empty((len(x), out_features), dtype=x.dtype, device="cpu")
+    offsets = row_scales if bias is None else bias.to(torch.float32).contiguous()
+    tiles = packed.reshape(-1).contiguous()
+    _ops("cpu").matmul_stq_rows_cpu(
+        out, x, tiles, row_scales.contiguous(), offsets, bias is not None, bits
     )
+    return out
+
+
+def _tile_words(packed: torch.Tensor) -> torch.Tensor:
+    """Tiles where the CUDA kernels can read them as 32-bit words."""
+    flat = packed.reshape(-1).contiguous()
+    return flat.clone() if flat.data_ptr() % 4 else flat
+
+
+def stq_decode(
+    packed: torch.Tensor,
+    row_scales: torch.Tensor,
+    out_features: int,
+    in_features: int,
+    bits: int,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """:func:`stq_decode_cpu` on a CUDA device."""
+    out = torch.empty((out_features, in_features), dtype=dtype, device=packed.device)
+    scales = row_scales.to(torch.float32).contiguous()
+    _ops("cuda").stq_decode(out, _tile_words(packed), scales, bits)
+    return out
 
 
 def quantize_activations_cpu(
@@ -92,7 +166,7 @@ def quantize_activations_cpu(
     sign_values = signs.to(device="cpu", dtype=torch.int8).contiguous()
     centroid_values = centroids.to(device="cpu", dtype=torch.float32).contiguous()
     boundary_values = boundaries.to(device="cpu", dtype=torch.float32).contiguous()
-    ops.quantize_activations_cpu(
+    _ops("cpu").quantize_activations_cpu(
         out,
         values,
         permutation_values,
@@ -104,6 +178,73 @@ def quantize_activations_cpu(
         block_size,
     )
     return out.reshape(original_shape)
+
+
+def _matmul_packed_weight_metal(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    packed: torch.Tensor,
+    row_norms: torch.Tensor,
+    centroids: torch.Tensor,
+    bias: torch.Tensor,
+    has_bias: bool,
+    bits: int,
+    out_features: int,
+    in_features: int,
+    block_m: int,
+    block_n: int,
+    block_k: int,
+) -> None:
+    try:
+        name = {torch.float32: "float", torch.float16: "half", torch.bfloat16: "bfloat16"}[x.dtype]
+    except KeyError as exc:
+        raise ValueError(
+            "Metal packed matmul supports float32, float16, and bfloat16 inputs"
+        ) from exc
+    # The shader reads these buffers without bounds checks.
+    if packed.numel() < (out_features * in_features * bits + 7) // 8:
+        raise ValueError("packed weights are too short")
+    if row_norms.numel() != out_features or centroids.numel() < 1 << bits:
+        raise ValueError("row_norms or centroids do not match the packed weights")
+    if has_bias and bias.numel() != out_features:
+        raise ValueError("bias must match out_features")
+    rows = x.shape[0]
+    if rows == 0 or out_features == 0:
+        return
+
+    # Skinny batches take the GEMV path even when the MMA tiles would fit: below 5 rows the
+    # 32-row MMA tile wastes most of its work, while the GEMV path reuses each decoded weight
+    # segment across the whole batch. From 5 rows up the measured crossover favors the MMA tiles.
+    specialized = bits in (2, 3, 4, 6)
+    if rows <= 4 and specialized and in_features % 8 == 0:
+        name += "_small_rows"
+        group = (8 * 32, 1)
+        threads = (-(-out_features // 8) * group[0], 1)
+    elif (
+        x.dtype != torch.float32
+        and rows > 1
+        and specialized
+        and out_features % 32 == 0
+        and in_features % 32 == 0
+    ):
+        group = (128, 1)
+        threads = (-(-out_features // 32) * group[0], -(-rows // 32))
+    else:
+        if x.dtype != torch.float32:
+            name += "_scalar"
+        group = (min(block_n, 32), min(rows, block_m, 32))
+        threads = (out_features, rows)
+    getattr(_metal_library(), f"packed_matmul_forward_{name}")(
+        out,
+        x,
+        packed,
+        row_norms,
+        centroids,
+        bias,
+        [rows, out_features, in_features, bits, min(block_k, 128), int(has_bias)],
+        threads=threads,
+        group_size=group,
+    )
 
 
 def matmul_packed_weight(
@@ -142,7 +283,7 @@ def matmul_packed_weight(
         bias_values = bias.to(device=x.device, dtype=bias_dtype).contiguous()
         has_bias = True
 
-    ops.matmul_packed_weight(
+    arguments = (
         out,
         x_2d,
         packed,
@@ -157,6 +298,10 @@ def matmul_packed_weight(
         block_n,
         block_k,
     )
+    if x.device.type == "mps":
+        _matmul_packed_weight_metal(*arguments)
+    else:
+        _ops(x.device.type).matmul_packed_weight(*arguments)
     return out.reshape(*original_shape[:-1], out_features)
 
 
@@ -179,18 +324,18 @@ def matmul_packed_adaln_int4_cpu(
 
     original_shape = x.shape
     x_2d = x.to(dtype=torch.bfloat16).contiguous().reshape(-1, in_features)
-    out = torch.empty((x_2d.shape[0], out_features), dtype=torch.bfloat16)
+    out = torch.empty((x_2d.shape[0], out_features), dtype=torch.bfloat16, device="cpu")
     packed = packed_weight.to(device="cpu", dtype=torch.uint8).contiguous()
     scale_values = scales.to(device="cpu", dtype=torch.float32).contiguous()
     if bias is None:
-        bias_values = torch.empty((1,), dtype=torch.float32)
+        bias_values = torch.empty((1,), dtype=torch.float32, device="cpu")
         has_bias = False
     else:
         bias_values = (
             bias.to(device="cpu", dtype=torch.bfloat16).to(dtype=torch.float32).contiguous()
         )
         has_bias = True
-    ops.matmul_packed_adaln_int4_cpu(
+    _ops("cpu").matmul_packed_adaln_int4_cpu(
         out,
         x_2d,
         packed,
@@ -260,7 +405,7 @@ def matmul_packed_w4a4_int8(
         bias_values = bias.to(device=activations.device, dtype=output_dtype).contiguous()
         has_bias = True
 
-    ops.matmul_packed_w4a4_int8(
+    _ops("cuda").matmul_packed_w4a4_int8(
         out,
         activations,
         weights,
@@ -317,7 +462,7 @@ def quantize_activations_packed_w4(
     permutation_values = permutation.to(device=x.device, dtype=permutation_dtype).contiguous()
     sign_values = signs.to(device=x.device, dtype=torch.int8).contiguous()
     boundary_values = boundaries.to(device=x.device, dtype=torch.float32).contiguous()
-    ops.quantize_activations_packed_w4(
+    _ops("cuda").quantize_activations_packed_w4(
         packed,
         norms,
         values,
@@ -373,7 +518,7 @@ def quantize_activations_int8(
     sign_values = signs.to(device=x.device, dtype=torch.int8).contiguous()
     boundary_values = boundaries.to(device=x.device, dtype=torch.float32).contiguous()
     code_values = codes.to(device=x.device, dtype=torch.int8).contiguous()
-    ops.quantize_activations_int8(
+    _ops("cuda").quantize_activations_int8(
         quantized,
         norms,
         values,
@@ -401,7 +546,7 @@ def quantize_rows_int8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     values = x.contiguous().reshape(-1, original_shape[-1])
     out = torch.empty(values.shape, device=x.device, dtype=torch.int8)
     scales = torch.empty(values.shape[0], device=x.device, dtype=torch.float32)
-    ops.quantize_rows_int8(out, scales, values)
+    _ops("cuda").quantize_rows_int8(out, scales, values)
     return out.reshape(original_shape), scales.reshape(original_shape[:-1])
 
 
@@ -431,7 +576,7 @@ def matmul_int8_rows(
         bias_values = out
     else:
         bias_values = bias.to(device=x_int8.device, dtype=output_dtype).contiguous()
-    ops.matmul_int8_rows(
+    _ops("cuda").matmul_int8_rows(
         out,
         values,
         x_scales.to(device=x_int8.device, dtype=torch.float32).contiguous().reshape(-1),
@@ -441,3 +586,36 @@ def matmul_int8_rows(
         bias is not None,
     )
     return out.reshape(*original_shape[:-1], n)
+
+
+def matmul_stq_rows(
+    x_int8: torch.Tensor,
+    x_scales: torch.Tensor,
+    packed: torch.Tensor,
+    row_scales: torch.Tensor,
+    *,
+    bits: int,
+    scale: float,
+    bias: torch.Tensor | None = None,
+    output_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """INT8 activations ``[rows, in]`` (1 to 8 rows) by STQ tiles of ``[out, in]`` weights.
+
+    Bit for bit what ``matmul_int8_scaled_with_triton`` makes of the decoded INT8 weight.
+    """
+    outputs = row_scales.numel()
+    out = torch.empty((len(x_int8), outputs), device=x_int8.device, dtype=output_dtype)
+    if row_scales.dtype != torch.bfloat16:
+        row_scales = row_scales.to(torch.float32)
+    _ops("cuda").matmul_stq_rows(
+        out,
+        x_int8.contiguous(),
+        x_scales.to(torch.float32).contiguous().reshape(-1),
+        _tile_words(packed),
+        row_scales.contiguous().reshape(-1),
+        out if bias is None else bias.to(output_dtype).contiguous(),
+        bias is not None,
+        scale,
+        bits,
+    )
+    return out

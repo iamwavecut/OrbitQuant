@@ -3,7 +3,9 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 import torch
 from safetensors.torch import save_file
 
@@ -73,6 +75,16 @@ def test_model_kernel_verifier_targets_one_published_orbitquant_artifact_layer(t
     assert in_features == 64
     assert out_features == 64
     assert storage["packed_weight_path_bytes"] < storage["materialized_weight_bytes"]
+
+
+def test_model_kernel_verifier_refuses_a_layer_that_left_the_native_matmul():
+    check = _load_script_module()._check_effective_mode
+    layer = SimpleNamespace(weight_quantizer="stq", last_effective_runtime_mode="dequant_transient")
+    check(layer, "auto_fused")
+    with pytest.raises(RuntimeError, match="stq weights and ran dequant_transient"):
+        check(layer, "native_packed_matmul")
+    layer.last_effective_runtime_mode = "native_packed_matmul"
+    check(layer, "native_packed_matmul")
 
 
 def test_model_kernel_verifier_avoids_full_pipeline_generation_path():

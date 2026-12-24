@@ -200,6 +200,11 @@ class _ExecuTorchVulkanLinear(nn.Module):
         super().__init__()
         if layer.weight_bits != 4:
             raise ValueError("ExecuTorch Vulkan currently implements W4 weights only")
+        if layer.weight_quantizer != "lloyd_max":
+            raise ValueError(
+                "ExecuTorch Vulkan reads Lloyd-Max weights; quantize with "
+                "weight_quantizer='lloyd_max'"
+            )
         if layer.outlier_channels is not None:
             raise ValueError("ExecuTorch Vulkan quantizes every input channel; no outlier_channels")
         pre_rotation = layer.pre_rotation

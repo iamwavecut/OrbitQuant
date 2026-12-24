@@ -1,10 +1,12 @@
 from collections import OrderedDict
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+from orbitquant import checkpoint_streaming
 from orbitquant.adaln import RTNInt4Linear
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.layers import OrbitQuantLinear
@@ -336,7 +338,7 @@ def test_transformers_streaming_quantizer_builds_and_cleans_bounded_packed_shard
 
     assert quantizer.get_weight_conversions() == []
     assert len(checkpoint_files) == 2
-    assert packed_checkpoint.endswith("orbitquant-streaming.safetensors")
+    assert packed_checkpoint.endswith("orbitquant-streaming-00001.safetensors")
     assert Path(packed_checkpoint).is_file()
     assert isinstance(model.transformer_blocks[0]["attn"]["to_q"], OrbitQuantLinear)
     assert isinstance(model.transformer_blocks[0]["modulation"], RTNInt4Linear)
@@ -396,6 +398,49 @@ def test_transformers_streaming_conversion_preserves_mixed_module_bits(tmp_path)
     quantizer._process_model_after_weight_loading(model)
     assert not packed_checkpoint.exists()
     assert quantizer._transformers_orbit_module_bits == {}
+
+
+@pytest.mark.parametrize("weight_bits", [2, 4])
+def test_streaming_conversion_checks_the_disk_before_the_work(tmp_path, monkeypatch, weight_bits):
+    model = FluxTransformer2DModel()
+    orbit, adaln = "transformer_blocks.0.attn.to_q", "transformer_blocks.0.norm1.linear"
+    checkpoint = tmp_path / "model.safetensors"
+    save_file(
+        {f"{name}.weight": model.get_submodule(name).weight for name in (orbit, adaln)}, checkpoint
+    )
+    config = OrbitQuantConfig(
+        weight_bits=weight_bits, activation_bits=4, block_size=8, adaln_group_size=8
+    )
+
+    def convert(directory):
+        return checkpoint_streaming._convert_streaming_checkpoint(
+            model, config, [checkpoint],
+            orbit_module_names=[orbit], orbit_module_bits=None, adaln_module_names=[adaln],
+            base_model_prefix="", quantization_device=None, apply_transformers_mapping=False,
+            directory=directory,
+        )  # fmt: skip
+
+    whole = convert(None).packed_state
+    needed = sum(
+        tensor.nbytes for name, tensor in whole.items() if not name.endswith("row_norms")
+    )
+    usage = [needed - 1]
+    monkeypatch.setattr(
+        checkpoint_streaming.shutil, "disk_usage", lambda path: SimpleNamespace(free=usage[0])
+    )
+    directory = tmp_path / "parts"
+    directory.mkdir()
+    with pytest.raises(RuntimeError, match="GB free; set TMPDIR"):
+        convert(directory)
+    assert not any(directory.iterdir())
+
+    usage[0] = needed
+    monkeypatch.setattr(checkpoint_streaming, "_PART_BYTES", 1)
+    files = convert(directory).packed_files
+    assert len(files) == 2
+    parts = {name: tensor for file in files for name, tensor in load_file(file).items()}
+    assert parts.keys() == whole.keys()
+    assert all(torch.equal(parts[name], tensor) for name, tensor in whole.items())
 
 
 def test_pre_quantized_skeleton_accepts_packed_state_dict_strictly():

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import gc
+import os
 import re
 from typing import Any
 
@@ -95,6 +97,16 @@ def _module_and_tensor_name(model: Any, param_name: str) -> tuple[Any, str]:
         else:
             module = getattr(module, part)
     return module, parts[-1]
+
+
+def _copy_mapped_tensors(model: torch.nn.Module) -> None:
+    """Detach the packed weights on the CPU from the temporary files that they are mapped to."""
+    for module in model.modules():
+        if isinstance(module, (OrbitQuantLinear, RTNInt4Linear)):
+            for tensor in (*module.parameters(recurse=False), *module.buffers(recurse=False)):
+                if tensor.device.type == "cpu":
+                    tensor.data = tensor.data.clone()
+    gc.collect()
 
 
 def _is_prequantized_state_tensor(module: Any, tensor_name: str) -> bool:
@@ -222,19 +234,22 @@ class OrbitQuantizer(*_hf_base_classes()):
         self.released_source_tensor_bytes = 0
         self.source_page_release_failures = 0
         self.quantization_device = quantization_device
+        self._auto_quantization_device = quantization_device_arg in (_MISSING, "auto")
 
     def release_source_tensor(self, tensor: torch.Tensor) -> None:
         if tensor.device.type == "cpu":
             self.released_source_tensor_bytes += tensor.numel() * tensor.element_size()
 
-    def _quantization_device_from_kwargs(self, kwargs: dict[str, Any]) -> torch.device | None:
+    def _quantization_device_from_kwargs(
+        self, kwargs: dict[str, Any]
+    ) -> str | torch.device | None:
         explicit_device = _normalise_quantization_device(kwargs.get("quantization_device"))
         if explicit_device is not None:
             return explicit_device
         target_device = _normalise_quantization_device(kwargs.get("target_device"))
         if target_device is not None:
             return target_device
-        return self.quantization_device
+        return "auto" if self._auto_quantization_device else self.quantization_device
 
     def move_tensor_for_quantization(self, tensor: torch.Tensor) -> torch.Tensor:
         if self.quantization_device is None:
@@ -548,7 +563,7 @@ class OrbitQuantizer(*_hf_base_classes()):
                 base_model_prefix=self._transformers_base_model_prefix,
                 quantization_device=self.quantization_device,
             )
-            checkpoint_files.append(str(streaming_checkpoint.packed_file))
+            checkpoint_files.extend(map(str, streaming_checkpoint.packed_files))
             self._transformers_streaming_checkpoint = streaming_checkpoint
             self._transformers_preconverted_checkpoint = True
             self.released_source_tensor_bytes = streaming_checkpoint.source_tensor_bytes
@@ -630,6 +645,8 @@ class OrbitQuantizer(*_hf_base_classes()):
             self._transformers_base_model_prefix = ""
             self._transformers_preconverted_checkpoint = False
             if self._transformers_streaming_checkpoint is not None:
+                if os.name == "nt":
+                    _copy_mapped_tensors(model)
                 self._transformers_streaming_checkpoint.directory.cleanup()
                 self._transformers_streaming_checkpoint = None
         if self._diffusers_streaming_quantization:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 import tempfile
 from dataclasses import dataclass, replace
 from math import prod
@@ -14,6 +15,7 @@ from orbitquant.adaln import RTNInt4Linear
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.layers import OrbitQuantLinear
 from orbitquant.linear_adapters import linear_module_spec
+from orbitquant.progress import quantization_progress
 
 _DTYPE_SIZES = {
     "BF16": 2,
@@ -21,19 +23,23 @@ _DTYPE_SIZES = {
     "F32": 4,
     "F64": 8,
 }
+# Converted tensors leave the memory in files of about this size.
+_PART_BYTES = 5_000_000_000
 
 
 @dataclass(frozen=True)
 class StreamingCheckpoint:
     directory: tempfile.TemporaryDirectory[str]
-    packed_file: Path
+    packed_files: tuple[Path, ...]
     replaced_source_keys: tuple[str, ...]
     source_tensor_bytes: int
 
 
 @dataclass(frozen=True)
 class StreamingConversion:
+    # The tensors, or the files that hold them.
     packed_state: dict[str, torch.Tensor]
+    packed_files: tuple[Path, ...]
     replaced_source_keys: tuple[str, ...]
     source_tensor_bytes: int
 
@@ -76,6 +82,15 @@ def _tensor_index(
     return index
 
 
+def _check_free_space(directory: Path, needed: int) -> None:
+    free = shutil.disk_usage(directory).free
+    if needed > free:
+        raise RuntimeError(
+            f"the converted weights need {needed / 1e9:.1f} GB in {directory.parent}, which has "
+            f"{free / 1e9:.1f} GB free; set TMPDIR to a directory on another disk"
+        )
+
+
 def _convert_streaming_checkpoint(
     model: torch.nn.Module,
     config: OrbitQuantConfig,
@@ -87,8 +102,12 @@ def _convert_streaming_checkpoint(
     base_model_prefix: str,
     quantization_device: torch.device | None,
     apply_transformers_mapping: bool,
+    directory: Path | None = None,
 ) -> StreamingConversion:
-    """Convert selected safetensors rows with one source mapping open at a time."""
+    """Convert selected safetensors rows with one source mapping open at a time.
+
+    With ``directory`` the converted tensors go to files there.
+    """
 
     tensor_index = _tensor_index(checkpoint_files)
     target_to_source = {key: key for key in tensor_index}
@@ -115,8 +134,13 @@ def _convert_streaming_checkpoint(
             target_to_source.setdefault(target_key, source_key)
 
     packed_state: dict[str, torch.Tensor] = {}
-    replaced_source_keys: list[str] = []
-    source_tensor_bytes = 0
+    packed_files: list[Path] = []
+
+    def write_part() -> None:
+        path = directory / f"orbitquant-streaming-{len(packed_files) + 1:05d}.safetensors"
+        save_file(packed_state, path, metadata={"format": "pt"})
+        packed_files.append(path)
+        packed_state.clear()
 
     def source_key_for(module_name: str) -> str:
         candidates = [f"{module_name}.weight"]
@@ -135,11 +159,21 @@ def _convert_streaming_checkpoint(
                 f"OrbitQuant could not find a safetensors source for {module_name}.weight"
             ) from exc
 
-    for module_name in orbit_module_names + adaln_module_names:
+    source_keys = {
+        name: source_key_for(name) for name in orbit_module_names + adaln_module_names
+    }
+    weights = {name: prod(tensor_index[key][1]) for name, key in source_keys.items()}
+    if directory is not None:
+        bits = {name: config.weight_bits for name in orbit_module_names}
+        bits |= orbit_module_bits or {}
+        # A BF16 scale per group of the 4-bit AdaLN weights.
+        bits |= dict.fromkeys(adaln_module_names, 4 + 16 / config.adaln_group_size)
+        _check_free_space(directory, int(sum(weights[name] * bits[name] / 8 for name in weights)))
+
+    progress = quantization_progress(sum(weights.values()), quantization_device)
+    for module_name, source_key in source_keys.items():
         module = model.get_submodule(module_name)
-        source_key = source_key_for(module_name)
-        checkpoint_file, source_shape, element_size = tensor_index[source_key]
-        source_tensor_bytes += prod(source_shape) * element_size
+        checkpoint_file = tensor_index[source_key][0]
         spec = linear_module_spec(module)
         if spec is None:
             raise TypeError(f"no OrbitQuant linear adapter registered for {type(module).__name__}")
@@ -189,12 +223,22 @@ def _convert_streaming_checkpoint(
                 )
                 packed_state[f"{module_name}.packed_weight"] = quantized.packed_weight.detach()
                 packed_state[f"{module_name}.scales"] = quantized.scales.detach()
-        replaced_source_keys.append(source_key)
+        progress.update(weights[module_name])
+        if directory is not None and (
+            sum(tensor.nbytes for tensor in packed_state.values()) >= _PART_BYTES
+        ):
+            write_part()
+    progress.close()
+    if directory is not None and packed_state:
+        write_part()
 
     return StreamingConversion(
         packed_state=packed_state,
-        replaced_source_keys=tuple(replaced_source_keys),
-        source_tensor_bytes=source_tensor_bytes,
+        packed_files=tuple(packed_files),
+        replaced_source_keys=tuple(source_keys.values()),
+        source_tensor_bytes=sum(
+            weights[name] * tensor_index[key][2] for name, key in source_keys.items()
+        ),
     )
 
 
@@ -209,23 +253,30 @@ def build_transformers_streaming_checkpoint(
     base_model_prefix: str,
     quantization_device: torch.device | None,
 ) -> StreamingCheckpoint:
-    conversion = _convert_streaming_checkpoint(
-        model,
-        config,
-        checkpoint_files,
-        orbit_module_names=orbit_module_names,
-        orbit_module_bits=orbit_module_bits,
-        adaln_module_names=adaln_module_names,
-        base_model_prefix=base_model_prefix,
-        quantization_device=quantization_device,
-        apply_transformers_mapping=True,
+    # Windows does not delete a file while tensors are mapped to it. That must not cost the model.
+    directory = tempfile.TemporaryDirectory(
+        prefix="orbitquant-streaming-", ignore_cleanup_errors=True
     )
-    directory = tempfile.TemporaryDirectory(prefix="orbitquant-streaming-")
-    packed_file = Path(directory.name) / "orbitquant-streaming.safetensors"
-    save_file(conversion.packed_state, packed_file, metadata={"format": "pt"})
+    try:
+        conversion = _convert_streaming_checkpoint(
+            model,
+            config,
+            checkpoint_files,
+            orbit_module_names=orbit_module_names,
+            orbit_module_bits=orbit_module_bits,
+            adaln_module_names=adaln_module_names,
+            base_model_prefix=base_model_prefix,
+            quantization_device=quantization_device,
+            apply_transformers_mapping=True,
+            directory=Path(directory.name),
+        )
+    except BaseException:
+        # A notebook keeps the exception, and with it this frame and the files.
+        directory.cleanup()
+        raise
     return StreamingCheckpoint(
         directory=directory,
-        packed_file=packed_file,
+        packed_files=conversion.packed_files,
         replaced_source_keys=conversion.replaced_source_keys,
         source_tensor_bytes=conversion.source_tensor_bytes,
     )

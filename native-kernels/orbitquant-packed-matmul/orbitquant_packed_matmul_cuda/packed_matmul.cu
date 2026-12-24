@@ -1,9 +1,5 @@
-#include <ATen/Dispatch.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAException.h>
-#include <c10/cuda/CUDAGuard.h>
-
 #include "../torch-ext/torch_binding.h"
+#include "../torch-ext/torch_stable_cuda.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -14,6 +10,7 @@
 #include <cstdlib>
 
 using namespace nvcuda;
+using torch::headeronly::ScalarType;
 
 namespace {
 
@@ -1578,12 +1575,12 @@ __global__ void orbitquant_packed_matmul_tiled_kernel(
 }
 
 void matmul_packed_weight(
-    torch::Tensor &out,
-    torch::Tensor const &x,
-    torch::Tensor const &packed_weight_indices,
-    torch::Tensor const &row_norms,
-    torch::Tensor const &centroids,
-    torch::Tensor const &bias,
+    OrbitQuantTensor &out,
+    OrbitQuantTensor const &x,
+    OrbitQuantTensor const &packed_weight_indices,
+    OrbitQuantTensor const &row_norms,
+    OrbitQuantTensor const &centroids,
+    OrbitQuantTensor const &bias,
     bool has_bias,
     int64_t bits,
     int64_t out_features,
@@ -1591,38 +1588,38 @@ void matmul_packed_weight(
     int64_t block_m,
     int64_t block_n,
     int64_t block_k) {
-  TORCH_CHECK(x.device().is_cuda(), "x must be a CUDA tensor");
-  TORCH_CHECK(out.device().is_cuda(), "out must be a CUDA tensor");
-  TORCH_CHECK(packed_weight_indices.device().is_cuda(), "packed weights must be CUDA tensors");
-  TORCH_CHECK(row_norms.device().is_cuda(), "row norms must be CUDA tensors");
-  TORCH_CHECK(centroids.device().is_cuda(), "centroids must be CUDA tensors");
-  TORCH_CHECK(x.is_contiguous(), "x must be contiguous");
-  TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
-  TORCH_CHECK(packed_weight_indices.is_contiguous(), "packed weights must be contiguous");
-  TORCH_CHECK(row_norms.is_contiguous(), "row norms must be contiguous");
-  TORCH_CHECK(centroids.is_contiguous(), "centroids must be contiguous");
-  TORCH_CHECK(packed_weight_indices.scalar_type() == torch::kUInt8, "packed weights must be uint8");
-  TORCH_CHECK(
-      row_norms.scalar_type() == torch::kBFloat16,
+  STD_TORCH_CHECK(x.device().is_cuda(), "x must be a CUDA tensor");
+  STD_TORCH_CHECK(out.device().is_cuda(), "out must be a CUDA tensor");
+  STD_TORCH_CHECK(packed_weight_indices.device().is_cuda(), "packed weights must be CUDA tensors");
+  STD_TORCH_CHECK(row_norms.device().is_cuda(), "row norms must be CUDA tensors");
+  STD_TORCH_CHECK(centroids.device().is_cuda(), "centroids must be CUDA tensors");
+  STD_TORCH_CHECK(x.is_contiguous(), "x must be contiguous");
+  STD_TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
+  STD_TORCH_CHECK(packed_weight_indices.is_contiguous(), "packed weights must be contiguous");
+  STD_TORCH_CHECK(row_norms.is_contiguous(), "row norms must be contiguous");
+  STD_TORCH_CHECK(centroids.is_contiguous(), "centroids must be contiguous");
+  STD_TORCH_CHECK(packed_weight_indices.scalar_type() == ScalarType::Byte, "packed weights must be uint8");
+  STD_TORCH_CHECK(
+      row_norms.scalar_type() == ScalarType::BFloat16,
       "CUDA row_norms must be bfloat16");
-  TORCH_CHECK(centroids.scalar_type() == torch::kFloat, "centroids must be float32");
-  TORCH_CHECK(x.dim() == 2, "x must be rank 2");
-  TORCH_CHECK(out.dim() == 2, "out must be rank 2");
-  TORCH_CHECK(out.scalar_type() == x.scalar_type(), "out dtype must match x dtype");
-  TORCH_CHECK(bits > 0 && bits <= 8, "bits must be in [1, 8]");
-  TORCH_CHECK(block_m > 0 && block_n > 0 && block_k > 0, "tile sizes must be positive");
-  TORCH_CHECK(x.size(1) == in_features, "x has an unexpected input dimension");
-  TORCH_CHECK(out.size(0) == x.size(0), "out has an unexpected row count");
-  TORCH_CHECK(out.size(1) == out_features, "out has an unexpected output dimension");
-  TORCH_CHECK(row_norms.numel() == out_features, "row_norms must match out_features");
-  TORCH_CHECK(centroids.numel() >= (1LL << bits), "centroids must contain 2**bits values");
+  STD_TORCH_CHECK(centroids.scalar_type() == ScalarType::Float, "centroids must be float32");
+  STD_TORCH_CHECK(x.dim() == 2, "x must be rank 2");
+  STD_TORCH_CHECK(out.dim() == 2, "out must be rank 2");
+  STD_TORCH_CHECK(out.scalar_type() == x.scalar_type(), "out dtype must match x dtype");
+  STD_TORCH_CHECK(bits > 0 && bits <= 8, "bits must be in [1, 8]");
+  STD_TORCH_CHECK(block_m > 0 && block_n > 0 && block_k > 0, "tile sizes must be positive");
+  STD_TORCH_CHECK(x.size(1) == in_features, "x has an unexpected input dimension");
+  STD_TORCH_CHECK(out.size(0) == x.size(0), "out has an unexpected row count");
+  STD_TORCH_CHECK(out.size(1) == out_features, "out has an unexpected output dimension");
+  STD_TORCH_CHECK(row_norms.numel() == out_features, "row_norms must match out_features");
+  STD_TORCH_CHECK(centroids.numel() >= (1LL << bits), "centroids must contain 2**bits values");
   const int64_t packed_bytes = (out_features * in_features * bits + 7) / 8;
-  TORCH_CHECK(packed_weight_indices.numel() >= packed_bytes, "packed weights are too short");
+  STD_TORCH_CHECK(packed_weight_indices.numel() >= packed_bytes, "packed weights are too short");
   if (has_bias) {
-    TORCH_CHECK(bias.device().is_cuda(), "bias must be a CUDA tensor");
-    TORCH_CHECK(bias.is_contiguous(), "bias must be contiguous");
-    TORCH_CHECK(bias.scalar_type() == x.scalar_type(), "CUDA bias dtype must match x");
-    TORCH_CHECK(bias.numel() == out_features, "bias must match out_features");
+    STD_TORCH_CHECK(bias.device().is_cuda(), "bias must be a CUDA tensor");
+    STD_TORCH_CHECK(bias.is_contiguous(), "bias must be contiguous");
+    STD_TORCH_CHECK(bias.scalar_type() == x.scalar_type(), "CUDA bias dtype must match x");
+    STD_TORCH_CHECK(bias.numel() == out_features, "bias must match out_features");
   }
   if (x.numel() == 0 || out_features == 0) {
     return;
@@ -1639,9 +1636,9 @@ void matmul_packed_weight(
       (x.size(0) + threads_m - 1) / threads_m);
   const size_t shared_bytes = static_cast<size_t>(threads_m * tile_k + tile_k * threads_n) *
       sizeof(float);
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(x));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  const cudaDeviceProp *mma_properties = at::cuda::getCurrentDeviceProperties();
+  const orbitquant::cuda::DeviceGuard device_guard(x);
+  const cudaStream_t stream = orbitquant::cuda::current_stream();
+  const cudaDeviceProp *mma_properties = orbitquant::cuda::current_device_properties();
 
   if (x.size(0) <= 8) {
     constexpr int channels_per_warp = 4;
@@ -1649,28 +1646,27 @@ void matmul_packed_weight(
     const dim3 small_rows_grid(
         (out_features + channels_per_warp - 1) / channels_per_warp,
         x.size(0));
-    AT_DISPATCH_FLOATING_TYPES_AND2(
-        at::kHalf, at::kBFloat16, x.scalar_type(),
-        "orbitquant_packed_matmul_cuda_small_rows", [&] {
+    orbitquant::cuda::dispatch_floating_type(x.scalar_type(), [&](auto tag) {
+          using scalar_t = decltype(tag);
           orbitquant_packed_matmul_small_rows_kernel<scalar_t>
               <<<small_rows_grid, small_rows_block, 0, stream>>>(
-                  out.data_ptr<scalar_t>(),
-                  x.data_ptr<scalar_t>(),
-                  packed_weight_indices.data_ptr<uint8_t>(),
-                  row_norms.data_ptr<c10::BFloat16>(),
-                  centroids.data_ptr<float>(),
-                  has_bias ? bias.data_ptr<scalar_t>() : nullptr,
+                  out.mutable_data_ptr<scalar_t>(),
+                  x.mutable_data_ptr<scalar_t>(),
+                  packed_weight_indices.mutable_data_ptr<uint8_t>(),
+                  row_norms.mutable_data_ptr<c10::BFloat16>(),
+                  centroids.mutable_data_ptr<float>(),
+                  has_bias ? bias.mutable_data_ptr<scalar_t>() : nullptr,
                   has_bias,
                   x.size(0),
                   out_features,
                   in_features,
                   bits);
         });
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    STD_CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
 
-  if (x.scalar_type() == at::kBFloat16 && x.size(0) >= 9 &&
+  if (x.scalar_type() == ScalarType::BFloat16 && x.size(0) >= 9 &&
       mma_properties->major >= 8) {
     if (in_features % 64 == 0 &&
         (bits == 2 || bits == 3 || bits == 4 || bits == 6)) {
@@ -1688,7 +1684,7 @@ void matmul_packed_weight(
         2 * 128 * 72 * sizeof(MMA_TYPE) + 128 * 72 * sizeof(MMA_TYPE) +         \
         8 * 16 * 16 * sizeof(float) + 2 * 128 * kSegStride);                    \
     if (pipelined_shared_bytes > mma_properties->sharedMemPerBlock) {           \
-      C10_CUDA_CHECK(cudaFuncSetAttribute(                                      \
+      STD_CUDA_CHECK(cudaFuncSetAttribute(                                      \
           orbitquant_packed_matmul_mma64_pipelined_kernel<STORAGE_TYPE,         \
                                                           MMA_TYPE,             \
                                                           BITS_VALUE>,          \
@@ -1700,10 +1696,10 @@ void matmul_packed_weight(
         <<<mma_grid, mma_block, pipelined_shared_bytes, stream>>>(              \
             reinterpret_cast<STORAGE_TYPE *>(out.data_ptr()),                   \
             reinterpret_cast<STORAGE_TYPE const *>(x.data_ptr()),               \
-            packed_weight_indices.data_ptr<uint8_t>(),                          \
-            row_norms.data_ptr<c10::BFloat16>(),                                \
-            centroids.data_ptr<float>(),                                        \
-            has_bias ? bias.data_ptr<STORAGE_TYPE>() : nullptr,                  \
+            packed_weight_indices.mutable_data_ptr<uint8_t>(),                          \
+            row_norms.mutable_data_ptr<c10::BFloat16>(),                                \
+            centroids.mutable_data_ptr<float>(),                                        \
+            has_bias ? bias.mutable_data_ptr<STORAGE_TYPE>() : nullptr,                  \
             has_bias,                                                            \
             x.size(0),                                                           \
             out_features,                                                        \
@@ -1735,10 +1731,10 @@ void matmul_packed_weight(
                                                        stream>>>(               \
       reinterpret_cast<c10::BFloat16 *>(out.data_ptr()),                         \
       reinterpret_cast<c10::BFloat16 const *>(x.data_ptr()),                     \
-      packed_weight_indices.data_ptr<uint8_t>(),                                 \
-      row_norms.data_ptr<c10::BFloat16>(),                                       \
-      centroids.data_ptr<float>(),                                               \
-      has_bias ? bias.data_ptr<c10::BFloat16>() : nullptr,                       \
+      packed_weight_indices.mutable_data_ptr<uint8_t>(),                                 \
+      row_norms.mutable_data_ptr<c10::BFloat16>(),                                       \
+      centroids.mutable_data_ptr<float>(),                                               \
+      has_bias ? bias.mutable_data_ptr<c10::BFloat16>() : nullptr,                       \
       has_bias,                                                                  \
       x.size(0),                                                                 \
       out_features,                                                              \
@@ -1774,7 +1770,7 @@ void matmul_packed_weight(
           break;
       }
 #undef ORBITQUANT_LAUNCH_MMA64_BF16
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      STD_CUDA_KERNEL_LAUNCH_CHECK();
       return;
     }
     constexpr int tile = 16;
@@ -1789,10 +1785,10 @@ void matmul_packed_weight(
                                                          stream>>>(                    \
       reinterpret_cast<c10::BFloat16 *>(out.data_ptr()),                                \
       reinterpret_cast<c10::BFloat16 const *>(x.data_ptr()),                            \
-      packed_weight_indices.data_ptr<uint8_t>(),                                        \
-      row_norms.data_ptr<c10::BFloat16>(),                                              \
-      centroids.data_ptr<float>(),                                                      \
-      has_bias ? bias.data_ptr<c10::BFloat16>() : nullptr,                              \
+      packed_weight_indices.mutable_data_ptr<uint8_t>(),                                        \
+      row_norms.mutable_data_ptr<c10::BFloat16>(),                                              \
+      centroids.mutable_data_ptr<float>(),                                                      \
+      has_bias ? bias.mutable_data_ptr<c10::BFloat16>() : nullptr,                              \
       has_bias,                                                                         \
       x.size(0),                                                                        \
       out_features,                                                                     \
@@ -1824,11 +1820,11 @@ void matmul_packed_weight(
         break;
     }
 #undef ORBITQUANT_LAUNCH_BF16
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    STD_CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
 
-  if (x.scalar_type() == at::kHalf && x.size(0) >= 9 &&
+  if (x.scalar_type() == ScalarType::Half && x.size(0) >= 9 &&
       mma_properties->major >= 8) {
     if (in_features % 64 == 0 &&
         (bits == 2 || bits == 3 || bits == 4 || bits == 6)) {
@@ -1843,10 +1839,10 @@ void matmul_packed_weight(
       <<<mma_grid, mma_block, 0, stream>>>(                                     \
           reinterpret_cast<c10::Half *>(out.data_ptr()),                         \
           reinterpret_cast<c10::Half const *>(x.data_ptr()),                     \
-          packed_weight_indices.data_ptr<uint8_t>(),                             \
-          row_norms.data_ptr<c10::BFloat16>(),                                   \
-          centroids.data_ptr<float>(),                                           \
-          has_bias ? bias.data_ptr<c10::Half>() : nullptr,                       \
+          packed_weight_indices.mutable_data_ptr<uint8_t>(),                             \
+          row_norms.mutable_data_ptr<c10::BFloat16>(),                                   \
+          centroids.mutable_data_ptr<float>(),                                           \
+          has_bias ? bias.mutable_data_ptr<c10::Half>() : nullptr,                       \
           has_bias,                                                              \
           x.size(0),                                                             \
           out_features,                                                          \
@@ -1884,7 +1880,7 @@ void matmul_packed_weight(
 #undef ORBITQUANT_LAUNCH_MMA64_HALF
 #undef ORBITQUANT_MMA64_USE_PIPELINE
 #undef ORBITQUANT_LAUNCH_MMA64_PIPELINED
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      STD_CUDA_KERNEL_LAUNCH_CHECK();
       return;
     }
     constexpr int tile = 16;
@@ -1899,10 +1895,10 @@ void matmul_packed_weight(
                                                          stream>>>(                    \
       reinterpret_cast<c10::Half *>(out.data_ptr()),                                    \
       reinterpret_cast<c10::Half const *>(x.data_ptr()),                                \
-      packed_weight_indices.data_ptr<uint8_t>(),                                        \
-      row_norms.data_ptr<c10::BFloat16>(),                                              \
-      centroids.data_ptr<float>(),                                                      \
-      has_bias ? bias.data_ptr<c10::Half>() : nullptr,                                  \
+      packed_weight_indices.mutable_data_ptr<uint8_t>(),                                        \
+      row_norms.mutable_data_ptr<c10::BFloat16>(),                                              \
+      centroids.mutable_data_ptr<float>(),                                                      \
+      has_bias ? bias.mutable_data_ptr<c10::Half>() : nullptr,                                  \
       has_bias,                                                                         \
       x.size(0),                                                                        \
       out_features,                                                                     \
@@ -1934,19 +1930,19 @@ void matmul_packed_weight(
         break;
     }
 #undef ORBITQUANT_LAUNCH_HALF
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    STD_CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
 
-  AT_DISPATCH_FLOATING_TYPES_AND2(
-      at::kHalf, at::kBFloat16, x.scalar_type(), "orbitquant_packed_matmul_cuda", [&] {
+  orbitquant::cuda::dispatch_floating_type(x.scalar_type(), [&](auto tag) {
+        using scalar_t = decltype(tag);
         orbitquant_packed_matmul_tiled_kernel<scalar_t><<<grid, block, shared_bytes, stream>>>(
-            out.data_ptr<scalar_t>(),
-            x.data_ptr<scalar_t>(),
-            packed_weight_indices.data_ptr<uint8_t>(),
-            row_norms.data_ptr<c10::BFloat16>(),
-            centroids.data_ptr<float>(),
-            has_bias ? bias.data_ptr<scalar_t>() : nullptr,
+            out.mutable_data_ptr<scalar_t>(),
+            x.mutable_data_ptr<scalar_t>(),
+            packed_weight_indices.mutable_data_ptr<uint8_t>(),
+            row_norms.mutable_data_ptr<c10::BFloat16>(),
+            centroids.mutable_data_ptr<float>(),
+            has_bias ? bias.mutable_data_ptr<scalar_t>() : nullptr,
             has_bias,
             x.size(0),
             out_features,
@@ -1954,18 +1950,18 @@ void matmul_packed_weight(
             bits,
             tile_k);
       });
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void matmul_packed_w4a4_int8(
-    torch::Tensor &out,
-    torch::Tensor const &packed_activations,
-    torch::Tensor const &packed_weight_indices,
-    torch::Tensor const &token_norms,
-    torch::Tensor const &row_norms,
-    torch::Tensor const &activation_codes,
-    torch::Tensor const &weight_codes,
-    torch::Tensor const &bias,
+    OrbitQuantTensor &out,
+    OrbitQuantTensor const &packed_activations,
+    OrbitQuantTensor const &packed_weight_indices,
+    OrbitQuantTensor const &token_norms,
+    OrbitQuantTensor const &row_norms,
+    OrbitQuantTensor const &activation_codes,
+    OrbitQuantTensor const &weight_codes,
+    OrbitQuantTensor const &bias,
     bool has_bias,
     double activation_scale,
     double weight_scale,
@@ -1975,88 +1971,88 @@ void matmul_packed_w4a4_int8(
     int64_t tile_n,
     bool async_packed,
     bool weight_k_major) {
-  TORCH_CHECK(out.device().is_cuda(), "out must be a CUDA tensor");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(out.device().is_cuda(), "out must be a CUDA tensor");
+  STD_TORCH_CHECK(
       packed_activations.device().is_cuda(),
       "packed activations must be a CUDA tensor");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       packed_weight_indices.device().is_cuda(),
       "packed weights must be a CUDA tensor");
-  TORCH_CHECK(token_norms.device().is_cuda(), "token norms must be a CUDA tensor");
-  TORCH_CHECK(row_norms.device().is_cuda(), "row norms must be a CUDA tensor");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(token_norms.device().is_cuda(), "token norms must be a CUDA tensor");
+  STD_TORCH_CHECK(row_norms.device().is_cuda(), "row norms must be a CUDA tensor");
+  STD_TORCH_CHECK(
       activation_codes.device().is_cuda(),
       "activation surrogate codes must be a CUDA tensor");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       weight_codes.device().is_cuda(),
       "weight surrogate codes must be a CUDA tensor");
-  TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
+  STD_TORCH_CHECK(
       packed_activations.is_contiguous(), "packed activations must be contiguous");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       packed_weight_indices.is_contiguous(), "packed weights must be contiguous");
-  TORCH_CHECK(token_norms.is_contiguous(), "token norms must be contiguous");
-  TORCH_CHECK(row_norms.is_contiguous(), "row norms must be contiguous");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(token_norms.is_contiguous(), "token norms must be contiguous");
+  STD_TORCH_CHECK(row_norms.is_contiguous(), "row norms must be contiguous");
+  STD_TORCH_CHECK(
       activation_codes.is_contiguous(), "activation surrogate codes must be contiguous");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       weight_codes.is_contiguous(), "weight surrogate codes must be contiguous");
-  TORCH_CHECK(
-      packed_activations.scalar_type() == torch::kUInt8,
+  STD_TORCH_CHECK(
+      packed_activations.scalar_type() == ScalarType::Byte,
       "packed activations must be uint8");
-  TORCH_CHECK(
-      packed_weight_indices.scalar_type() == torch::kUInt8,
+  STD_TORCH_CHECK(
+      packed_weight_indices.scalar_type() == ScalarType::Byte,
       "packed weights must be uint8");
-  TORCH_CHECK(token_norms.scalar_type() == torch::kFloat, "token norms must be float32");
-  TORCH_CHECK(row_norms.scalar_type() == torch::kBFloat16, "row norms must be bfloat16");
-  TORCH_CHECK(
-      activation_codes.scalar_type() == torch::kChar,
+  STD_TORCH_CHECK(token_norms.scalar_type() == ScalarType::Float, "token norms must be float32");
+  STD_TORCH_CHECK(row_norms.scalar_type() == ScalarType::BFloat16, "row norms must be bfloat16");
+  STD_TORCH_CHECK(
+      activation_codes.scalar_type() == ScalarType::Char,
       "activation surrogate codes must be int8");
-  TORCH_CHECK(
-      weight_codes.scalar_type() == torch::kChar,
+  STD_TORCH_CHECK(
+      weight_codes.scalar_type() == ScalarType::Char,
       "weight surrogate codes must be int8");
-  TORCH_CHECK(
-      out.scalar_type() == torch::kBFloat16 || out.scalar_type() == torch::kHalf,
+  STD_TORCH_CHECK(
+      out.scalar_type() == ScalarType::BFloat16 || out.scalar_type() == ScalarType::Half,
       "packed W4A4 INT8 output must be bfloat16 or float16");
-  TORCH_CHECK(packed_activations.dim() == 2, "packed activations must be rank 2");
-  TORCH_CHECK(out.dim() == 2, "out must be rank 2");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(packed_activations.dim() == 2, "packed activations must be rank 2");
+  STD_TORCH_CHECK(out.dim() == 2, "out must be rank 2");
+  STD_TORCH_CHECK(
       in_features > 0 && in_features % 64 == 0,
       "in_features must be positive and divisible by 64");
-  TORCH_CHECK(out_features >= 0, "out_features must be non-negative");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(out_features >= 0, "out_features must be non-negative");
+  STD_TORCH_CHECK(
       (tile_m == 128 && tile_n == 128) ||
           (tile_m == 256 && tile_n == 128) ||
           (tile_m == 128 && tile_n == 256),
       "packed W4A4 INT8 tile must be 128x128, 256x128, or 128x256");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       packed_activations.size(1) == in_features / 2,
       "packed activations have an unexpected input dimension");
   const int64_t rows = packed_activations.size(0);
-  TORCH_CHECK(out.size(0) == rows, "out has an unexpected row count");
-  TORCH_CHECK(out.size(1) == out_features, "out has an unexpected output dimension");
-  TORCH_CHECK(token_norms.numel() == rows, "token norms must match rows");
-  TORCH_CHECK(row_norms.numel() == out_features, "row norms must match out_features");
-  TORCH_CHECK(activation_codes.numel() == 16, "activation codes must contain 16 values");
-  TORCH_CHECK(weight_codes.numel() == 16, "weight codes must contain 16 values");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(out.size(0) == rows, "out has an unexpected row count");
+  STD_TORCH_CHECK(out.size(1) == out_features, "out has an unexpected output dimension");
+  STD_TORCH_CHECK(token_norms.numel() == rows, "token norms must match rows");
+  STD_TORCH_CHECK(row_norms.numel() == out_features, "row norms must match out_features");
+  STD_TORCH_CHECK(activation_codes.numel() == 16, "activation codes must contain 16 values");
+  STD_TORCH_CHECK(weight_codes.numel() == 16, "weight codes must contain 16 values");
+  STD_TORCH_CHECK(
       packed_weight_indices.numel() == out_features * (in_features / 2),
       "K-major packed weights have an unexpected size");
   if (has_bias) {
-    TORCH_CHECK(bias.device().is_cuda(), "bias must be a CUDA tensor");
-    TORCH_CHECK(bias.is_contiguous(), "bias must be contiguous");
-    TORCH_CHECK(bias.scalar_type() == out.scalar_type(), "bias dtype must match out");
-    TORCH_CHECK(bias.numel() == out_features, "bias must match out_features");
+    STD_TORCH_CHECK(bias.device().is_cuda(), "bias must be a CUDA tensor");
+    STD_TORCH_CHECK(bias.is_contiguous(), "bias must be contiguous");
+    STD_TORCH_CHECK(bias.scalar_type() == out.scalar_type(), "bias dtype must match out");
+    STD_TORCH_CHECK(bias.numel() == out_features, "bias must match out_features");
   }
   if (rows == 0 || out_features == 0) {
     return;
   }
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(packed_activations));
-  const cudaDeviceProp *properties = at::cuda::getCurrentDeviceProperties();
-  TORCH_CHECK(
+  const orbitquant::cuda::DeviceGuard device_guard(packed_activations);
+  const cudaDeviceProp *properties = orbitquant::cuda::current_device_properties();
+  STD_TORCH_CHECK(
       properties->major > 7 || (properties->major == 7 && properties->minor >= 5),
-      "packed W4A4 INT8 Tensor Core matmul requires compute capability 7.5+");
+      "packed W4A4 INT8 matmul requires compute capability 7.5+");
   // Keep the existing layout/tile path for prefill, K-major weights and wide K.
   if (rows <= 8 && in_features <= 16384 && !weight_k_major &&
       !orbitquant_w4a4_gemv_disabled()) {
@@ -2065,15 +2061,15 @@ void matmul_packed_w4a4_int8(
         out_features >= 2048 && in_features >= 1024) {
       const int group = rows >= 2 ? 2 : 1;
       const dim3 register_grid((out_features + 3) / 4, (rows + group - 1) / group);
-      const auto register_stream = at::cuda::getCurrentCUDAStream();
+      const auto register_stream = orbitquant::cuda::current_stream();
 #define ORBITQUANT_LAUNCH_REGISTER_GEMV(T, R) \
       orbitquant_packed_w4a4_gemv_register<T, R><<<register_grid, 128, 0, register_stream>>>( \
-          out.data_ptr<T>(), packed_activations.data_ptr<uint8_t>(), \
-          packed_weight_indices.data_ptr<uint8_t>(), token_norms.data_ptr<float>(), \
-          row_norms.data_ptr<c10::BFloat16>(), activation_codes.data_ptr<int8_t>(), \
-          weight_codes.data_ptr<int8_t>(), has_bias ? bias.data_ptr<T>() : nullptr, \
+          out.mutable_data_ptr<T>(), packed_activations.mutable_data_ptr<uint8_t>(), \
+          packed_weight_indices.mutable_data_ptr<uint8_t>(), token_norms.mutable_data_ptr<float>(), \
+          row_norms.mutable_data_ptr<c10::BFloat16>(), activation_codes.mutable_data_ptr<int8_t>(), \
+          weight_codes.mutable_data_ptr<int8_t>(), has_bias ? bias.mutable_data_ptr<T>() : nullptr, \
           out_features, in_features / 2, rows, activation_scale, weight_scale)
-      if (out.scalar_type() == torch::kBFloat16) {
+      if (out.scalar_type() == ScalarType::BFloat16) {
         if (group == 2) { ORBITQUANT_LAUNCH_REGISTER_GEMV(c10::BFloat16, 2); }
         else { ORBITQUANT_LAUNCH_REGISTER_GEMV(c10::BFloat16, 1); }
       } else {
@@ -2081,38 +2077,38 @@ void matmul_packed_w4a4_int8(
         else { ORBITQUANT_LAUNCH_REGISTER_GEMV(c10::Half, 1); }
       }
 #undef ORBITQUANT_LAUNCH_REGISTER_GEMV
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      STD_CUDA_KERNEL_LAUNCH_CHECK();
       return;
     }
     if (rows >= 2 && out_features >= 2048 && in_features >= 1024) {
       const dim3 paired_grid((out_features + 3) / 4, (rows + 1) / 2);
-      const auto paired_stream = at::cuda::getCurrentCUDAStream();
+      const auto paired_stream = orbitquant::cuda::current_stream();
 #define ORBITQUANT_LAUNCH_PAIRED_GEMV(T) \
       orbitquant_packed_w4a4_gemv_paired_rows<T><<<paired_grid, 128, 0, paired_stream>>>( \
-          out.data_ptr<T>(), packed_activations.data_ptr<uint8_t>(), \
-          packed_weight_indices.data_ptr<uint8_t>(), token_norms.data_ptr<float>(), \
-          row_norms.data_ptr<c10::BFloat16>(), activation_codes.data_ptr<int8_t>(), \
-          weight_codes.data_ptr<int8_t>(), has_bias ? bias.data_ptr<T>() : nullptr, \
+          out.mutable_data_ptr<T>(), packed_activations.mutable_data_ptr<uint8_t>(), \
+          packed_weight_indices.mutable_data_ptr<uint8_t>(), token_norms.mutable_data_ptr<float>(), \
+          row_norms.mutable_data_ptr<c10::BFloat16>(), activation_codes.mutable_data_ptr<int8_t>(), \
+          weight_codes.mutable_data_ptr<int8_t>(), has_bias ? bias.mutable_data_ptr<T>() : nullptr, \
           out_features, in_features / 2, rows, activation_scale, weight_scale)
-      if (out.scalar_type() == torch::kBFloat16) {
+      if (out.scalar_type() == ScalarType::BFloat16) {
         ORBITQUANT_LAUNCH_PAIRED_GEMV(c10::BFloat16);
       } else {
         ORBITQUANT_LAUNCH_PAIRED_GEMV(c10::Half);
       }
 #undef ORBITQUANT_LAUNCH_PAIRED_GEMV
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      STD_CUDA_KERNEL_LAUNCH_CHECK();
       return;
     }
     const dim3 gemv_grid((out_features + 3) / 4, rows);
-    const auto gemv_stream = at::cuda::getCurrentCUDAStream();
+    const auto gemv_stream = orbitquant::cuda::current_stream();
 #define ORBITQUANT_LAUNCH_DECODE_GEMV(KERNEL, T)                                      \
     KERNEL<T><<<gemv_grid, 128, 0, gemv_stream>>>(         \
-        out.data_ptr<T>(), packed_activations.data_ptr<uint8_t>(),             \
-        packed_weight_indices.data_ptr<uint8_t>(), token_norms.data_ptr<float>(), \
-        row_norms.data_ptr<c10::BFloat16>(), activation_codes.data_ptr<int8_t>(), \
-        weight_codes.data_ptr<int8_t>(), has_bias ? bias.data_ptr<T>() : nullptr, \
+        out.mutable_data_ptr<T>(), packed_activations.mutable_data_ptr<uint8_t>(),             \
+        packed_weight_indices.mutable_data_ptr<uint8_t>(), token_norms.mutable_data_ptr<float>(), \
+        row_norms.mutable_data_ptr<c10::BFloat16>(), activation_codes.mutable_data_ptr<int8_t>(), \
+        weight_codes.mutable_data_ptr<int8_t>(), has_bias ? bias.mutable_data_ptr<T>() : nullptr, \
         out_features, in_features / 2, activation_scale, weight_scale)
-    if (out.scalar_type() == torch::kBFloat16) {
+    if (out.scalar_type() == ScalarType::BFloat16) {
       if (in_features >= 1024) {
         ORBITQUANT_LAUNCH_DECODE_GEMV(orbitquant_packed_w4a4_gemv_byte_pairs, c10::BFloat16);
       } else {
@@ -2126,19 +2122,22 @@ void matmul_packed_w4a4_int8(
       }
     }
 #undef ORBITQUANT_LAUNCH_DECODE_GEMV
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    STD_CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
+  STD_TORCH_CHECK(
+      properties->major >= 8,
+      "packed W4A4 INT8 Tensor Core matmul of more than 8 rows requires compute capability 8.0+");
   const int warp_count = static_cast<int>((tile_m / 16) * (tile_n / 128));
   const dim3 block(warp_count * 32);
   const dim3 grid(
       (out_features + tile_n - 1) / tile_n,
       (rows + tile_m - 1) / tile_m);
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const cudaStream_t stream = orbitquant::cuda::current_stream();
   const int shared_bytes = static_cast<int>(
       tile_m * 80 + tile_n * 80 + warp_count * 16 * 16 * sizeof(int32_t) + 32 +
       (async_packed ? (tile_m + tile_n) * 32 : 0));
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       shared_bytes <= properties->sharedMemPerBlockOptin,
       "packed W4A4 INT8 tile requires ",
       shared_bytes,
@@ -2148,7 +2147,7 @@ void matmul_packed_w4a4_int8(
 #define ORBITQUANT_LAUNCH_PACKED_W4A4_INT8(                                      \
     STORAGE_TYPE, TILE_M, TILE_N, ASYNC_PACKED, K_MAJOR_WEIGHT)                  \
   if (shared_bytes > properties->sharedMemPerBlock) {                            \
-    C10_CUDA_CHECK(cudaFuncSetAttribute(                                         \
+    STD_CUDA_CHECK(cudaFuncSetAttribute(                                         \
         orbitquant_packed_w4a4_int8_mma_kernel<                                  \
             STORAGE_TYPE, TILE_M, TILE_N, ASYNC_PACKED, K_MAJOR_WEIGHT>,         \
         cudaFuncAttributeMaxDynamicSharedMemorySize,                             \
@@ -2158,13 +2157,13 @@ void matmul_packed_w4a4_int8(
       STORAGE_TYPE, TILE_M, TILE_N, ASYNC_PACKED, K_MAJOR_WEIGHT>                \
       <<<grid, block, shared_bytes, stream>>>(                                    \
       reinterpret_cast<STORAGE_TYPE *>(out.data_ptr()),                          \
-      packed_activations.data_ptr<uint8_t>(),                                    \
-      packed_weight_indices.data_ptr<uint8_t>(),                                 \
-      token_norms.data_ptr<float>(),                                             \
-      row_norms.data_ptr<c10::BFloat16>(),                                       \
-      activation_codes.data_ptr<int8_t>(),                                       \
-      weight_codes.data_ptr<int8_t>(),                                           \
-      has_bias ? bias.data_ptr<STORAGE_TYPE>() : nullptr,                         \
+      packed_activations.mutable_data_ptr<uint8_t>(),                                    \
+      packed_weight_indices.mutable_data_ptr<uint8_t>(),                                 \
+      token_norms.mutable_data_ptr<float>(),                                             \
+      row_norms.mutable_data_ptr<c10::BFloat16>(),                                       \
+      activation_codes.mutable_data_ptr<int8_t>(),                                       \
+      weight_codes.mutable_data_ptr<int8_t>(),                                           \
+      has_bias ? bias.mutable_data_ptr<STORAGE_TYPE>() : nullptr,                         \
       has_bias,                                                                  \
       static_cast<float>(activation_scale),                                      \
       static_cast<float>(weight_scale),                                          \
@@ -2189,7 +2188,7 @@ void matmul_packed_w4a4_int8(
   } else {                                                                       \
     ORBITQUANT_DISPATCH_PACKED_W4A4_TILE(STORAGE_TYPE, ASYNC_PACKED, false);     \
   }
-  if (out.scalar_type() == torch::kBFloat16) {
+  if (out.scalar_type() == ScalarType::BFloat16) {
     if (async_packed) {
       ORBITQUANT_DISPATCH_PACKED_W4A4_LAYOUT(c10::BFloat16, true);
     } else {
@@ -2205,72 +2204,72 @@ void matmul_packed_w4a4_int8(
 #undef ORBITQUANT_DISPATCH_PACKED_W4A4_LAYOUT
 #undef ORBITQUANT_DISPATCH_PACKED_W4A4_TILE
 #undef ORBITQUANT_LAUNCH_PACKED_W4A4_INT8
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void quantize_activations_packed_w4(
-    torch::Tensor &packed_out,
-    torch::Tensor &norms_out,
-    torch::Tensor const &x,
-    torch::Tensor const &permutation,
-    torch::Tensor const &signs,
-    torch::Tensor const &boundaries,
+    OrbitQuantTensor &packed_out,
+    OrbitQuantTensor &norms_out,
+    OrbitQuantTensor const &x,
+    OrbitQuantTensor const &permutation,
+    OrbitQuantTensor const &signs,
+    OrbitQuantTensor const &boundaries,
     double eps,
     double inv_sqrt_block,
     int64_t threads) {
-  TORCH_CHECK(packed_out.device().is_cuda(), "packed_out must be a CUDA tensor");
-  TORCH_CHECK(norms_out.device().is_cuda(), "norms_out must be a CUDA tensor");
-  TORCH_CHECK(x.device().is_cuda(), "x must be a CUDA tensor");
-  TORCH_CHECK(permutation.device().is_cuda(), "permutation must be a CUDA tensor");
-  TORCH_CHECK(signs.device().is_cuda(), "signs must be a CUDA tensor");
-  TORCH_CHECK(boundaries.device().is_cuda(), "boundaries must be a CUDA tensor");
-  TORCH_CHECK(packed_out.is_contiguous(), "packed_out must be contiguous");
-  TORCH_CHECK(norms_out.is_contiguous(), "norms_out must be contiguous");
-  TORCH_CHECK(x.is_contiguous(), "x must be contiguous");
-  TORCH_CHECK(permutation.is_contiguous(), "permutation must be contiguous");
-  TORCH_CHECK(signs.is_contiguous(), "signs must be contiguous");
-  TORCH_CHECK(boundaries.is_contiguous(), "boundaries must be contiguous");
-  TORCH_CHECK(
-      packed_out.scalar_type() == torch::kUInt8,
+  STD_TORCH_CHECK(packed_out.device().is_cuda(), "packed_out must be a CUDA tensor");
+  STD_TORCH_CHECK(norms_out.device().is_cuda(), "norms_out must be a CUDA tensor");
+  STD_TORCH_CHECK(x.device().is_cuda(), "x must be a CUDA tensor");
+  STD_TORCH_CHECK(permutation.device().is_cuda(), "permutation must be a CUDA tensor");
+  STD_TORCH_CHECK(signs.device().is_cuda(), "signs must be a CUDA tensor");
+  STD_TORCH_CHECK(boundaries.device().is_cuda(), "boundaries must be a CUDA tensor");
+  STD_TORCH_CHECK(packed_out.is_contiguous(), "packed_out must be contiguous");
+  STD_TORCH_CHECK(norms_out.is_contiguous(), "norms_out must be contiguous");
+  STD_TORCH_CHECK(x.is_contiguous(), "x must be contiguous");
+  STD_TORCH_CHECK(permutation.is_contiguous(), "permutation must be contiguous");
+  STD_TORCH_CHECK(signs.is_contiguous(), "signs must be contiguous");
+  STD_TORCH_CHECK(boundaries.is_contiguous(), "boundaries must be contiguous");
+  STD_TORCH_CHECK(
+      packed_out.scalar_type() == ScalarType::Byte,
       "packed_out must be uint8");
-  TORCH_CHECK(norms_out.scalar_type() == torch::kFloat, "norms_out must be float32");
-  TORCH_CHECK(
-      x.scalar_type() == torch::kBFloat16 || x.scalar_type() == torch::kHalf,
+  STD_TORCH_CHECK(norms_out.scalar_type() == ScalarType::Float, "norms_out must be float32");
+  STD_TORCH_CHECK(
+      x.scalar_type() == ScalarType::BFloat16 || x.scalar_type() == ScalarType::Half,
       "x must be bfloat16 or float16");
-  TORCH_CHECK(
-      permutation.scalar_type() == torch::kLong ||
-          permutation.scalar_type() == torch::kInt,
+  STD_TORCH_CHECK(
+      permutation.scalar_type() == ScalarType::Long ||
+          permutation.scalar_type() == ScalarType::Int,
       "permutation must be int32 or int64");
-  TORCH_CHECK(signs.scalar_type() == torch::kChar, "signs must be int8");
-  TORCH_CHECK(boundaries.scalar_type() == torch::kFloat, "boundaries must be float32");
-  TORCH_CHECK(x.dim() == 2, "x must be rank 2");
-  TORCH_CHECK(packed_out.dim() == 2, "packed_out must be rank 2");
-  TORCH_CHECK(norms_out.dim() == 1, "norms_out must be rank 1");
+  STD_TORCH_CHECK(signs.scalar_type() == ScalarType::Char, "signs must be int8");
+  STD_TORCH_CHECK(boundaries.scalar_type() == ScalarType::Float, "boundaries must be float32");
+  STD_TORCH_CHECK(x.dim() == 2, "x must be rank 2");
+  STD_TORCH_CHECK(packed_out.dim() == 2, "packed_out must be rank 2");
+  STD_TORCH_CHECK(norms_out.dim() == 1, "norms_out must be rank 1");
   const int64_t rows = x.size(0);
   const int64_t dim = x.size(1);
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       dim == 512 || dim == 1024 || dim == 2048 || dim == 4096 ||
           dim == 8192 || dim == 16384,
       "native packed W4 activation quantization supports dimensions "
       "512, 1024, 2048, 4096, 8192, and 16384");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       threads == 128 || threads == 256 || threads == 512,
       "native packed W4 activation quantization threads must be 128, 256, or 512");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       packed_out.size(0) == rows && packed_out.size(1) == dim / 2,
       "packed_out has an unexpected shape");
-  TORCH_CHECK(norms_out.numel() == rows, "norms_out must match rows");
-  TORCH_CHECK(permutation.numel() == dim, "permutation must match the input dimension");
-  TORCH_CHECK(signs.numel() == dim, "signs must match the input dimension");
-  TORCH_CHECK(boundaries.numel() == 15, "boundaries must contain 15 values");
+  STD_TORCH_CHECK(norms_out.numel() == rows, "norms_out must match rows");
+  STD_TORCH_CHECK(permutation.numel() == dim, "permutation must match the input dimension");
+  STD_TORCH_CHECK(signs.numel() == dim, "signs must match the input dimension");
+  STD_TORCH_CHECK(boundaries.numel() == 15, "boundaries must contain 15 values");
   if (rows == 0) {
     return;
   }
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(x));
-  const cudaDeviceProp *properties = at::cuda::getCurrentDeviceProperties();
+  const orbitquant::cuda::DeviceGuard device_guard(x);
+  const cudaDeviceProp *properties = orbitquant::cuda::current_device_properties();
   const int shared_bytes = static_cast<int>((dim + threads + 15) * sizeof(float));
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       shared_bytes <= properties->sharedMemPerBlockOptin,
       "native packed W4 activation quantization requires ",
       shared_bytes,
@@ -2278,11 +2277,11 @@ void quantize_activations_packed_w4(
       properties->sharedMemPerBlockOptin);
   const dim3 block(static_cast<unsigned int>(threads));
   const dim3 grid(static_cast<unsigned int>(rows));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const cudaStream_t stream = orbitquant::cuda::current_stream();
 
 #define ORBITQUANT_LAUNCH_RPBH_PACK_W4(STORAGE_TYPE, INDEX_TYPE, DIM_VALUE)     \
   if (shared_bytes > properties->sharedMemPerBlock) {                           \
-    C10_CUDA_CHECK(cudaFuncSetAttribute(                                        \
+    STD_CUDA_CHECK(cudaFuncSetAttribute(                                        \
         orbitquant_rpbh_quantize_pack_w4_kernel<STORAGE_TYPE, INDEX_TYPE,       \
                                                 DIM_VALUE>,                     \
         cudaFuncAttributeMaxDynamicSharedMemorySize,                            \
@@ -2290,12 +2289,12 @@ void quantize_activations_packed_w4(
   }                                                                             \
   orbitquant_rpbh_quantize_pack_w4_kernel<STORAGE_TYPE, INDEX_TYPE, DIM_VALUE>  \
       <<<grid, block, shared_bytes, stream>>>(                                   \
-          packed_out.data_ptr<uint8_t>(),                                       \
-          norms_out.data_ptr<float>(),                                          \
+          packed_out.mutable_data_ptr<uint8_t>(),                                       \
+          norms_out.mutable_data_ptr<float>(),                                          \
           reinterpret_cast<STORAGE_TYPE const *>(x.data_ptr()),                 \
-          permutation.data_ptr<INDEX_TYPE>(),                                   \
-          signs.data_ptr<int8_t>(),                                             \
-          boundaries.data_ptr<float>(),                                         \
+          permutation.mutable_data_ptr<INDEX_TYPE>(),                                   \
+          signs.mutable_data_ptr<int8_t>(),                                             \
+          boundaries.mutable_data_ptr<float>(),                                         \
           static_cast<float>(eps),                                              \
           static_cast<float>(inv_sqrt_block),                                   \
           rows)
@@ -2320,8 +2319,8 @@ void quantize_activations_packed_w4(
       ORBITQUANT_LAUNCH_RPBH_PACK_W4(STORAGE_TYPE, INDEX_TYPE, 16384);          \
       break;                                                                    \
   }
-  const bool int32_permutation = permutation.scalar_type() == torch::kInt;
-  if (x.scalar_type() == torch::kBFloat16) {
+  const bool int32_permutation = permutation.scalar_type() == ScalarType::Int;
+  if (x.scalar_type() == ScalarType::BFloat16) {
     if (int32_permutation) {
       ORBITQUANT_DISPATCH_RPBH_PACK_W4(c10::BFloat16, int32_t);
     } else {
@@ -2336,76 +2335,76 @@ void quantize_activations_packed_w4(
   }
 #undef ORBITQUANT_DISPATCH_RPBH_PACK_W4
 #undef ORBITQUANT_LAUNCH_RPBH_PACK_W4
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void quantize_activations_int8(
-    torch::Tensor &int8_out,
-    torch::Tensor &norms_out,
-    torch::Tensor const &x,
-    torch::Tensor const &permutation,
-    torch::Tensor const &signs,
-    torch::Tensor const &boundaries,
-    torch::Tensor const &codes,
+    OrbitQuantTensor &int8_out,
+    OrbitQuantTensor &norms_out,
+    OrbitQuantTensor const &x,
+    OrbitQuantTensor const &permutation,
+    OrbitQuantTensor const &signs,
+    OrbitQuantTensor const &boundaries,
+    OrbitQuantTensor const &codes,
     double eps,
     double inv_sqrt_block,
     int64_t threads) {
-  TORCH_CHECK(int8_out.device().is_cuda(), "int8_out must be a CUDA tensor");
-  TORCH_CHECK(norms_out.device().is_cuda(), "norms_out must be a CUDA tensor");
-  TORCH_CHECK(x.device().is_cuda(), "x must be a CUDA tensor");
-  TORCH_CHECK(permutation.device().is_cuda(), "permutation must be a CUDA tensor");
-  TORCH_CHECK(signs.device().is_cuda(), "signs must be a CUDA tensor");
-  TORCH_CHECK(boundaries.device().is_cuda(), "boundaries must be a CUDA tensor");
-  TORCH_CHECK(codes.device().is_cuda(), "codes must be a CUDA tensor");
-  TORCH_CHECK(int8_out.is_contiguous(), "int8_out must be contiguous");
-  TORCH_CHECK(norms_out.is_contiguous(), "norms_out must be contiguous");
-  TORCH_CHECK(x.is_contiguous(), "x must be contiguous");
-  TORCH_CHECK(permutation.is_contiguous(), "permutation must be contiguous");
-  TORCH_CHECK(signs.is_contiguous(), "signs must be contiguous");
-  TORCH_CHECK(boundaries.is_contiguous(), "boundaries must be contiguous");
-  TORCH_CHECK(codes.is_contiguous(), "codes must be contiguous");
-  TORCH_CHECK(int8_out.scalar_type() == torch::kChar, "int8_out must be int8");
-  TORCH_CHECK(norms_out.scalar_type() == torch::kFloat, "norms_out must be float32");
-  TORCH_CHECK(
-      x.scalar_type() == torch::kBFloat16 || x.scalar_type() == torch::kHalf,
+  STD_TORCH_CHECK(int8_out.device().is_cuda(), "int8_out must be a CUDA tensor");
+  STD_TORCH_CHECK(norms_out.device().is_cuda(), "norms_out must be a CUDA tensor");
+  STD_TORCH_CHECK(x.device().is_cuda(), "x must be a CUDA tensor");
+  STD_TORCH_CHECK(permutation.device().is_cuda(), "permutation must be a CUDA tensor");
+  STD_TORCH_CHECK(signs.device().is_cuda(), "signs must be a CUDA tensor");
+  STD_TORCH_CHECK(boundaries.device().is_cuda(), "boundaries must be a CUDA tensor");
+  STD_TORCH_CHECK(codes.device().is_cuda(), "codes must be a CUDA tensor");
+  STD_TORCH_CHECK(int8_out.is_contiguous(), "int8_out must be contiguous");
+  STD_TORCH_CHECK(norms_out.is_contiguous(), "norms_out must be contiguous");
+  STD_TORCH_CHECK(x.is_contiguous(), "x must be contiguous");
+  STD_TORCH_CHECK(permutation.is_contiguous(), "permutation must be contiguous");
+  STD_TORCH_CHECK(signs.is_contiguous(), "signs must be contiguous");
+  STD_TORCH_CHECK(boundaries.is_contiguous(), "boundaries must be contiguous");
+  STD_TORCH_CHECK(codes.is_contiguous(), "codes must be contiguous");
+  STD_TORCH_CHECK(int8_out.scalar_type() == ScalarType::Char, "int8_out must be int8");
+  STD_TORCH_CHECK(norms_out.scalar_type() == ScalarType::Float, "norms_out must be float32");
+  STD_TORCH_CHECK(
+      x.scalar_type() == ScalarType::BFloat16 || x.scalar_type() == ScalarType::Half,
       "x must be bfloat16 or float16");
-  TORCH_CHECK(
-      permutation.scalar_type() == torch::kLong ||
-          permutation.scalar_type() == torch::kInt,
+  STD_TORCH_CHECK(
+      permutation.scalar_type() == ScalarType::Long ||
+          permutation.scalar_type() == ScalarType::Int,
       "permutation must be int32 or int64");
-  TORCH_CHECK(signs.scalar_type() == torch::kChar, "signs must be int8");
-  TORCH_CHECK(boundaries.scalar_type() == torch::kFloat, "boundaries must be float32");
-  TORCH_CHECK(codes.scalar_type() == torch::kChar, "codes must be int8");
-  TORCH_CHECK(x.dim() == 2, "x must be rank 2");
-  TORCH_CHECK(int8_out.dim() == 2, "int8_out must be rank 2");
-  TORCH_CHECK(norms_out.dim() == 1, "norms_out must be rank 1");
+  STD_TORCH_CHECK(signs.scalar_type() == ScalarType::Char, "signs must be int8");
+  STD_TORCH_CHECK(boundaries.scalar_type() == ScalarType::Float, "boundaries must be float32");
+  STD_TORCH_CHECK(codes.scalar_type() == ScalarType::Char, "codes must be int8");
+  STD_TORCH_CHECK(x.dim() == 2, "x must be rank 2");
+  STD_TORCH_CHECK(int8_out.dim() == 2, "int8_out must be rank 2");
+  STD_TORCH_CHECK(norms_out.dim() == 1, "norms_out must be rank 1");
   const int64_t rows = x.size(0);
   const int64_t dim = x.size(1);
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       dim == 512 || dim == 1024 || dim == 2048 || dim == 4096 ||
           dim == 8192 || dim == 12288 || dim == 16384,
       "native INT8 activation quantization supports dimensions "
       "512, 1024, 2048, 4096, 8192, 12288, and 16384");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       threads == 128 || threads == 256 || threads == 512,
       "native INT8 activation quantization threads must be 128, 256, or 512");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       int8_out.size(0) == rows && int8_out.size(1) == dim,
       "int8_out has an unexpected shape");
-  TORCH_CHECK(norms_out.numel() == rows, "norms_out must match rows");
-  TORCH_CHECK(permutation.numel() == dim, "permutation must match the input dimension");
-  TORCH_CHECK(signs.numel() == dim, "signs must match the input dimension");
-  TORCH_CHECK(boundaries.numel() == 15, "boundaries must contain 15 values");
-  TORCH_CHECK(codes.numel() == 16, "codes must contain 16 values");
+  STD_TORCH_CHECK(norms_out.numel() == rows, "norms_out must match rows");
+  STD_TORCH_CHECK(permutation.numel() == dim, "permutation must match the input dimension");
+  STD_TORCH_CHECK(signs.numel() == dim, "signs must match the input dimension");
+  STD_TORCH_CHECK(boundaries.numel() == 15, "boundaries must contain 15 values");
+  STD_TORCH_CHECK(codes.numel() == 16, "codes must contain 16 values");
   if (rows == 0) {
     return;
   }
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(x));
-  const cudaDeviceProp *properties = at::cuda::getCurrentDeviceProperties();
+  const orbitquant::cuda::DeviceGuard device_guard(x);
+  const cudaDeviceProp *properties = orbitquant::cuda::current_device_properties();
   const int shared_bytes =
       static_cast<int>((dim + threads + 15) * sizeof(float) + 16);
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       shared_bytes <= properties->sharedMemPerBlockOptin,
       "native INT8 activation quantization requires ",
       shared_bytes,
@@ -2413,12 +2412,12 @@ void quantize_activations_int8(
       properties->sharedMemPerBlockOptin);
   const dim3 block(static_cast<unsigned int>(threads));
   const dim3 grid(static_cast<unsigned int>(rows));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const cudaStream_t stream = orbitquant::cuda::current_stream();
 
 #define ORBITQUANT_LAUNCH_RPBH_INT8(                                           \
     STORAGE_TYPE, INDEX_TYPE, DIM_VALUE, ORBIT_BLOCK_VALUE)                    \
   if (shared_bytes > properties->sharedMemPerBlock) {                           \
-    C10_CUDA_CHECK(cudaFuncSetAttribute(                                        \
+    STD_CUDA_CHECK(cudaFuncSetAttribute(                                        \
         orbitquant_rpbh_quantize_int8_kernel<                                   \
             STORAGE_TYPE, INDEX_TYPE, DIM_VALUE, ORBIT_BLOCK_VALUE>,            \
         cudaFuncAttributeMaxDynamicSharedMemorySize,                            \
@@ -2427,13 +2426,13 @@ void quantize_activations_int8(
   orbitquant_rpbh_quantize_int8_kernel<                                         \
       STORAGE_TYPE, INDEX_TYPE, DIM_VALUE, ORBIT_BLOCK_VALUE>                   \
       <<<grid, block, shared_bytes, stream>>>(                                   \
-          int8_out.data_ptr<int8_t>(),                                          \
-          norms_out.data_ptr<float>(),                                          \
+          int8_out.mutable_data_ptr<int8_t>(),                                          \
+          norms_out.mutable_data_ptr<float>(),                                          \
           reinterpret_cast<STORAGE_TYPE const *>(x.data_ptr()),                 \
-          permutation.data_ptr<INDEX_TYPE>(),                                   \
-          signs.data_ptr<int8_t>(),                                             \
-          boundaries.data_ptr<float>(),                                         \
-          codes.data_ptr<int8_t>(),                                             \
+          permutation.mutable_data_ptr<INDEX_TYPE>(),                                   \
+          signs.mutable_data_ptr<int8_t>(),                                             \
+          boundaries.mutable_data_ptr<float>(),                                         \
+          codes.mutable_data_ptr<int8_t>(),                                             \
           static_cast<float>(eps),                                              \
           static_cast<float>(inv_sqrt_block),                                   \
           rows)
@@ -2461,8 +2460,8 @@ void quantize_activations_int8(
       ORBITQUANT_LAUNCH_RPBH_INT8(STORAGE_TYPE, INDEX_TYPE, 16384, 16384);      \
       break;                                                                    \
   }
-  const bool int32_permutation = permutation.scalar_type() == torch::kInt;
-  if (x.scalar_type() == torch::kBFloat16) {
+  const bool int32_permutation = permutation.scalar_type() == ScalarType::Int;
+  if (x.scalar_type() == ScalarType::BFloat16) {
     if (int32_permutation) {
       ORBITQUANT_DISPATCH_RPBH_INT8(c10::BFloat16, int32_t);
     } else {
@@ -2477,7 +2476,7 @@ void quantize_activations_int8(
   }
 #undef ORBITQUANT_DISPATCH_RPBH_INT8
 #undef ORBITQUANT_LAUNCH_RPBH_INT8
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 // ---------------------------------------------------------------------------
@@ -2548,58 +2547,58 @@ __global__ void __launch_bounds__(128) orbitquant_int8_rows_gemv_kernel(
 
 }  // namespace
 
-void quantize_rows_int8(torch::Tensor &out, torch::Tensor &scales, torch::Tensor const &x) {
-  TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.scalar_type() == torch::kBFloat16 && x.dim() == 2,
+void quantize_rows_int8(OrbitQuantTensor &out, OrbitQuantTensor &scales, OrbitQuantTensor const &x) {
+  STD_TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.scalar_type() == ScalarType::BFloat16 && x.dim() == 2,
               "quantize_rows_int8 expects contiguous CUDA BF16 [rows, K]");
   const int64_t rows = x.size(0), k = x.size(1);
-  TORCH_CHECK(k > 0 && k % 4 == 0, "K must be a positive multiple of 4");
-  TORCH_CHECK(out.device() == x.device() && out.is_contiguous() && out.scalar_type() == torch::kChar &&
-                  out.sizes() == x.sizes(), "invalid INT8 output");
-  TORCH_CHECK(scales.device() == x.device() && scales.is_contiguous() && scales.scalar_type() == torch::kFloat &&
+  STD_TORCH_CHECK(k > 0 && k % 4 == 0, "K must be a positive multiple of 4");
+  STD_TORCH_CHECK(out.device() == x.device() && out.is_contiguous() && out.scalar_type() == ScalarType::Char &&
+                  out.dim() == x.dim() && out.size(0) == x.size(0) && out.size(-1) == x.size(-1), "invalid INT8 output");
+  STD_TORCH_CHECK(scales.device() == x.device() && scales.is_contiguous() && scales.scalar_type() == ScalarType::Float &&
                   scales.numel() == rows, "invalid scales");
-  const at::cuda::OptionalCUDAGuard guard(device_of(x));
+  const orbitquant::cuda::DeviceGuard guard(x);
   if (!rows) return;
-  orbitquant_quantize_rows_int8_kernel<<<rows, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-      out.data_ptr<int8_t>(), scales.data_ptr<float>(), x.data_ptr<c10::BFloat16>(), k);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  orbitquant_quantize_rows_int8_kernel<<<rows, 256, 0, orbitquant::cuda::current_stream()>>>(
+      out.mutable_data_ptr<int8_t>(), scales.mutable_data_ptr<float>(), x.mutable_data_ptr<c10::BFloat16>(), k);
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void matmul_int8_rows(torch::Tensor &out, torch::Tensor const &x, torch::Tensor const &x_scales,
-                      torch::Tensor const &w, torch::Tensor const &w_scales, torch::Tensor const &bias,
+void matmul_int8_rows(OrbitQuantTensor &out, OrbitQuantTensor const &x, OrbitQuantTensor const &x_scales,
+                      OrbitQuantTensor const &w, OrbitQuantTensor const &w_scales, OrbitQuantTensor const &bias,
                       bool has_bias) {
-  TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.scalar_type() == torch::kChar && x.dim() == 2,
+  STD_TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.scalar_type() == ScalarType::Char && x.dim() == 2,
               "matmul_int8_rows expects contiguous CUDA INT8 activations [rows, K]");
   const int rows = x.size(0), k = x.size(1);
-  TORCH_CHECK(rows >= 1 && rows <= 8, "matmul_int8_rows serves 1..8 rows; use INT8 GEMM for larger batches");
-  TORCH_CHECK(k > 0 && k % 4 == 0, "K must be a positive multiple of 4");
-  TORCH_CHECK(w.device() == x.device() && w.is_contiguous() && w.scalar_type() == torch::kChar && w.dim() == 2 &&
+  STD_TORCH_CHECK(rows >= 1 && rows <= 8, "matmul_int8_rows serves 1..8 rows; use INT8 GEMM for larger batches");
+  STD_TORCH_CHECK(k > 0 && k % 4 == 0, "K must be a positive multiple of 4");
+  STD_TORCH_CHECK(w.device() == x.device() && w.is_contiguous() && w.scalar_type() == ScalarType::Char && w.dim() == 2 &&
                   w.size(1) == k, "weights must be contiguous INT8 [N, K]");
   const int n = w.size(0);
-  TORCH_CHECK(n >= 1, "N must be positive");
-  TORCH_CHECK(w_scales.device() == x.device() && w_scales.is_contiguous() && w_scales.scalar_type() == torch::kFloat &&
+  STD_TORCH_CHECK(n >= 1, "N must be positive");
+  STD_TORCH_CHECK(w_scales.device() == x.device() && w_scales.is_contiguous() && w_scales.scalar_type() == ScalarType::Float &&
                   w_scales.numel() == n, "invalid weight scales");
-  TORCH_CHECK(x_scales.device() == x.device() && x_scales.is_contiguous() && x_scales.scalar_type() == torch::kFloat &&
+  STD_TORCH_CHECK(x_scales.device() == x.device() && x_scales.is_contiguous() && x_scales.scalar_type() == ScalarType::Float &&
                   x_scales.numel() == rows, "invalid activation scales");
-  TORCH_CHECK(out.device() == x.device() && out.is_contiguous() && out.dim() == 2 && out.size(0) == rows &&
-                  out.size(1) == n && (out.scalar_type() == torch::kBFloat16 || out.scalar_type() == torch::kHalf),
+  STD_TORCH_CHECK(out.device() == x.device() && out.is_contiguous() && out.dim() == 2 && out.size(0) == rows &&
+                  out.size(1) == n && (out.scalar_type() == ScalarType::BFloat16 || out.scalar_type() == ScalarType::Half),
               "invalid output");
-  TORCH_CHECK((reinterpret_cast<uintptr_t>(w.data_ptr()) & 3) == 0 && (reinterpret_cast<uintptr_t>(x.data_ptr()) & 3) == 0,
+  STD_TORCH_CHECK((reinterpret_cast<uintptr_t>(w.data_ptr()) & 3) == 0 && (reinterpret_cast<uintptr_t>(x.data_ptr()) & 3) == 0,
               "INT8 tensors must be 4-byte aligned");
   if (has_bias)
-    TORCH_CHECK(bias.device() == x.device() && bias.is_contiguous() && bias.scalar_type() == out.scalar_type() &&
+    STD_TORCH_CHECK(bias.device() == x.device() && bias.is_contiguous() && bias.scalar_type() == out.scalar_type() &&
                     bias.numel() == n, "invalid bias");
-  const at::cuda::OptionalCUDAGuard guard(device_of(x));
-  const auto stream = at::cuda::getCurrentCUDAStream();
+  const orbitquant::cuda::DeviceGuard guard(x);
+  const auto stream = orbitquant::cuda::current_stream();
   const dim3 grid((n + 3) / 4, rows == 1 ? 1 : (rows + 1) / 2);
 #define ORBITQUANT_LAUNCH_INT8_ROWS(T, R)                                                                   \
   orbitquant_int8_rows_gemv_kernel<T, R><<<grid, 128, 0, stream>>>(                                        \
-      out.data_ptr<T>(), x.data_ptr<int8_t>(), x_scales.data_ptr<float>(), w.data_ptr<int8_t>(),          \
-      w_scales.data_ptr<float>(), has_bias ? bias.data_ptr<T>() : nullptr, n, k, rows)
-  if (out.scalar_type() == torch::kBFloat16) {
+      out.mutable_data_ptr<T>(), x.mutable_data_ptr<int8_t>(), x_scales.mutable_data_ptr<float>(), w.mutable_data_ptr<int8_t>(),          \
+      w_scales.mutable_data_ptr<float>(), has_bias ? bias.mutable_data_ptr<T>() : nullptr, n, k, rows)
+  if (out.scalar_type() == ScalarType::BFloat16) {
     if (rows == 1) { ORBITQUANT_LAUNCH_INT8_ROWS(c10::BFloat16, 1); } else { ORBITQUANT_LAUNCH_INT8_ROWS(c10::BFloat16, 2); }
   } else {
     if (rows == 1) { ORBITQUANT_LAUNCH_INT8_ROWS(c10::Half, 1); } else { ORBITQUANT_LAUNCH_INT8_ROWS(c10::Half, 2); }
   }
 #undef ORBITQUANT_LAUNCH_INT8_ROWS
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }

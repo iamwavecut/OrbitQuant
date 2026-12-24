@@ -5,6 +5,12 @@ on:
     branches: ["main"]
   pull_request:
 
+concurrency:
+  # A new push to a pull request replaces the run of the previous one. Every commit of main gets a
+  # run of its own: publishing needs it.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   cpu-tests:
     name: CPU tests
@@ -27,13 +33,29 @@ jobs:
       - name: Lint
         run: uv run ruff check .
 
+      - name: Compile the native CPU library
+        run: |
+          # The tests look for the library only where this variable points. Without it, STQ
+          # weights go through the slow reference search.
+          export ORBITQUANT_KERNELS_CACHE="$RUNNER_TEMP/kernels"
+          echo "ORBITQUANT_KERNELS_CACHE=$ORBITQUANT_KERNELS_CACHE" >> "$GITHUB_ENV"
+          uv run orbitquant kernels-install --cpu-only
+
       - name: HF integration tests
         shell: bash
         run: |
           scripts/run_hf_compat_checks.sh --mode current
 
       - name: Test
-        run: uv run pytest
+        run: uv run pytest -n 4 --durations=15
+        env:
+          OMP_NUM_THREADS: "1"
+
+      - name: STQ C++ library
+        run: |
+          cmake -S native-kernels/orbitquant-packed-matmul/orbitquant_stq -B "$RUNNER_TEMP/stq"
+          cmake --build "$RUNNER_TEMP/stq" --parallel
+          ctest --test-dir "$RUNNER_TEMP/stq" --output-on-failure
 
       - name: Build package
         run: uv run --with build python -m build
@@ -51,277 +73,6 @@ jobs:
           "$tmpdir/.venv/bin/python" -c "import orbitquant; print(orbitquant.__version__)"
           orbitquant --version
 
-  windows-native-cpu:
-    name: Windows native CPU
-    runs-on: windows-2025
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v8.3.0
-
-      - name: Install Python dependencies
-        shell: pwsh
-        run: |
-          uv sync --extra dev
-          uv pip install --python .venv\Scripts\python.exe cmake==4.4.2 ninja setuptools wheel
-
-      - name: Restore pinned kernel-builder
-        id: kernel-builder-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ runner.temp }}\kernel-builder
-          key: kernel-builder-windows-d43de01d0b43285d8e5061ca4380c2bd1c40ae3b
-
-      - name: Install pinned kernel-builder
-        if: steps.kernel-builder-cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: |
-          cargo install `
-            --git https://github.com/huggingface/kernels `
-            --rev d43de01d0b43285d8e5061ca4380c2bd1c40ae3b `
-            --locked `
-            --debug `
-            --root "$env:RUNNER_TEMP\kernel-builder" `
-            hf-kernel-builder
-
-      - name: Save pinned kernel-builder
-        if: steps.kernel-builder-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ runner.temp }}\kernel-builder
-          key: kernel-builder-windows-d43de01d0b43285d8e5061ca4380c2bd1c40ae3b
-
-      - name: Generate native build project
-        shell: pwsh
-        run: |
-          $kernelRoot = "native-kernels\orbitquant-packed-matmul"
-          $builder = "$env:RUNNER_TEMP\kernel-builder\bin\kernel-builder.exe"
-          & $builder check-config $kernelRoot
-          & $builder create-pyproject --unique-id windows_ci -f $kernelRoot
-          & .venv\Scripts\python.exe `
-            "$kernelRoot\scripts\prepare_wheel_project.py" `
-            $kernelRoot `
-            --version 0.1.0
-
-      - name: Build ABI3 CPU wheel with MSVC
-        shell: pwsh
-        working-directory: native-kernels/orbitquant-packed-matmul
-        run: |
-          Get-CimInstance Win32_Processor | `
-            Select-Object Name, NumberOfCores, NumberOfLogicalProcessors | `
-            Format-List
-          $venvScripts = "$env:GITHUB_WORKSPACE\.venv\Scripts"
-          $env:PATH = "$venvScripts;$env:PATH"
-          $cmakeVersion = & "$venvScripts\cmake.exe" --version | `
-            Select-Object -First 1
-          Write-Host $cmakeVersion
-          if ($cmakeVersion -ne "cmake version 4.4.2") {
-            throw "expected CMake 4.4.2 from the project environment, got: $cmakeVersion"
-          }
-          $vswhere = `
-            "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsRoot = & $vswhere `
-            -latest `
-            -products * `
-            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
-            -property installationPath
-          if (-not $vsRoot) {
-            throw "MSVC x86_64 tools were not found"
-          }
-          $vsDevCmd = Join-Path $vsRoot "Common7\Tools\VsDevCmd.bat"
-          $envDump = cmd.exe /d /s /c `
-            "call `"$vsDevCmd`" -arch=x64 -host_arch=x64 >nul && set"
-          if ($LASTEXITCODE -ne 0) {
-            throw "failed to initialize the MSVC x86_64 environment"
-          }
-          foreach ($line in $envDump) {
-            $parts = $line -split "=", 2
-            if ($parts.Length -eq 2) {
-              Set-Item -Path "Env:$($parts[0])" -Value $parts[1]
-            }
-          }
-          $python = "$env:GITHUB_WORKSPACE\.venv\Scripts\python.exe"
-          cl.exe 2>&1 | Select-Object -First 3
-          $nmake = Get-Command nmake.exe -ErrorAction Stop
-          Write-Host "Using NMake: $($nmake.Source)"
-          $env:CMAKE_GENERATOR = "NMake Makefiles"
-          $env:CMAKE_ARGS = "-DGPU_LANG=CPU"
-          $env:ORBITQUANT_CMAKE_MAKE_PROGRAM = $nmake.Source
-          $env:ORBITQUANT_BUILD_TEMP = "$env:RUNNER_TEMP\orbitquant-native-build"
-          $env:MAX_JOBS = "2"
-          & $python setup.py build_ext bdist_wheel --py-limited-api=cp39
-
-      - name: Verify wheel tag and metadata
-        shell: pwsh
-        working-directory: native-kernels/orbitquant-packed-matmul
-        run: |
-          $wheel = Get-ChildItem dist\*.whl | Select-Object -First 1
-          if ($null -eq $wheel) {
-            throw "native CPU wheel was not produced"
-          }
-          if ($wheel.Name -notmatch "-cp39-abi3-win_amd64\.whl$") {
-            throw "unexpected native CPU wheel tag: $($wheel.Name)"
-          }
-          $python = "$env:GITHUB_WORKSPACE\.venv\Scripts\python.exe"
-          & $python -c "import pathlib, zipfile; p=next(pathlib.Path('dist').glob('*.whl')); z=zipfile.ZipFile(p); m=z.read(next(n for n in z.namelist() if n.endswith('.dist-info/METADATA'))).decode(); assert 'Requires-Dist: torch>=2.11' in m; print(p.name); print(m)"
-
-      - name: Smoke install and native package tests
-        shell: pwsh
-        run: |
-          $smoke = "$env:RUNNER_TEMP\orbitquant-native-smoke"
-          uv venv $smoke --python 3.12
-          $python = "$smoke\Scripts\python.exe"
-          uv pip install --python $python torch==2.12.1 pytest
-          $wheel = Get-ChildItem `
-            native-kernels\orbitquant-packed-matmul\dist\*.whl | `
-            Select-Object -First 1
-          uv pip install --python $python $wheel.FullName --no-deps
-          & $python -m pytest `
-            native-kernels\orbitquant-packed-matmul\tests\test_packed_matmul.py `
-            -m kernels_ci `
-            -ra
-
-      - name: OrbitQuant native integration tests
-        shell: pwsh
-        run: |
-          $python = ".venv\Scripts\python.exe"
-          $wheel = Get-ChildItem `
-            native-kernels\orbitquant-packed-matmul\dist\*.whl | `
-            Select-Object -First 1
-          uv pip install --python $python $wheel.FullName --no-deps
-          & $python -m pytest `
-            tests\test_native_packed_matmul.py `
-            tests\test_adaln_rtn.py `
-            tests\test_paper_reference_oracle.py `
-            -ra
-
-      - name: Upload Windows native CPU wheel
-        uses: actions/upload-artifact@v7
-        with:
-          name: orbitquant-packed-matmul-windows-cpu
-          path: native-kernels/orbitquant-packed-matmul/dist/*.whl
-
-  manylinux-native-cpu:
-    name: manylinux x86_64 native CPU
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v8.3.0
-
-      - name: Install test dependencies
-        run: uv sync --extra dev
-
-      - name: Restore pinned kernel-builder
-        id: manylinux-kernel-builder-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ runner.temp }}/kernel-builder
-          key: kernel-builder-linux-d43de01d0b43285d8e5061ca4380c2bd1c40ae3b
-
-      - name: Install pinned kernel-builder
-        if: steps.manylinux-kernel-builder-cache.outputs.cache-hit != 'true'
-        run: |
-          cargo install \
-            --git https://github.com/huggingface/kernels \
-            --rev d43de01d0b43285d8e5061ca4380c2bd1c40ae3b \
-            --locked \
-            --debug \
-            --root "$RUNNER_TEMP/kernel-builder" \
-            hf-kernel-builder
-
-      - name: Save pinned kernel-builder
-        if: steps.manylinux-kernel-builder-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ runner.temp }}/kernel-builder
-          key: kernel-builder-linux-d43de01d0b43285d8e5061ca4380c2bd1c40ae3b
-
-      - name: Generate native build project
-        shell: bash
-        run: |
-          kernel_root="native-kernels/orbitquant-packed-matmul"
-          builder="$RUNNER_TEMP/kernel-builder/bin/kernel-builder"
-          "$builder" check-config "$kernel_root"
-          "$builder" create-pyproject --unique-id manylinux_ci -f "$kernel_root"
-          uv run python \
-            "$kernel_root/scripts/prepare_wheel_project.py" \
-            "$kernel_root" \
-            --version 0.1.0
-
-      - name: Build manylinux 2.28 ABI3 wheel
-        env:
-          CIBW_ARCHS_LINUX: x86_64
-          CIBW_BUILD: cp312-manylinux_x86_64
-          CIBW_ENVIRONMENT_LINUX: >-
-            CMAKE_ARGS=-DGPU_LANG=CPU
-            MAX_JOBS=2
-            ORBITQUANT_BUILD_TEMP=/tmp/oq-native-build
-            PIP_INDEX_URL=https://download.pytorch.org/whl/cpu
-            PIP_EXTRA_INDEX_URL=https://pypi.org/simple
-          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
-          CIBW_REPAIR_WHEEL_COMMAND_LINUX: >-
-            auditwheel repair
-            --exclude libc10.so
-            --exclude libtorch_cpu.so
-            --exclude libtorch.so
-            -w {dest_dir} {wheel}
-          CIBW_TEST_COMMAND: >-
-            python -m pytest {package}/tests/test_packed_matmul.py
-            -m kernels_ci -ra
-          CIBW_TEST_REQUIRES: numpy pytest torch==2.12.1
-        run: |
-          uv run --with cibuildwheel==4.1.0 \
-            python -m cibuildwheel \
-            native-kernels/orbitquant-packed-matmul \
-            --output-dir wheelhouse
-
-      - name: Verify wheel tag, metadata, and size
-        shell: bash
-        run: |
-          wheel=$(find wheelhouse -maxdepth 1 -name '*.whl' -print -quit)
-          test -n "$wheel"
-          case "$(basename "$wheel")" in
-            *-cp39-abi3-*manylinux_2_28_x86_64.whl) ;;
-            *) echo "unexpected native CPU wheel: $wheel" >&2; exit 1 ;;
-          esac
-          test "$(stat -c %s "$wheel")" -lt 1048576
-          uv run python -c "import pathlib, zipfile; p=next(pathlib.Path('wheelhouse').glob('*.whl')); z=zipfile.ZipFile(p); names=z.namelist(); m=z.read(next(n for n in names if n.endswith('.dist-info/METADATA'))).decode(); assert 'Requires-Dist: torch>=2.11' in m; assert any(n.endswith('/_ops.py') for n in names); assert not any('/libtorch' in n or '/libc10' in n for n in names); print(p.name); print(m)"
-
-      - name: Clean-install integration tests
-        shell: bash
-        run: |
-          smoke="$RUNNER_TEMP/orbitquant-manylinux-smoke"
-          uv venv "$smoke" --python 3.12
-          python="$smoke/bin/python"
-          uv pip install \
-            --python "$python" \
-            --index https://download.pytorch.org/whl/cpu \
-            --index-strategy unsafe-best-match \
-            . torch==2.12.1 pytest
-          uv pip install --python "$python" wheelhouse/*.whl --no-deps
-          "$python" -m pytest \
-            tests/test_native_packed_matmul.py \
-            tests/test_adaln_rtn.py \
-            tests/test_paper_reference_oracle.py \
-            -ra
-
-      - name: Upload manylinux native CPU wheel
-        uses: actions/upload-artifact@v7
-        with:
-          name: orbitquant-packed-matmul-manylinux-cpu
-          path: wheelhouse/*.whl
+  wheels:
+    name: Wheels
+    uses: ./.github/workflows/wheels.yml

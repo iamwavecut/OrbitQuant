@@ -137,11 +137,9 @@ def test_reference_runtime_matches_independent_algorithm_1_oracle(
     runtime_mode: str,
 ):
     if runtime_mode == "native_packed_matmul":
-        try:
-            import orbitquant_packed_matmul
-        except Exception:
-            pytest.skip("native packed matmul kernel package is not importable")
-        if not orbitquant_packed_matmul.supports_device("cpu"):
+        from orbitquant.kernels import native_ops
+
+        if not native_ops.supports_device("cpu"):
             pytest.skip("the importable native packed matmul variant has no CPU backend")
 
     torch.manual_seed(202)

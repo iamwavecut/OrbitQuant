@@ -67,6 +67,7 @@ def _validate_config_manifest(config: OrbitQuantConfig, manifest: OrbitQuantMani
         "adaln_group_size": config.adaln_group_size,
         "rotation_rounds": config.rotation_rounds,
         "activation_quantizer": config.activation_quantizer,
+        "weight_quantizer": config.weight_quantizer,
     }
     mismatches = [
         mismatch
@@ -148,7 +149,8 @@ def _validate_codebook_tensors(
         grouped.setdefault((dim, bits), {})[field] = tensor
     if unexpected:
         raise RuntimeError(f"artifact codebook tensor mismatch: unexpected={unexpected}")
-    if not grouped:
+    # STQ weight codebooks are constants of the format, not tensors of the artifact.
+    if not grouped and config.weight_quantizer != "stq":
         raise RuntimeError("artifact codebook tensor mismatch: no codebooks found")
 
     allowed_bits = {config.weight_bits, config.activation_bits}
@@ -358,7 +360,7 @@ def validate_orbitquant_artifact(
             load_file(artifact_path / "orbitquant_rotations.safetensors"),
             config=config,
         )
-        if not rotation_dims.issubset(codebook_dims):
+        if config.weight_quantizer != "stq" and not rotation_dims.issubset(codebook_dims):
             raise RuntimeError(
                 "artifact basis tensor mismatch: rotations without matching codebooks "
                 f"{sorted(rotation_dims - codebook_dims)}"

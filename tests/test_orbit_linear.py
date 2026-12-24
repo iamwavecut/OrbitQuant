@@ -652,8 +652,12 @@ def test_orbit_linear_auto_fused_cuda_prefers_native_then_triton(monkeypatch):
         config=OrbitQuantConfig(weight_bits=4, activation_bits=4, rotation_seed=11, block_size=8),
         module_name="block.ff.linear",
     )
-    fake_cuda_input = SimpleNamespace(device=torch.device("cuda"))
+    fake_cuda_input = SimpleNamespace(
+        device=torch.device("cuda"), shape=(9, 16), numel=lambda: 9 * 16
+    )
 
+    capability = [(8, 0)]
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability[0])
     monkeypatch.setattr(layers_module, "_native_packed_matmul_load_error", lambda: None)
     monkeypatch.setattr(
         layers_module,
@@ -661,6 +665,19 @@ def test_orbit_linear_auto_fused_cuda_prefers_native_then_triton(monkeypatch):
         lambda: (_ for _ in ()).throw(AssertionError("native should be preferred")),
     )
 
+    assert quantized._resolve_auto_fused_runtime(fake_cuda_input) == "native_packed_matmul"
+    # The packed products of many rows need the tensor cores of compute capability 8.0. Only
+    # Triton decodes the weight of an older GPU without the host.
+    capability[0] = (7, 5)
+    triton_error = [None]
+    monkeypatch.setattr(
+        layers_module, "_triton_packed_matmul_import_error", lambda: triton_error[0]
+    )
+    assert quantized._resolve_auto_fused_runtime(fake_cuda_input) == "dequant_transient"
+    triton_error[0] = ImportError("no Triton")
+    assert quantized._resolve_auto_fused_runtime(fake_cuda_input) == "native_packed_matmul"
+    triton_error[0] = None
+    fake_cuda_input.shape, fake_cuda_input.numel = (8, 16), lambda: 8 * 16
     assert quantized._resolve_auto_fused_runtime(fake_cuda_input) == "native_packed_matmul"
 
     native_error = RuntimeError("native kernel package missing")
@@ -687,7 +704,7 @@ def test_packed_matmul_native_probe_error_is_cached(monkeypatch):
     calls = {"native": 0}
     native_error = RuntimeError("native package unavailable")
 
-    def fail_native_load():
+    def fail_native_load(device_type):
         calls["native"] += 1
         raise native_error
 
@@ -994,11 +1011,9 @@ def test_orbit_linear_derived_constant_updates_preserve_buffer_identity():
 def test_orbit_linear_native_packed_matmul_mps_matches_dequant_bf16(monkeypatch):
     if not torch.backends.mps.is_available():
         pytest.skip("MPS backend is not available")
-    try:
-        import orbitquant_packed_matmul
-    except Exception:
-        pytest.skip("native packed matmul kernel package is not importable")
-    if not orbitquant_packed_matmul.supports_device("mps"):
+    from orbitquant.kernels import native_ops
+
+    if not native_ops.supports_device("mps"):
         pytest.skip("the importable native packed matmul variant has no MPS backend")
 
     import orbitquant.kernels.native_packed_matmul as native_module
@@ -1022,7 +1037,7 @@ def test_orbit_linear_native_packed_matmul_mps_matches_dequant_bf16(monkeypatch)
     ).to("mps")
     packed = copy.deepcopy(reference).to("mps")
     packed.runtime_mode = "native_packed_matmul"
-    monkeypatch.setattr(native_module, "_NATIVE_KERNEL", None)
+    monkeypatch.setattr(native_module, "_KERNELS", {})
 
     expected = reference(x)
     actual = packed(x)
@@ -1036,18 +1051,16 @@ def test_orbit_linear_native_packed_matmul_mps_matches_dequant_bf16(monkeypatch)
 def test_orbit_linear_auto_fused_native_packed_matmul_matches_reference_without_dequant(
     monkeypatch,
 ):
-    try:
-        import orbitquant_packed_matmul
-    except Exception:
-        pytest.skip("native packed matmul kernel package is not importable")
+    from orbitquant.kernels import native_ops
 
-    if torch.cuda.is_available() and orbitquant_packed_matmul.supports_device("cuda"):
+
+    if torch.cuda.is_available() and native_ops.supports_device("cuda"):
         device = torch.device("cuda")
         dtype = torch.bfloat16
-    elif torch.backends.mps.is_available() and orbitquant_packed_matmul.supports_device("mps"):
+    elif torch.backends.mps.is_available() and native_ops.supports_device("mps"):
         device = torch.device("mps")
         dtype = torch.float32
-    elif orbitquant_packed_matmul.supports_device("cpu"):
+    elif native_ops.supports_device("cpu"):
         device = torch.device("cpu")
         dtype = torch.float32
     else:
@@ -1073,7 +1086,7 @@ def test_orbit_linear_auto_fused_native_packed_matmul_matches_reference_without_
     ).to(device)
     packed = copy.deepcopy(reference).to(device)
     packed.runtime_mode = "auto_fused"
-    monkeypatch.setattr(native_module, "_NATIVE_KERNEL", None)
+    monkeypatch.setattr(native_module, "_KERNELS", {})
     layers_module._clear_packed_matmul_probe_cache()
 
     def fail_dequantize_weight(*args, **kwargs):
@@ -1111,17 +1124,17 @@ def test_orbit_linear_native_w4a4_runtime_uses_fused_packed_path(monkeypatch):
 
     torch.manual_seed(37)
     source = torch.nn.Linear(512, 128, bias=True, device="cuda", dtype=torch.bfloat16)
-    x = torch.randn(128, 512, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(24, 512, device="cuda", dtype=torch.bfloat16)
     config = OrbitQuantConfig(
         weight_bits=4,
         activation_bits=4,
+        weight_quantizer="lloyd_max",
         runtime_mode="dequant_bf16",
         activation_kernel_backend="triton_cuda",
     )
     reference = OrbitQuantLinear.from_linear(source, config=config, module_name="block.ff.linear")
     packed = copy.deepcopy(reference)
     packed.runtime_mode = "native_packed_matmul"
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (7, 5))
 
     def fail_dequantize_weight(*args, **kwargs):
         raise AssertionError("fused native W4A4 runtime materialized dequantized weights")
@@ -1164,6 +1177,7 @@ def test_orbit_linear_cutlass_tn_runtime_uses_native_int8_activation(monkeypatch
     config = OrbitQuantConfig(
         weight_bits=4,
         activation_bits=4,
+        weight_quantizer="lloyd_max",
         runtime_mode="dequant_bf16",
         activation_kernel_backend="triton_cuda",
     )
@@ -1253,6 +1267,7 @@ def test_orbit_linear_fused_w2a4_layer_forward_matches_dequant():
     # 16-centroid-only surrogate crash with real 4-centroid W2 codebooks.
     x = torch.randn(64, 256, device="cuda", dtype=torch.bfloat16)
     config = OrbitQuantConfig(
+        weight_quantizer="lloyd_max",
         weight_bits=2,
         activation_bits=4,
         rotation_seed=5,
@@ -1281,6 +1296,7 @@ def _degraded_cuda_layer(monkeypatch, in_features=64, out_features=32):
         in_features, out_features, bias=True, device="cuda", dtype=torch.bfloat16
     )
     config = OrbitQuantConfig(
+        weight_quantizer="lloyd_max",
         weight_bits=4,
         activation_bits=4,
         rotation_seed=3,

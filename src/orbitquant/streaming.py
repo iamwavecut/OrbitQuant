@@ -4,6 +4,8 @@ from collections.abc import Iterator
 from math import gcd
 from typing import Any
 
+import torch
+
 
 def iter_aligned_row_tiles(
     row_count: int,
@@ -28,6 +30,21 @@ def iter_aligned_row_tiles(
         yield start, min(start + tile_rows, row_count)
 
 
+def tile_to_device(tile: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """``tile`` on the device that quantizes it."""
+    if device.type == "mps" and tile.dtype == torch.float64:
+        tile = tile.to(torch.float32)  # Apple GPUs have no FP64.
+    return tile.to(device)
+
+
+def cast_then_move(tensor: torch.Tensor, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """``tensor.to(device, dtype)`` in two steps.
+
+    In one step PyTorch before 2.15 casts a tensor of an Apple GPU inside its own buffer, where
+    threads overwrite values that others have not read yet."""
+    return tensor.to(dtype).to(device)
+
+
 def accelerate_hook_offloads(module: Any) -> bool:
     hook = getattr(module, "_hf_hook", None)
     if hook is None:
@@ -42,5 +59,7 @@ def accelerate_hook_offloads(module: Any) -> bool:
 
 __all__ = [
     "accelerate_hook_offloads",
+    "cast_then_move",
     "iter_aligned_row_tiles",
+    "tile_to_device",
 ]

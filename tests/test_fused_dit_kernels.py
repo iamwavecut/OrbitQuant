@@ -16,7 +16,7 @@ def _layer(in_features, out_features, *, bias=False):
     torch.manual_seed(0)
     linear = torch.nn.Linear(in_features, out_features, bias=bias, dtype=torch.bfloat16)
     return OrbitQuantLinear.from_linear(
-        linear, config=OrbitQuantConfig(), module_name="probe"
+        linear, config=OrbitQuantConfig(weight_quantizer="lloyd_max"), module_name="probe"
     ).cuda()
 
 

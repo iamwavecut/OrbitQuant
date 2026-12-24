@@ -1,3 +1,4 @@
+import copy
 import gc
 import weakref
 
@@ -54,6 +55,17 @@ def test_adaln_linear_compiles_fullgraph_and_matches_eager():
     assert compiled_out.shape == eager.shape
     assert compiled_out.dtype == torch.bfloat16
     assert torch.equal(compiled_out, eager)
+
+
+def test_a_compiled_copy_runs_its_own_weights():
+    x = torch.randn(3, 32)
+    for original in _build_layers():
+        copied = copy.deepcopy(original)
+        with torch.no_grad():
+            copied.bias += 1
+        eager = copied(x)
+        assert not torch.equal(eager, original(x))
+        assert torch.equal(torch.compile(copied, fullgraph=True, backend="eager")(x), eager)
 
 
 def test_compiled_stack_of_quantized_layers_matches_eager():

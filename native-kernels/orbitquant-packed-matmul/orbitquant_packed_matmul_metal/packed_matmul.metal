@@ -1,5 +1,9 @@
 #include <metal_stdlib>
 
+// PyTorch compiles this file at run time without fast math; the MMA tiles need it for full speed.
+#pragma METAL fp math_mode(fast)
+#pragma METAL fp contract(fast)
+
 using namespace metal;
 
 struct PackedMatmulParams {
@@ -8,7 +12,7 @@ struct PackedMatmulParams {
   long in_features;
   long bits;
   long block_k;
-  int has_bias;
+  long has_bias;
 };
 
 struct alignas(16) PackedMMAReadVector {
@@ -18,6 +22,11 @@ struct alignas(16) PackedMMAReadVector {
 struct alignas(1) PackedMMARead3 {
   uchar values[3];
 };
+
+// Threadgroup memory of the largest tiles the dispatcher asks for:
+// 32 x 128 activations with 128 x 32 weights, and two 32 x 40 padded MMA tiles.
+constant uint packed_tiled_shared_values = 2 * 32 * 128;
+constant uint packed_mma_shared_bytes = 2 * 32 * 40 * 2;
 
 constant uint packed_gemv_simdgroups = 8;
 constant uint packed_gemv_max_rows = 8;
@@ -427,10 +436,10 @@ kernel void packed_matmul_forward_float(
     device const float *centroids [[buffer(4)]],
     device const float *bias [[buffer(5)]],
     constant PackedMatmulParams &params [[buffer(6)]],
-    threadgroup float *shared [[threadgroup(0)]],
     uint2 tid [[thread_position_in_grid]],
     uint2 local_tid [[thread_position_in_threadgroup]],
     uint2 threads_per_group [[threads_per_threadgroup]]) {
+  threadgroup float shared[packed_tiled_shared_values];
   packed_matmul_tiled_value(
       out,
       x,
@@ -453,11 +462,11 @@ kernel void packed_matmul_forward_half(
     device const float *centroids [[buffer(4)]],
     device const float *bias [[buffer(5)]],
     constant PackedMatmulParams &params [[buffer(6)]],
-    threadgroup uchar *shared [[threadgroup(0)]],
     uint2 group_id [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
     ushort simdgroup_id [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup uchar shared[packed_mma_shared_bytes];
 #define ORBITQUANT_PACKED_MMA_HALF(BITS_VALUE)                              \
   packed_matmul_padded_mma_value<half, BITS_VALUE>(                         \
       out, x, packed_weight_indices, row_norms, centroids, bias, params,    \
@@ -487,11 +496,11 @@ kernel void packed_matmul_forward_bfloat16(
     device const float *centroids [[buffer(4)]],
     device const float *bias [[buffer(5)]],
     constant PackedMatmulParams &params [[buffer(6)]],
-    threadgroup uchar *shared [[threadgroup(0)]],
     uint2 group_id [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
     ushort simdgroup_id [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup uchar shared[packed_mma_shared_bytes];
 #define ORBITQUANT_PACKED_MMA_BFLOAT16(BITS_VALUE)                          \
   packed_matmul_padded_mma_value<bfloat, BITS_VALUE>(                       \
       out, x, packed_weight_indices, row_norms, centroids, bias, params,    \
@@ -521,10 +530,10 @@ kernel void packed_matmul_forward_half_scalar(
     device const float *centroids [[buffer(4)]],
     device const float *bias [[buffer(5)]],
     constant PackedMatmulParams &params [[buffer(6)]],
-    threadgroup float *shared [[threadgroup(0)]],
     uint2 tid [[thread_position_in_grid]],
     uint2 local_tid [[thread_position_in_threadgroup]],
     uint2 threads_per_group [[threads_per_threadgroup]]) {
+  threadgroup float shared[packed_tiled_shared_values];
   packed_matmul_tiled_value(
       out,
       x,
@@ -547,10 +556,10 @@ kernel void packed_matmul_forward_bfloat16_scalar(
     device const float *centroids [[buffer(4)]],
     device const float *bias [[buffer(5)]],
     constant PackedMatmulParams &params [[buffer(6)]],
-    threadgroup float *shared [[threadgroup(0)]],
     uint2 tid [[thread_position_in_grid]],
     uint2 local_tid [[thread_position_in_threadgroup]],
     uint2 threads_per_group [[threads_per_threadgroup]]) {
+  threadgroup float shared[packed_tiled_shared_values];
   packed_matmul_tiled_value(
       out,
       x,

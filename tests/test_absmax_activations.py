@@ -95,15 +95,10 @@ def test_absmax_int8_activations_are_closer_than_four_bit_codes():
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS required")
 def test_absmax_int8_runs_on_mps_with_reference_numerics():
-    from orbitquant.kernels.native_packed_matmul import load_native_packed_matmul_kernel
+    from orbitquant.kernels import native_ops
 
-    try:
-        # Attaches the provisioned prebuilt variant, as the runtime does.
-        orbitquant_packed_matmul = load_native_packed_matmul_kernel()
-    except Exception:
-        pytest.skip("native packed matmul kernel package is not available")
-    if not orbitquant_packed_matmul.supports_device("mps"):
-        pytest.skip("the importable native packed matmul variant has no MPS backend")
+    if not native_ops.supports_device("mps"):
+        pytest.skip("this PyTorch cannot compile Metal shaders")
     torch.manual_seed(0)
     linear = torch.nn.Linear(256, 64)
     x = torch.randn(4, 256)

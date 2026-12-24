@@ -16,7 +16,6 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
-#include <mutex>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -799,6 +798,7 @@ void quantize_activations_cpu(
   };
   // The permutation/sign buffers are immutable module constants, so cache a
   // fingerprint of validated buffers instead of re-scanning them per forward.
+  // Each thread has its own cache: a lock could stay closed in a forked process.
   struct ValidatedEntry {
     void const *permutation;
     void const *signs;
@@ -806,9 +806,8 @@ void quantize_activations_cpu(
     std::int64_t head;
     std::int64_t tail;
   };
-  static std::mutex validated_mutex;
-  static std::array<ValidatedEntry, 16> validated_entries{};
-  static std::size_t validated_cursor = 0;
+  static thread_local std::array<ValidatedEntry, 16> validated_entries{};
+  static thread_local std::size_t validated_cursor = 0;
   const ValidatedEntry candidate{
       int32_permutation ? static_cast<void const *>(permutation_values_i32)
                         : static_cast<void const *>(permutation_values),
@@ -817,15 +816,12 @@ void quantize_activations_cpu(
       permutation_at(0),
       permutation_at(dim - 1)};
   bool already_validated = false;
-  {
-    std::lock_guard<std::mutex> lock(validated_mutex);
-    for (auto const &entry : validated_entries) {
-      if (entry.permutation == candidate.permutation &&
-          entry.signs == candidate.signs && entry.dim == candidate.dim &&
-          entry.head == candidate.head && entry.tail == candidate.tail) {
-        already_validated = true;
-        break;
-      }
+  for (auto const &entry : validated_entries) {
+    if (entry.permutation == candidate.permutation &&
+        entry.signs == candidate.signs && entry.dim == candidate.dim &&
+        entry.head == candidate.head && entry.tail == candidate.tail) {
+      already_validated = true;
+      break;
     }
   }
   if (!already_validated) {
@@ -838,7 +834,6 @@ void quantize_activations_cpu(
           sign_values[index] == -1 || sign_values[index] == 1,
           "signs must contain only -1 and 1");
     }
-    std::lock_guard<std::mutex> lock(validated_mutex);
     validated_entries[validated_cursor % validated_entries.size()] = candidate;
     ++validated_cursor;
   }

@@ -46,14 +46,18 @@ def quantize_int8_rows(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
 
 def _native_int8_rows():
     try:
-        from orbitquant.kernels.native_packed_matmul import load_native_packed_matmul_kernel
+        from orbitquant.kernels.native_packed_matmul import (
+            load_native_packed_matmul_kernel,
+            native_cuda_operation_available,
+        )
 
-        kernel = load_native_packed_matmul_kernel()
-    except Exception:  # pragma: no cover - depends on the provisioned binary
+        if native_cuda_operation_available("matmul_int8_rows") and native_cuda_operation_available(
+            "quantize_rows_int8"
+        ):
+            return load_native_packed_matmul_kernel("cuda")
+    except Exception:  # pragma: no cover - depends on the installed library
         return None
-    if not hasattr(kernel, "matmul_int8_rows") or not hasattr(kernel, "quantize_rows_int8"):
-        return None
-    return kernel
+    return None
 
 
 class Int8RowLinear(nn.Module):

@@ -221,6 +221,15 @@ def _make_layer(
     ).eval()
 
 
+def _check_effective_mode(layer: Any, requested: str) -> None:
+    effective = layer.last_effective_runtime_mode
+    if requested == "native_packed_matmul" and effective != requested:
+        raise RuntimeError(
+            f"the layer has {layer.weight_quantizer} weights and ran {effective} instead of the "
+            "native packed matmul; check it with --runtime-mode auto_fused"
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
@@ -259,9 +268,9 @@ def main() -> None:
         _stage("native-kernel-load-start")
         from orbitquant.kernels.native_packed_matmul import load_native_packed_matmul_kernel
 
-        kernel = load_native_packed_matmul_kernel()
+        kernel = load_native_packed_matmul_kernel(torch.device(target_device).type)
         if not hasattr(kernel, "matmul_packed_weight"):
-            raise RuntimeError("native kernel package is missing matmul_packed_weight")
+            raise RuntimeError("the native library is missing matmul_packed_weight")
         _stage(f"native-kernel-load-done kernel={kernel}")
 
     _stage(f"artifact-download-start repo={args.artifact_repo}")
@@ -341,6 +350,7 @@ def main() -> None:
             iterations=args.iterations,
         )
     _synchronize(target_device)
+    _check_effective_mode(packed_layer, args.runtime_mode)
     _stage("forward-done")
 
     max_abs_error = float((packed_output.float() - reference_output.float()).abs().max().item())
@@ -366,7 +376,9 @@ def main() -> None:
         "source_model_id": manifest["source_model_id"],
         "source_revision": manifest["source_revision"],
         "module_name": module_name,
+        "weight_quantizer": packed_layer.weight_quantizer,
         "runtime_mode": args.runtime_mode,
+        "effective_runtime_mode": packed_layer.last_effective_runtime_mode,
         "activation_kernel_backend": args.activation_kernel_backend,
         "device": str(target_device),
         "dtype": str(target_dtype).replace("torch.", ""),

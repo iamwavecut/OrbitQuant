@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 import torch
 from torch.nn import functional as F
@@ -102,11 +104,9 @@ def test_int4_rtn_explicit_reference_mode_materializes_debug_cache():
 
 
 def test_int4_rtn_native_cpu_matches_independent_reference_without_dense_cache():
-    try:
-        import orbitquant_packed_matmul
-    except Exception:
-        pytest.skip("native packed matmul kernel package is not importable")
-    if not orbitquant_packed_matmul.supports_cpu_adaln():
+    from orbitquant.kernels import native_ops
+
+    if not native_ops.supports_cpu_adaln():
         pytest.skip("the importable native package has no CPU AdaLN kernel")
 
     torch.manual_seed(5)
@@ -258,3 +258,23 @@ def test_int4_rtn_triton_packed_forward_matches_independent_reference_without_de
     assert quantized.last_effective_runtime_mode == "triton_packed_adaln_int4"
     assert quantized._dequantized_weight_cache is None
     assert quantized._dequantized_weight_cache_key is None
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or bool(torch.version.hip), reason="CUDA is not available"
+)
+def test_int4_rtn_on_cuda_without_triton_keeps_a_dense_weight(monkeypatch):
+    layer = RTNInt4Linear.from_linear(
+        torch.nn.Linear(96, 64), config=OrbitQuantConfig(), module_name="adaln"
+    ).cuda()
+    x = torch.randn(3, 96, device="cuda", dtype=torch.bfloat16)
+    # A module that is None in sys.modules cannot be imported.
+    monkeypatch.setitem(sys.modules, "orbitquant.kernels.triton_cuda", None)
+    output = layer(x)
+    assert layer.last_effective_runtime_mode == "dequant_bf16"
+    weight = layer._dequantize_weight(device=x.device, dtype=torch.float32)
+    expected = torch.nn.functional.linear(x.float(), weight, layer.bias.float())
+    torch.testing.assert_close(output.float(), expected, atol=2e-2, rtol=2e-2)
+    layer.runtime_mode = "triton_packed_matmul"
+    with pytest.raises(RuntimeError, match="requires the Triton"):
+        layer(x)
