@@ -21,6 +21,8 @@ def main() -> None:
         library = provision.find_library(backend)
         if library is None or library.parent.name != "_native":
             raise SystemExit(f"the wheel has no {backend} library")
+        if b"VCRUNTIME140D.dll" in library.read_bytes():
+            raise SystemExit(f"{library} is a debug build, which needs Visual Studio to load")
         if backend == "cuda" and torch.version.cuda is None:
             continue
         # Loading needs no GPU, so a CPU runner checks the CUDA library as well.

@@ -37,8 +37,14 @@ jobs:
         run: |
           scripts/run_hf_compat_checks.sh --mode current
 
+      - name: Compile the native CPU library
+        run: uv run orbitquant kernels-install --cpu-only
+
       - name: Test
-        run: uv run pytest
+        run: uv run pytest -n 4 --durations=15
+        env:
+          OMP_NUM_THREADS: "1"
+
       - name: STQ C++ library
         run: |
           cmake -S native-kernels/orbitquant-packed-matmul/orbitquant_stq -B "$RUNNER_TEMP/stq"

@@ -1,4 +1,8 @@
 cmake_minimum_required(VERSION 3.21)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  # Before project(), which would choose Debug for MSVC.
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type")
+endif()
 project(orbitquant_stq VERSION 1.0.0 LANGUAGES CXX)
 
 option(ORBITQUANT_STQ_CUDA "Build the CUDA codec (target orbitquant::stq_cuda)" OFF)
@@ -7,10 +11,6 @@ option(ORBITQUANT_STQ_INSTALL "Install the library and its CMake package" ${PROJ
 
 find_package(Threads REQUIRED)
 include(GNUInstallDirs)
-
-if(PROJECT_IS_TOP_LEVEL AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-  set(CMAKE_BUILD_TYPE Release)
-endif()
 
 add_library(orbitquant_stq STATIC src/stq.cpp)
 add_library(orbitquant::stq ALIAS orbitquant_stq)

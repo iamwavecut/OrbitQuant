@@ -71,7 +71,7 @@ jobs:
 
   macos:
     name: macOS arm64
-    runs-on: macos-15
+    runs-on: macos-26
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
       ORBITQUANT_WHEEL_LIBRARIES: ${{ github.workspace }}/libraries
@@ -174,7 +174,7 @@ jobs:
           - wheel: linux-aarch64
             runner: ubuntu-24.04-arm
           - wheel: macos-arm64
-            runner: macos-15
+            runner: macos-26
           - wheel: windows-x86_64
             runner: windows-2025
     defaults:
