@@ -22,13 +22,14 @@ jobs:
           path: dist
           run-id: 51550500359
           github-token: ${{ github.token }}
-      - shell: bash
+      - shell: bash {0}
         run: |
           powershell -Command "(Get-CimInstance Win32_Processor).Name"
-          uv venv --python 3.12 "$RUNNER_TEMP/v"
-          python="$RUNNER_TEMP/v/Scripts/python"
-          uv pip install --python "$python" torch --index-url https://download.pytorch.org/whl/cu132
-          uv pip install --python "$python" numpy dist/*.whl pytest psutil
+          export UV_PYTHON="$RUNNER_TEMP/v"
+          uv venv --python 3.12 "$UV_PYTHON"
+          python="$UV_PYTHON/Scripts/python"
+          uv pip install torch --index-url https://download.pytorch.org/whl/cu132
+          uv pip install numpy dist/*.whl pytest psutil
           cat > "$RUNNER_TEMP/probe.py" <<'PY'
           import subprocess, sys, torch
           print(torch.__version__, torch.backends.cpu.get_cpu_capability(), torch.__config__.show().replace("\n", " ")[:600])
@@ -41,5 +42,5 @@ jobs:
           cd "$RUNNER_TEMP"
           "$python" probe.py || true
           git -C "$GITHUB_WORKSPACE" show 743246a:native-kernels/orbitquant-packed-matmul/tests/test_packed_matmul.py > test_old.py || curl -fsSL -o test_old.py https://raw.githubusercontent.com/$GITHUB_REPOSITORY/743246a/native-kernels/orbitquant-packed-matmul/tests/test_packed_matmul.py
-          "$python" -m pytest -q -p no:cacheprovider test_old.py -k short_sequence 2>&1 | head -20 || true
+          "$python" -m pytest -q -p no:cacheprovider test_old.py -k short_sequence 2>&1 | head -20
           echo "TEST exit ${PIPESTATUS[0]}"
