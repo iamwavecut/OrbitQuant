@@ -134,7 +134,7 @@ def _tables(rotation):
 )
 def test_rotation_and_activations_match_pytorch(dim, block, dtype):
     rotation = RPBHRotation(dim, seed=dim, block_size=block)
-    # A view that starts at an odd multiple of the element size takes the path without a copy.
+    # A view that starts at an odd multiple of the element size takes the shared memory kernels.
     storage = torch.randn(37 * dim + 1, device="cuda").to(dtype)
     for x in (storage[:-1].view(37, dim), storage[1:].view(37, dim)):
         rotated = rotation.apply_to_activations(x.float())
@@ -157,6 +157,44 @@ def test_rotation_and_activations_match_pytorch(dim, block, dtype):
             expected = table[torch.bucketize(rotated / norms[:, None], boundaries)]
             # A value next to a boundary may fall on its other side.
             assert (codes != expected).float().mean() < 1e-3
+
+
+# Rows at an aligned address stay in registers, a few of them with other cells than many. At other
+# addresses they stay in shared memory. All kernels must write the same bits.
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("rows", [8, 72])
+@pytest.mark.parametrize(
+    ("dim", "block"),
+    [(8, 1), (48, 16), (1040, 8), (1536, 512), (2560, 512), (5120, 1024), (12288, 4096)]
+    + [(16384, 16384), (17408, 1024), (32768, 16384)],
+)
+def test_rotation_kernels_agree_to_the_bit(dim, block, rows, dtype):
+    if not rpbh_supports(dim, block, torch.device("cuda")):
+        pytest.skip("the GPU has too little shared memory")
+    tables = _tables(RPBHRotation(dim, seed=dim, block_size=block))
+    x = torch.randn(rows, dim, device="cuda")
+    x[1] = 0
+    x[2] *= 1e-4
+    x[3] = x[3].round()  # sums that cancel
+    x[4, dim // 2] = torch.inf
+    x[5, dim // 2] = torch.nan
+    x = x.to(dtype)
+    shifted = torch.empty(x.numel() + 1, device="cuda", dtype=dtype)[1:].view_as(x).copy_(x)
+    assert x.data_ptr() % 16 == 0 and shifted.data_ptr() % 16
+    bits = torch.int32 if dtype == torch.float32 else torch.int16
+    assert torch.equal(
+        rpbh_rotate(x, *tables).view(bits), rpbh_rotate(shifted, *tables).view(bits)
+    )
+    options = [{}]
+    for levels in (4, 16, 64):
+        boundaries = torch.linspace(-1.5, 1.5, levels - 1, device="cuda") / dim**0.5
+        codes = torch.arange(levels, dtype=torch.int8, device="cuda") - 7
+        options.append({"boundaries": boundaries, "codes": codes, "eps": 1e-12})
+    for codebook in options:
+        codes, scales = rpbh_quantize(x, *tables, **codebook)
+        expected_codes, expected_scales = rpbh_quantize(shifted, *tables, **codebook)
+        assert torch.equal(codes, expected_codes)
+        assert torch.equal(scales.view(torch.int32), expected_scales.view(torch.int32))
 
 
 # 24576 values fit into the shared memory of consumer GPUs. The others are rotated in parts: many
