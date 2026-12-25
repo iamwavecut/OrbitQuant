@@ -27,12 +27,18 @@ std::size_t shared_limit() {
   return std::size_t(limit) - kStaticBytes;
 }
 
+// Every device has 48 KiB of shared memory for a CUDA block. The driver is asked only beyond that,
+// because the question takes a part of the time of a short call.
+constexpr std::size_t kCommonShared = 48 * 1024 - kStaticBytes;
+
+bool fits(std::size_t bytes) { return bytes <= kCommonShared || bytes <= shared_limit(); }
+
 // Columns of a row that a CUDA block rotates: all of them, or as many whole Hadamard blocks as fit
 // into the shared memory. 0 if there is no room for one.
 std::int64_t part_columns(std::int64_t dim, std::int64_t block) {
   const std::int64_t unit = std::max<std::int64_t>(block, 8);
   std::int64_t part = dim;
-  if (rotation_shared_bytes(part) > shared_limit()) {
+  if (!fits(rotation_shared_bytes(part))) {
     const std::size_t overhead = rotation_shared_bytes(0);
     part = std::int64_t((shared_limit() - overhead) / sizeof(float)) / unit * unit;
   }
@@ -61,7 +67,7 @@ Rotation view(const RotationTables& r) {
 // another thread may be between its own request and its launch.
 template <typename Kernel>
 void reserve(Kernel* kernel, std::size_t bytes) {
-  if (bytes + kStaticBytes > 48 * 1024) {
+  if (bytes > kCommonShared) {
     check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                int(shared_limit())));
   }
@@ -75,16 +81,16 @@ bool is_aligned(const void* data, std::uintptr_t bytes) {
   return reinterpret_cast<std::uintptr_t>(data) % bytes == 0;
 }
 
-// Values per cell for the kernels that hold a row in registers, or 0 if they cannot take it.
-int register_cell(const void* x, std::int64_t rows, const Rotation& r) {
+// Values per cell for the kernels that hold a row in registers, or 0 if they cannot take it. Rows
+// of less than `narrow` values get cells of one value: more threads for each.
+int register_cell(const void* x, const Rotation& r, int narrow) {
   if (r.stages > kRegisterStages || !is_aligned(x, 16) || !is_aligned(r.permutation, 16) ||
       !is_aligned(r.signs, 8)) {
     return 0;
   }
-  // The crossover of the RTX 4060 Ti.
-  int cell = rows <= 64 && r.dim < 4096 ? 1 : 2;
+  int cell = r.dim < narrow ? 1 : 2;
   while (cell <= 4 && register_threads(r.dim, cell) > max_register_threads(cell)) cell *= 2;
-  return cell <= 4 && register_shared_bytes(r.dim, cell) <= shared_limit() ? cell : 0;
+  return cell <= 4 && fits(register_shared_bytes(r.dim, cell)) ? cell : 0;
 }
 
 // Calls `function` with the values per cell as a constant.
@@ -110,7 +116,7 @@ void rotate(const void* x, ValueType type, std::int64_t rows, const RotationTabl
             void* out, cudaStream_t stream) {
   if (rows <= 0) return;
   const Rotation r = view(rotation);
-  if (const int cell = register_cell(x, rows, r)) {
+  if (const int cell = is_aligned(out, 16) ? register_cell(x, r, rows <= 64 ? 4096 : 2048) : 0) {
     dispatch_cell(cell, [&](auto constant) {
       constexpr int kCell = decltype(constant)::value;
       const auto threads = unsigned(register_threads(r.dim, kCell));
@@ -142,7 +148,7 @@ void quantize_activations(const void* x, ValueType type, std::int64_t rows,
                                codebook->eps};
   }
   auto* words = reinterpret_cast<std::uint32_t*>(codes);
-  if (const int cell = register_cell(x, rows, r)) {
+  if (const int cell = register_cell(x, r, 4096)) {
     dispatch_cell(cell, [&](auto constant) {
       constexpr int kCell = decltype(constant)::value;
       const auto threads = unsigned(register_threads(r.dim, kCell));
