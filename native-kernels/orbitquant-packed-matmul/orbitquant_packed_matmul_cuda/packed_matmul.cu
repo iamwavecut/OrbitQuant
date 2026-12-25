@@ -8,6 +8,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
+
+#include "w4_activations.cuh"
 
 using namespace nvcuda;
 using torch::headeronly::ScalarType;
@@ -808,179 +811,6 @@ __global__ void orbitquant_packed_matmul_mma64_pipelined_kernel(
     __syncwarp();
   }
 #endif  // __CUDA_ARCH__ >= 800
-}
-
-__device__ __forceinline__ uint8_t orbitquant_bucketize_w4(
-    float value,
-    float const *__restrict__ boundaries) {
-  int index = value > boundaries[7] ? 8 : 0;
-  index += value > boundaries[index + 3] ? 4 : 0;
-  index += value > boundaries[index + 1] ? 2 : 0;
-  index += value > boundaries[index] ? 1 : 0;
-  return static_cast<uint8_t>(index);
-}
-
-template <typename storage_t, typename index_t, int Dim>
-__global__ void orbitquant_rpbh_quantize_pack_w4_kernel(
-    uint8_t *__restrict__ packed_out,
-    float *__restrict__ norms_out,
-    storage_t const *__restrict__ x,
-    index_t const *__restrict__ permutation,
-    int8_t const *__restrict__ signs,
-    float const *__restrict__ boundaries,
-    float eps,
-    float inv_sqrt_block,
-    int64_t rows) {
-  extern __shared__ __align__(16) float shared[];
-  float *values = shared;
-  float *reduction = values + Dim;
-  float *boundary_table = reduction + blockDim.x;
-  const int tid = threadIdx.x;
-  const int64_t row = blockIdx.x;
-
-  float squared_sum = 0.0f;
-  for (int col = tid; col < Dim; col += blockDim.x) {
-    const int64_t source_col = permutation[col];
-    const float value =
-        static_cast<float>(x[row * Dim + source_col]) *
-        static_cast<float>(signs[col]);
-    values[col] = value;
-    squared_sum = fmaf(value, value, squared_sum);
-  }
-  reduction[tid] = squared_sum;
-  if (tid < 15) {
-    boundary_table[tid] = boundaries[tid];
-  }
-  __syncthreads();
-
-  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-      reduction[tid] += reduction[tid + stride];
-    }
-    __syncthreads();
-  }
-  const float norm = sqrtf(reduction[0]);
-  if (tid == 0) {
-    norms_out[row] = norm;
-  }
-  const float inv_norm = 1.0f / (norm + eps);
-  for (int col = tid; col < Dim; col += blockDim.x) {
-    values[col] *= inv_norm;
-  }
-  __syncthreads();
-
-#pragma unroll
-  for (int butterfly_width = 1; butterfly_width < Dim;
-       butterfly_width <<= 1) {
-    constexpr int butterflies = Dim / 2;
-    for (int butterfly = tid; butterfly < butterflies;
-         butterfly += blockDim.x) {
-      const int group = butterfly / butterfly_width;
-      const int offset = butterfly - group * butterfly_width;
-      const int left = group * (butterfly_width * 2) + offset;
-      const int right = left + butterfly_width;
-      const float lhs = values[left];
-      const float rhs = values[right];
-      values[left] = lhs + rhs;
-      values[right] = lhs - rhs;
-    }
-    __syncthreads();
-  }
-
-  constexpr int packed_dim = Dim / 2;
-  for (int byte_col = tid; byte_col < packed_dim; byte_col += blockDim.x) {
-    const float low_value = values[byte_col * 2] * inv_sqrt_block;
-    const float high_value = values[byte_col * 2 + 1] * inv_sqrt_block;
-    const uint8_t low = orbitquant_bucketize_w4(low_value, boundary_table);
-    const uint8_t high = orbitquant_bucketize_w4(high_value, boundary_table);
-    packed_out[row * packed_dim + byte_col] =
-        static_cast<uint8_t>(low | (high << 4));
-  }
-}
-
-template <typename storage_t, typename index_t, int Dim, int OrbitBlock>
-__global__ void orbitquant_rpbh_quantize_int8_kernel(
-    int8_t *__restrict__ int8_out,
-    float *__restrict__ norms_out,
-    storage_t const *__restrict__ x,
-    index_t const *__restrict__ permutation,
-    int8_t const *__restrict__ signs,
-    float const *__restrict__ boundaries,
-    int8_t const *__restrict__ codes,
-    float eps,
-    float inv_sqrt_block,
-    int64_t rows) {
-  static_assert(Dim % OrbitBlock == 0);
-  extern __shared__ __align__(16) float shared[];
-  float *values = shared;
-  float *reduction = values + Dim;
-  float *boundary_table = reduction + blockDim.x;
-  int8_t *code_table = reinterpret_cast<int8_t *>(boundary_table + 15);
-  const int tid = threadIdx.x;
-  const int64_t row = blockIdx.x;
-
-  float squared_sum = 0.0f;
-  for (int col = tid; col < Dim; col += blockDim.x) {
-    const int64_t source_col = permutation[col];
-    const float value =
-        static_cast<float>(x[row * Dim + source_col]) *
-        static_cast<float>(signs[col]);
-    values[col] = value;
-    squared_sum = fmaf(value, value, squared_sum);
-  }
-  reduction[tid] = squared_sum;
-  if (tid < 15) {
-    boundary_table[tid] = boundaries[tid];
-  }
-  if (tid < 16) {
-    code_table[tid] = codes[tid];
-  }
-  __syncthreads();
-
-  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-      reduction[tid] += reduction[tid + stride];
-    }
-    __syncthreads();
-  }
-  const float norm = sqrtf(reduction[0]);
-  if (tid == 0) {
-    norms_out[row] = norm;
-  }
-  const float inv_norm = 1.0f / (norm + eps);
-  for (int col = tid; col < Dim; col += blockDim.x) {
-    values[col] *= inv_norm;
-  }
-  __syncthreads();
-
-#pragma unroll
-  for (int butterfly_width = 1; butterfly_width < OrbitBlock;
-       butterfly_width <<= 1) {
-    constexpr int butterflies = Dim / 2;
-    constexpr int butterflies_per_block = OrbitBlock / 2;
-    for (int butterfly = tid; butterfly < butterflies;
-         butterfly += blockDim.x) {
-      const int orbit_block = butterfly / butterflies_per_block;
-      const int local_butterfly =
-          butterfly - orbit_block * butterflies_per_block;
-      const int group = local_butterfly / butterfly_width;
-      const int offset = local_butterfly - group * butterfly_width;
-      const int left = orbit_block * OrbitBlock +
-                       group * (butterfly_width * 2) + offset;
-      const int right = left + butterfly_width;
-      const float lhs = values[left];
-      const float rhs = values[right];
-      values[left] = lhs + rhs;
-      values[right] = lhs - rhs;
-    }
-    __syncthreads();
-  }
-
-  for (int col = tid; col < Dim; col += blockDim.x) {
-    const float value = values[col] * inv_sqrt_block;
-    const uint8_t index = orbitquant_bucketize_w4(value, boundary_table);
-    int8_out[row * Dim + col] = code_table[index];
-  }
 }
 
 template <
@@ -2207,6 +2037,69 @@ void matmul_packed_w4a4_int8(
   STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+namespace {
+
+// Starts the kernel for checked tensors. `codes` is null for packed indices. The number of threads
+// that the caller asks for is the number of sums that a norm adds up from, which decides its bits.
+void launch_w4_activations(void *out, float *norms, OrbitQuantTensor const &x,
+                           OrbitQuantTensor const &permutation, OrbitQuantTensor const &signs,
+                           OrbitQuantTensor const &boundaries, int8_t const *codes, int64_t block,
+                           double eps, double inv_sqrt_block, int64_t sums) {
+  namespace w4 = orbitquant::w4;
+  const int64_t rows = x.size(0);
+  w4::Activations a{};
+  a.x = x.data_ptr();
+  a.permutation = permutation.data_ptr();
+  a.signs = reinterpret_cast<signed char const *>(signs.data_ptr());
+  a.boundaries = static_cast<float const *>(boundaries.data_ptr());
+  a.codes = reinterpret_cast<signed char const *>(codes);
+  a.type = x.scalar_type() == ScalarType::BFloat16 ? orbitquant::stq::ValueType::kBfloat16
+                                                   : orbitquant::stq::ValueType::kFloat16;
+  a.wide = permutation.scalar_type() == ScalarType::Long;
+  a.dim = static_cast<int>(x.size(1));
+  while ((int64_t{1} << a.stages) < block) ++a.stages;
+  a.sums = static_cast<int>(sums);
+  a.eps = static_cast<float>(eps);
+  a.normalization = static_cast<float>(inv_sqrt_block);
+
+  const cudaDeviceProp *properties = orbitquant::cuda::current_device_properties();
+  const int shared_bytes = (a.dim + a.sums) * static_cast<int>(sizeof(float));
+  const int limit = static_cast<int>(properties->sharedMemPerBlockOptin) - w4::kStaticBytes;
+  STD_TORCH_CHECK(shared_bytes <= limit, "native activation quantization requires ", shared_bytes,
+                  " bytes of shared memory, but the device supports ", limit);
+  const cudaStream_t stream = orbitquant::cuda::current_stream();
+  const auto start = [&](auto *kernel, int cell) {
+    // The request is always the same, because another thread may be between its own request and its
+    // launch.
+    if (shared_bytes + w4::kStaticBytes > static_cast<int>(properties->sharedMemPerBlock)) {
+      STD_CUDA_CHECK(
+          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, limit));
+    }
+    kernel<<<static_cast<unsigned>(rows), static_cast<unsigned>(w4::threads_for(a.dim, cell)),
+             shared_bytes, stream>>>(a, out, norms);
+  };
+  const auto launch = [&](auto cell) {
+    constexpr int kCell = decltype(cell)::value;
+    if (codes == nullptr) {
+      start(w4::quantize_kernel<kCell, true>, kCell);
+    } else {
+      start(w4::quantize_kernel<kCell, false>, kCell);
+    }
+  };
+  // The crossovers of the RTX 4060 Ti.
+  const int64_t values = rows * a.dim;
+  if (a.dim > 4096 || (a.dim > 1024 && values > 160000)) {
+    launch(std::integral_constant<int, 4>{});
+  } else if (a.dim > 1024 || values > 32768) {
+    launch(std::integral_constant<int, 2>{});
+  } else {
+    launch(std::integral_constant<int, 1>{});
+  }
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+}  // namespace
+
 void quantize_activations_packed_w4(
     OrbitQuantTensor &packed_out,
     OrbitQuantTensor &norms_out,
@@ -2262,80 +2155,15 @@ void quantize_activations_packed_w4(
   STD_TORCH_CHECK(permutation.numel() == dim, "permutation must match the input dimension");
   STD_TORCH_CHECK(signs.numel() == dim, "signs must match the input dimension");
   STD_TORCH_CHECK(boundaries.numel() == 15, "boundaries must contain 15 values");
+  STD_TORCH_CHECK(reinterpret_cast<uintptr_t>(packed_out.data_ptr()) % 2 == 0,
+                  "packed_out must be 2-byte aligned");
   if (rows == 0) {
     return;
   }
 
   const orbitquant::cuda::DeviceGuard device_guard(x);
-  const cudaDeviceProp *properties = orbitquant::cuda::current_device_properties();
-  const int shared_bytes = static_cast<int>((dim + threads + 15) * sizeof(float));
-  STD_TORCH_CHECK(
-      shared_bytes <= properties->sharedMemPerBlockOptin,
-      "native packed W4 activation quantization requires ",
-      shared_bytes,
-      " bytes of shared memory, but the device supports ",
-      properties->sharedMemPerBlockOptin);
-  const dim3 block(static_cast<unsigned int>(threads));
-  const dim3 grid(static_cast<unsigned int>(rows));
-  const cudaStream_t stream = orbitquant::cuda::current_stream();
-
-#define ORBITQUANT_LAUNCH_RPBH_PACK_W4(STORAGE_TYPE, INDEX_TYPE, DIM_VALUE)     \
-  if (shared_bytes > properties->sharedMemPerBlock) {                           \
-    STD_CUDA_CHECK(cudaFuncSetAttribute(                                        \
-        orbitquant_rpbh_quantize_pack_w4_kernel<STORAGE_TYPE, INDEX_TYPE,       \
-                                                DIM_VALUE>,                     \
-        cudaFuncAttributeMaxDynamicSharedMemorySize,                            \
-        shared_bytes));                                                         \
-  }                                                                             \
-  orbitquant_rpbh_quantize_pack_w4_kernel<STORAGE_TYPE, INDEX_TYPE, DIM_VALUE>  \
-      <<<grid, block, shared_bytes, stream>>>(                                   \
-          packed_out.mutable_data_ptr<uint8_t>(),                                       \
-          norms_out.mutable_data_ptr<float>(),                                          \
-          reinterpret_cast<STORAGE_TYPE const *>(x.data_ptr()),                 \
-          permutation.mutable_data_ptr<INDEX_TYPE>(),                                   \
-          signs.mutable_data_ptr<int8_t>(),                                             \
-          boundaries.mutable_data_ptr<float>(),                                         \
-          static_cast<float>(eps),                                              \
-          static_cast<float>(inv_sqrt_block),                                   \
-          rows)
-#define ORBITQUANT_DISPATCH_RPBH_PACK_W4(STORAGE_TYPE, INDEX_TYPE)              \
-  switch (dim) {                                                                \
-    case 512:                                                                   \
-      ORBITQUANT_LAUNCH_RPBH_PACK_W4(STORAGE_TYPE, INDEX_TYPE, 512);            \
-      break;                                                                    \
-    case 1024:                                                                  \
-      ORBITQUANT_LAUNCH_RPBH_PACK_W4(STORAGE_TYPE, INDEX_TYPE, 1024);           \
-      break;                                                                    \
-    case 2048:                                                                  \
-      ORBITQUANT_LAUNCH_RPBH_PACK_W4(STORAGE_TYPE, INDEX_TYPE, 2048);           \
-      break;                                                                    \
-    case 4096:                                                                  \
-      ORBITQUANT_LAUNCH_RPBH_PACK_W4(STORAGE_TYPE, INDEX_TYPE, 4096);           \
-      break;                                                                    \
-    case 8192:                                                                  \
-      ORBITQUANT_LAUNCH_RPBH_PACK_W4(STORAGE_TYPE, INDEX_TYPE, 8192);           \
-      break;                                                                    \
-    case 16384:                                                                 \
-      ORBITQUANT_LAUNCH_RPBH_PACK_W4(STORAGE_TYPE, INDEX_TYPE, 16384);          \
-      break;                                                                    \
-  }
-  const bool int32_permutation = permutation.scalar_type() == ScalarType::Int;
-  if (x.scalar_type() == ScalarType::BFloat16) {
-    if (int32_permutation) {
-      ORBITQUANT_DISPATCH_RPBH_PACK_W4(c10::BFloat16, int32_t);
-    } else {
-      ORBITQUANT_DISPATCH_RPBH_PACK_W4(c10::BFloat16, int64_t);
-    }
-  } else {
-    if (int32_permutation) {
-      ORBITQUANT_DISPATCH_RPBH_PACK_W4(c10::Half, int32_t);
-    } else {
-      ORBITQUANT_DISPATCH_RPBH_PACK_W4(c10::Half, int64_t);
-    }
-  }
-#undef ORBITQUANT_DISPATCH_RPBH_PACK_W4
-#undef ORBITQUANT_LAUNCH_RPBH_PACK_W4
-  STD_CUDA_KERNEL_LAUNCH_CHECK();
+  launch_w4_activations(packed_out.mutable_data_ptr<uint8_t>(), norms_out.mutable_data_ptr<float>(),
+                        x, permutation, signs, boundaries, nullptr, dim, eps, inv_sqrt_block, threads);
 }
 
 void quantize_activations_int8(
@@ -2396,87 +2224,16 @@ void quantize_activations_int8(
   STD_TORCH_CHECK(signs.numel() == dim, "signs must match the input dimension");
   STD_TORCH_CHECK(boundaries.numel() == 15, "boundaries must contain 15 values");
   STD_TORCH_CHECK(codes.numel() == 16, "codes must contain 16 values");
+  STD_TORCH_CHECK(reinterpret_cast<uintptr_t>(int8_out.data_ptr()) % 4 == 0,
+                  "int8_out must be 4-byte aligned");
   if (rows == 0) {
     return;
   }
 
   const orbitquant::cuda::DeviceGuard device_guard(x);
-  const cudaDeviceProp *properties = orbitquant::cuda::current_device_properties();
-  const int shared_bytes =
-      static_cast<int>((dim + threads + 15) * sizeof(float) + 16);
-  STD_TORCH_CHECK(
-      shared_bytes <= properties->sharedMemPerBlockOptin,
-      "native INT8 activation quantization requires ",
-      shared_bytes,
-      " bytes of shared memory, but the device supports ",
-      properties->sharedMemPerBlockOptin);
-  const dim3 block(static_cast<unsigned int>(threads));
-  const dim3 grid(static_cast<unsigned int>(rows));
-  const cudaStream_t stream = orbitquant::cuda::current_stream();
-
-#define ORBITQUANT_LAUNCH_RPBH_INT8(                                           \
-    STORAGE_TYPE, INDEX_TYPE, DIM_VALUE, ORBIT_BLOCK_VALUE)                    \
-  if (shared_bytes > properties->sharedMemPerBlock) {                           \
-    STD_CUDA_CHECK(cudaFuncSetAttribute(                                        \
-        orbitquant_rpbh_quantize_int8_kernel<                                   \
-            STORAGE_TYPE, INDEX_TYPE, DIM_VALUE, ORBIT_BLOCK_VALUE>,            \
-        cudaFuncAttributeMaxDynamicSharedMemorySize,                            \
-        shared_bytes));                                                         \
-  }                                                                             \
-  orbitquant_rpbh_quantize_int8_kernel<                                         \
-      STORAGE_TYPE, INDEX_TYPE, DIM_VALUE, ORBIT_BLOCK_VALUE>                   \
-      <<<grid, block, shared_bytes, stream>>>(                                   \
-          int8_out.mutable_data_ptr<int8_t>(),                                          \
-          norms_out.mutable_data_ptr<float>(),                                          \
-          reinterpret_cast<STORAGE_TYPE const *>(x.data_ptr()),                 \
-          permutation.mutable_data_ptr<INDEX_TYPE>(),                                   \
-          signs.mutable_data_ptr<int8_t>(),                                             \
-          boundaries.mutable_data_ptr<float>(),                                         \
-          codes.mutable_data_ptr<int8_t>(),                                             \
-          static_cast<float>(eps),                                              \
-          static_cast<float>(inv_sqrt_block),                                   \
-          rows)
-#define ORBITQUANT_DISPATCH_RPBH_INT8(STORAGE_TYPE, INDEX_TYPE)                 \
-  switch (dim) {                                                                \
-    case 512:                                                                   \
-      ORBITQUANT_LAUNCH_RPBH_INT8(STORAGE_TYPE, INDEX_TYPE, 512, 512);          \
-      break;                                                                    \
-    case 1024:                                                                  \
-      ORBITQUANT_LAUNCH_RPBH_INT8(STORAGE_TYPE, INDEX_TYPE, 1024, 1024);        \
-      break;                                                                    \
-    case 2048:                                                                  \
-      ORBITQUANT_LAUNCH_RPBH_INT8(STORAGE_TYPE, INDEX_TYPE, 2048, 2048);        \
-      break;                                                                    \
-    case 4096:                                                                  \
-      ORBITQUANT_LAUNCH_RPBH_INT8(STORAGE_TYPE, INDEX_TYPE, 4096, 4096);        \
-      break;                                                                    \
-    case 8192:                                                                  \
-      ORBITQUANT_LAUNCH_RPBH_INT8(STORAGE_TYPE, INDEX_TYPE, 8192, 8192);        \
-      break;                                                                    \
-    case 12288:                                                                 \
-      ORBITQUANT_LAUNCH_RPBH_INT8(STORAGE_TYPE, INDEX_TYPE, 12288, 4096);       \
-      break;                                                                    \
-    case 16384:                                                                 \
-      ORBITQUANT_LAUNCH_RPBH_INT8(STORAGE_TYPE, INDEX_TYPE, 16384, 16384);      \
-      break;                                                                    \
-  }
-  const bool int32_permutation = permutation.scalar_type() == ScalarType::Int;
-  if (x.scalar_type() == ScalarType::BFloat16) {
-    if (int32_permutation) {
-      ORBITQUANT_DISPATCH_RPBH_INT8(c10::BFloat16, int32_t);
-    } else {
-      ORBITQUANT_DISPATCH_RPBH_INT8(c10::BFloat16, int64_t);
-    }
-  } else {
-    if (int32_permutation) {
-      ORBITQUANT_DISPATCH_RPBH_INT8(c10::Half, int32_t);
-    } else {
-      ORBITQUANT_DISPATCH_RPBH_INT8(c10::Half, int64_t);
-    }
-  }
-#undef ORBITQUANT_DISPATCH_RPBH_INT8
-#undef ORBITQUANT_LAUNCH_RPBH_INT8
-  STD_CUDA_KERNEL_LAUNCH_CHECK();
+  launch_w4_activations(int8_out.mutable_data_ptr<int8_t>(), norms_out.mutable_data_ptr<float>(), x,
+                        permutation, signs, boundaries, static_cast<int8_t const *>(codes.data_ptr()),
+                        dim == 12288 ? 4096 : dim, eps, inv_sqrt_block, threads);
 }
 
 // ---------------------------------------------------------------------------

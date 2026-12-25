@@ -239,10 +239,9 @@ def test_native_kernels_have_no_package_of_their_own():
     cuda_source = (
         package_root / "orbitquant_packed_matmul_cuda/packed_matmul.cu"
     ).read_text(encoding="utf-8")
-    assert cuda_source.count("STD_CUDA_KERNEL_LAUNCH_CHECK();") == 14
+    assert cuda_source.count("STD_CUDA_KERNEL_LAUNCH_CHECK();") == 13
     assert "orbitquant_packed_matmul_small_rows_kernel" in cuda_source
-    assert "orbitquant_rpbh_quantize_pack_w4_kernel" in cuda_source
-    assert "orbitquant_rpbh_quantize_int8_kernel" in cuda_source
+    assert "w4::quantize_kernel" in cuda_source
     assert "orbitquant_quantize_rows_int8_kernel" in cuda_source
     assert "orbitquant_int8_rows_gemv_kernel" in cuda_source
 
