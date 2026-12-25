@@ -1,15 +1,13 @@
 #include "orbitquant/stq.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstring>
-#include <exception>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
-#include <thread>
+
+#include "parallel.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
 #define ORBITQUANT_STQ_X86
@@ -38,38 +36,6 @@ void check(std::int64_t outputs, std::int64_t inputs, int bits) {
   if (outputs <= 0 || inputs <= 0 || outputs % kTile != 0 || inputs % kTile != 0) {
     throw std::invalid_argument("STQ dimensions must be positive multiples of 16");
   }
-}
-
-void run(const ParallelFor& parallel, std::int64_t count,
-         const std::function<void(std::int64_t)>& body) {
-  if (parallel) {
-    parallel(count, body);
-    return;
-  }
-  const auto threads =
-      std::min<std::int64_t>(count, std::max(1u, std::thread::hardware_concurrency()));
-  std::atomic<std::int64_t> next{0};
-  std::exception_ptr error;
-  std::mutex error_mutex;
-  const auto work = [&] {
-    try {
-      for (std::int64_t i; (i = next.fetch_add(1)) < count;) body(i);
-    } catch (...) {
-      const std::lock_guard<std::mutex> lock(error_mutex);
-      error = std::current_exception();
-      next = count;
-    }
-  };
-  std::vector<std::thread> pool;
-  pool.reserve(std::size_t(threads));
-  try {
-    for (std::int64_t i = 1; i < threads; ++i) pool.emplace_back(work);
-  } catch (const std::exception&) {
-    // The system allows no more threads: the ones that run share the work.
-  }
-  work();
-  for (auto& thread : pool) thread.join();
-  if (error) std::rethrow_exception(error);
 }
 
 std::int64_t tile_index(std::int64_t output, std::int64_t input, std::int64_t outputs,

@@ -112,7 +112,9 @@ if(ORBITQUANT_CUDA)
     torch-ext/torch_binding.cpp
     orbitquant_packed_matmul_cuda/packed_matmul.cu
     orbitquant_packed_matmul_cuda/stq_matmul.cu
-    orbitquant_stq/src/stq.cpp)
+    orbitquant_stq/src/rpbh.cu
+    orbitquant_stq/src/stq.cpp
+    orbitquant_stq/src/stq_product.cu)
   target_include_directories(orbitquant_cuda PRIVATE
     torch-ext orbitquant_stq/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
   # USE_CUDA opens the CUDA part of the stable headers.

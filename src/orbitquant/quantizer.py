@@ -9,6 +9,7 @@ import torch
 
 from orbitquant.adaln import RTNInt4Linear
 from orbitquant.checkpoint_streaming import (
+    ConversionDirectory,
     StreamingCheckpoint,
     build_diffusers_streaming_conversion,
     build_transformers_streaming_checkpoint,
@@ -230,6 +231,7 @@ class OrbitQuantizer(*_hf_base_classes()):
         self._diffusers_loaded_keys: list[str] | None = None
         self._diffusers_checkpoint_files: list[Any] = []
         self._diffusers_packed_state: dict[str, torch.Tensor] | None = None
+        self._diffusers_conversion_directory: ConversionDirectory | None = None
         self._diffusers_replaced_source_keys: set[str] = set()
         self.released_source_tensor_bytes = 0
         self.source_page_release_failures = 0
@@ -562,6 +564,7 @@ class OrbitQuantizer(*_hf_base_classes()):
                 adaln_module_names=self._transformers_adaln_module_names,
                 base_model_prefix=self._transformers_base_model_prefix,
                 quantization_device=self.quantization_device,
+                every_gpu=self._auto_quantization_device,
             )
             checkpoint_files.extend(map(str, streaming_checkpoint.packed_files))
             self._transformers_streaming_checkpoint = streaming_checkpoint
@@ -592,8 +595,10 @@ class OrbitQuantizer(*_hf_base_classes()):
                 orbit_module_bits=self._transformers_orbit_module_bits,
                 adaln_module_names=self._transformers_adaln_module_names,
                 quantization_device=self.quantization_device,
+                every_gpu=self._auto_quantization_device,
             )
             self._diffusers_packed_state = conversion.packed_state
+            self._diffusers_conversion_directory = conversion.directory
             self._diffusers_replaced_source_keys = set(conversion.replaced_source_keys)
             self.released_source_tensor_bytes = conversion.source_tensor_bytes
         if (
@@ -655,6 +660,9 @@ class OrbitQuantizer(*_hf_base_classes()):
             self._diffusers_loaded_keys = None
             self._diffusers_checkpoint_files = []
             self._diffusers_packed_state = None
+            if self._diffusers_conversion_directory is not None:
+                self._diffusers_conversion_directory.cleanup()
+                self._diffusers_conversion_directory = None
             self._diffusers_replaced_source_keys = set()
             self._transformers_orbit_module_names = []
             self._transformers_orbit_module_bits = {}

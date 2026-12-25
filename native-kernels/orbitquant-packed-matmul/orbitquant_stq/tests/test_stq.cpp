@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "orbitquant/rpbh.h"
 #include "orbitquant/stq.h"
 
 using namespace orbitquant::stq;
@@ -191,6 +192,72 @@ void test_validation() {
   }
 }
 
+std::uint64_t hash(const Rpbh& rotation) {
+  std::uint64_t value = 0xcbf29ce484222325;
+  const auto add = [&](std::uint32_t byte) { value = (value ^ byte) * 0x100000001b3; };
+  for (const std::int32_t at : rotation.permutation) {
+    for (int shift = 0; shift < 32; shift += 8) add(std::uint32_t(at) >> shift & 255);
+  }
+  for (const std::int8_t sign : rotation.signs) add(std::uint8_t(sign));
+  return value;
+}
+
+void test_rotation_tables() {
+  // FNV-1a of the INT32 permutation and the INT8 signs that orbitquant.rotations makes.
+  const struct {
+    std::int64_t dim;
+    std::uint64_t seed;
+    std::int64_t block;
+    std::uint64_t hash;
+  } cases[] = {
+      {1, 0, 1, 0xe4bb64d9252a59fe},
+      {16, 0, 16, 0x92a42888974a1561},
+      {4096, 0, 4096, 0x509afec8cf12c9a1},
+      {3360, kPreRotationSeedOffset, 32, 0x6feaa5daabfd146d},
+      {12288, (std::uint64_t(1) << 32) + 5, 4096, 0x770d4d5580f44d73},
+  };
+  for (const auto& c : cases) {
+    const Rpbh rotation = make_rpbh(c.dim, c.seed);
+    REQUIRE(rotation.block == c.block);
+    REQUIRE(hash(rotation) == c.hash);
+  }
+  REQUIRE(make_rpbh(48, 1, 4).block == 4);
+  for (const std::int64_t block : {3, 32, -16}) {
+    bool refused = false;
+    try {
+      make_rpbh(48, 1, block);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    REQUIRE(refused);
+  }
+}
+
+void test_rotation() {
+  const Rpbh rotation = make_rpbh(48, 7);
+  const int dim = 48, rows = 3, block = int(rotation.block);
+  std::mt19937 rng(1);
+  std::normal_distribution<float> normal;
+  std::vector<float> x(rows * dim), out(x.size());
+  for (auto& value : x) value = normal(rng);
+  rotate(x.data(), rows, rotation, out.data());
+  for (int row = 0; row < rows; ++row) {
+    for (int i = 0; i < dim; ++i) {
+      double expected = 0.0;
+      for (int j = 0; j < block; ++j) {
+        int ones = 0;
+        for (int both = i % block & j; both != 0; both >>= 1) ones += both & 1;
+        const int at = i / block * block + j;
+        const double value = double(rotation.signs[at]) * x[row * dim + rotation.permutation[at]];
+        expected += ones % 2 == 0 ? value : -value;
+      }
+      REQUIRE(std::fabs(out[row * dim + i] - expected / std::sqrt(block)) < 1e-5);
+    }
+  }
+  rotate(x.data(), rows, rotation, x.data());
+  REQUIRE(x == out);
+}
+
 }  // namespace
 
 int main() {
@@ -198,6 +265,8 @@ int main() {
   test_slots();
   test_validation();
   test_encode_survives_nan();
+  test_rotation_tables();
+  test_rotation();
   const double limits[] = {0.075, 0.020, 0.0053};
   for (int bits = 2; bits <= 4; ++bits) {
     test_decode(bits);

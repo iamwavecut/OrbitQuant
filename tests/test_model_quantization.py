@@ -1,3 +1,6 @@
+import copy
+import threading
+
 import pytest
 import torch
 
@@ -286,6 +289,31 @@ def test_quantize_linear_modules_component_staging_moves_model_once():
     assert summary.source_linear_device_counts == {"cpu": 3}
     assert summary.module_device_transfer_count == 0
     assert isinstance(model.transformer_blocks[0]["attn"]["to_q"], OrbitQuantLinear)
+
+
+def test_quantize_linear_modules_gives_the_same_model_on_several_devices(monkeypatch):
+    torch.manual_seed(0)
+    config = OrbitQuantConfig(block_size=8, target_policy="universal")
+    source = torch.nn.ModuleDict({f"layer_{i}": torch.nn.Linear(32, 16) for i in range(9)})
+    models = [copy.deepcopy(source), copy.deepcopy(source)]
+    summaries = [quantize_linear_modules(models[0], config, quantization_device="cpu")]
+    threads = set()
+    from_linear = OrbitQuantLinear.from_linear.__func__
+
+    def recording(cls, *args, **kwargs):
+        threads.add(threading.current_thread().name)
+        return from_linear(cls, *args, **kwargs)
+
+    monkeypatch.setattr(OrbitQuantLinear, "from_linear", classmethod(recording))
+    monkeypatch.setattr(
+        modeling_module, "quantization_devices", lambda device, every_gpu: [device, device, device]
+    )
+    summaries.append(quantize_linear_modules(models[1], config, quantization_device="cpu"))
+    assert threads and threading.current_thread().name not in threads
+    assert summaries[0].quantized_modules == summaries[1].quantized_modules != []
+    expected, actual = (model.state_dict() for model in models)
+    assert expected.keys() == actual.keys()
+    assert all(torch.equal(actual[name], tensor) for name, tensor in expected.items())
 
 
 def test_quantize_linear_modules_rejects_unknown_staging_mode():

@@ -18,6 +18,7 @@ from orbitquant.linear_adapters import (
     is_unregistered_linear_candidate,
     linear_module_spec,
 )
+from orbitquant.parallel import map_in_order, quantization_devices
 from orbitquant.policies import PolicyDecision, classify_linear_modules, resolve_target_policy
 from orbitquant.policies.lowbit_protection import apply_lowbit_protection
 from orbitquant.progress import quantization_progress
@@ -321,63 +322,64 @@ def quantize_linear_modules(
             _record_source_linear_device(summary, module)
             if decision.action in {"orbitquant", "adaln_int4_rtn"}:
                 weights += module.weight.numel()
-    progress = quantization_progress(weights, borrowed_device or target_device)
+    # Several GPUs work on tiles as well, and then the results move to the target.
+    devices = [borrowed_device]
+    if staging_mode == "streaming" and not synchronize_per_module and target_device is not None:
+        gpus = quantization_devices(target_device, every_gpu=quantization_device == "auto")
+        devices = gpus if len(gpus) > 1 else devices
+    label = borrowed_device or target_device
+    progress = quantization_progress(
+        weights, label if len(devices) == 1 else f"{len(devices)} GPUs"
+    )
 
     if target_device is not None and staging_mode == "component":
         _move_module_to_device(
             model, target_device, summary, synchronize=synchronize_per_module
         )
 
+    def quantized(name: str, device: torch.device | None) -> tuple[torch.nn.Module, float]:
+        module, decision = model.get_submodule(name), decisions[name]
+        if len(devices) == 1 and target_device is not None and staging_mode == "streaming":
+            _move_module_to_device(
+                module, target_device, summary, synchronize=synchronize_per_module
+            )
+        module_started_at = time.perf_counter()
+        module_config, layer = config, RTNInt4Linear
+        if decision.action == "orbitquant":
+            layer = OrbitQuantLinear
+            if decision.weight_bits is not None and decision.weight_bits != config.weight_bits:
+                module_config = dataclasses.replace(config, weight_bits=decision.weight_bits)
+        replacement = layer.from_linear(
+            module, config=module_config, module_name=name, quantization_device=device
+        )
+        if synchronize_per_module:
+            _synchronize_if_needed(_first_tensor_device(replacement))
+        return replacement, time.perf_counter() - module_started_at
+
+    selected = []
     for name, decision in decisions.items():
         module = model.get_submodule(name)
         if not is_linear_module(module):
             continue
-        if decision.action == "orbitquant":
-            if target_device is not None and staging_mode == "streaming":
-                _move_module_to_device(
-                    module, target_device, summary, synchronize=synchronize_per_module
-                )
-            module_started_at = time.perf_counter()
-            module_config = config
-            if decision.weight_bits is not None and decision.weight_bits != config.weight_bits:
-                module_config = dataclasses.replace(config, weight_bits=decision.weight_bits)
-            replacement = OrbitQuantLinear.from_linear(
-                module,
-                config=module_config,
-                module_name=name,
-                quantization_device=borrowed_device,
-            )
-            if synchronize_per_module:
-                _synchronize_if_needed(_first_tensor_device(replacement))
-            summary.orbitquant_seconds += time.perf_counter() - module_started_at
-            _record_orbitquant_buffers(summary, replacement)
-            parent, child_name = _parent_and_child(model, name)
-            _set_child(parent, child_name, replacement)
-            summary.quantized_modules.append(name)
-            progress.update(module.weight.numel())
-        elif decision.action == "adaln_int4_rtn":
-            if target_device is not None and staging_mode == "streaming":
-                _move_module_to_device(
-                    module, target_device, summary, synchronize=synchronize_per_module
-                )
-            module_started_at = time.perf_counter()
-            replacement = RTNInt4Linear.from_linear(
-                module,
-                config=config,
-                module_name=name,
-                quantization_device=borrowed_device,
-            )
-            if synchronize_per_module:
-                _synchronize_if_needed(_first_tensor_device(replacement))
-            summary.adaln_seconds += time.perf_counter() - module_started_at
-            _record_adaln_buffers(summary, replacement)
-            parent, child_name = _parent_and_child(model, name)
-            _set_child(parent, child_name, replacement)
-            summary.adaln_modules.append(name)
-            progress.update(module.weight.numel())
+        if decision.action in {"orbitquant", "adaln_int4_rtn"}:
+            selected.append(name)
         else:
             _apply_dtype_override(module, decision)
             summary.skipped_modules.append(name)
+    for name, (replacement, seconds) in map_in_order(quantized, selected, devices):
+        if len(devices) > 1:
+            _move_module_to_device(replacement, target_device, summary, synchronize=False)
+        if decisions[name].action == "orbitquant":
+            summary.orbitquant_seconds += seconds
+            _record_orbitquant_buffers(summary, replacement)
+            summary.quantized_modules.append(name)
+        else:
+            summary.adaln_seconds += seconds
+            _record_adaln_buffers(summary, replacement)
+            summary.adaln_modules.append(name)
+        progress.update(model.get_submodule(name).weight.numel())
+        parent, child_name = _parent_and_child(model, name)
+        _set_child(parent, child_name, replacement)
 
     progress.close()
     if target_device is not None:

@@ -14,6 +14,9 @@ if "ORBITQUANT_KERNELS_CACHE" not in os.environ:
         os.environ.setdefault("ORBITQUANT_NATIVE_DIR", str(_compiled))
     os.environ["ORBITQUANT_KERNELS_CACHE"] = tempfile.mkdtemp(prefix="orbitquant-test-kernels-")
 
+# Conversions that a test interrupts must not end up in the user's cache.
+os.environ["ORBITQUANT_CONVERSION_DIR"] = tempfile.mkdtemp(prefix="orbitquant-test-conversions-")
+
 
 @pytest.fixture(autouse=True)
 def _clear_backend_availability_cache():

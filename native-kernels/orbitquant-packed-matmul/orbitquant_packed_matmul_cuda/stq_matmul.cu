@@ -1,12 +1,15 @@
-// STQ weight tiles on CUDA: the decoder to dense weights, and the INT8 product for a few rows of
-// activations, which reads the tiles directly instead of expanding the whole weight first.
+// STQ weight tiles on CUDA: the decoder to dense weights, the product of INT8 activations and
+// tiles, and the rotation that quantizes the activations.
 #include "../torch-ext/torch_binding.h"
 #include "../torch-ext/torch_stable_cuda.h"
 
 #include <cstdint>
+#include <optional>
 #include <type_traits>
 
+#include "orbitquant/rpbh_cuda.h"
 #include "orbitquant/stq.h"
+#include "orbitquant/stq_product.h"
 
 namespace stq = orbitquant::stq;
 using torch::headeronly::ScalarType;
@@ -14,96 +17,6 @@ using torch::headeronly::ScalarType;
 namespace {
 
 constexpr int kThreads = 256;
-constexpr int kMaxRows = 8;
-
-__device__ __forceinline__ float bfloat16_value(uint16_t bits) {
-  return __uint_as_float(uint32_t(bits) << 16);
-}
-
-// INT8 codes of four consecutive slots as one word. `high` and `low` hold 64 bits of the stream
-// that start with the window of slot 0; `first` is 0 or 4.
-template <int kBits>
-__device__ __forceinline__ int four_codes(uint32_t high, uint32_t low, int first, float factor) {
-  constexpr stq::Format f = stq::format(kBits);
-  int codes[4];
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const int shift = (first + i) / f.values_per_window * f.fresh_bits();
-    const uint32_t window =
-        shift <= 16 ? high >> (16 - shift) : __funnelshift_l(low, high, shift) >> 16;
-    codes[i] = __float2int_rn(
-        stq::decode_window(f, window & ((1u << f.window_bits) - 1u), i % f.values_per_window) *
-        factor);
-  }
-  return int(__byte_perm(
-      __byte_perm(codes[0], codes[1], 0x0040), __byte_perm(codes[2], codes[3], 0x0040), 0x5410));
-}
-
-// A block computes one row of tiles (16 outputs) for `kRows` rows of activations. Its warps share
-// the tiles. A lane decodes the same eight consecutive slots of every tile: the weights of outputs
-// lane / 4 and lane / 4 + 8 for inputs i, i + 1, i + 8 and i + 9 with i = 2 * (lane % 4).
-template <int kBits, int kRows, typename T>
-__global__ void orbitquant_stq_rows_kernel(
-    T *__restrict__ out, const int8_t *__restrict__ x, const float *__restrict__ x_scales,
-    const uint32_t *__restrict__ packed, const float *__restrict__ row_scales,
-    const uint16_t *__restrict__ row_scales_bf16, const T *__restrict__ bias, float factor,
-    float scale, int rows, int columns) {
-  constexpr stq::Format f = stq::format(kBits);
-  constexpr int kWords = f.tile_words(), kWarps = kThreads / 32;
-  constexpr int kLaneBits = 8 * kBits, kTileBits = 32 * kWords;
-  __shared__ int partial[kWarps][kRows * stq::kTile];
-  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, pair = lane % 4;
-  const int start = (lane * kLaneBits + f.fresh_bits() - 16 + kTileBits) % kTileBits;
-  const int first = start / 32, offset = start % 32, second = first + 1 == kWords ? 0 : first + 1;
-  const uint32_t *tiles = packed + size_t(blockIdx.x) * columns * kWords;
-  const int first_row = blockIdx.y * kRows;
-  const uint32_t *inputs = reinterpret_cast<const uint32_t *>(x) +
-                           size_t(first_row) * columns * 4 + pair / 2;
-  const uint32_t halves = pair % 2 ? 0x7632u : 0x5410u;
-  int low_sums[kRows] = {}, high_sums[kRows] = {};
-  for (int t = warp; t < columns; t += kWarps) {
-    const uint32_t *tile = tiles + size_t(t) * kWords;
-    const uint32_t next = tile[second];
-    const uint32_t high = __funnelshift_l(next, tile[first], offset), low = next << offset;
-    const int low_codes = four_codes<kBits>(high, low, 0, factor);
-    const int high_codes = four_codes<kBits>(high, low, 4, factor);
-#pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-      if (first_row + r < rows) {
-        const uint32_t *at = inputs + (size_t(r) * columns + t) * 4;
-        const int values = int(__byte_perm(at[0], at[2], halves));
-        low_sums[r] = __dp4a(values, low_codes, low_sums[r]);
-        high_sums[r] = __dp4a(values, high_codes, high_sums[r]);
-      }
-    }
-  }
-#pragma unroll
-  for (int r = 0; r < kRows; ++r) {
-#pragma unroll
-    for (int step = 1; step <= 2; step *= 2) {
-      low_sums[r] += __shfl_xor_sync(0xffffffffu, low_sums[r], step);
-      high_sums[r] += __shfl_xor_sync(0xffffffffu, high_sums[r], step);
-    }
-    if (pair == 0) {
-      partial[warp][r * stq::kTile + lane / 4] = low_sums[r];
-      partial[warp][r * stq::kTile + lane / 4 + 8] = high_sums[r];
-    }
-  }
-  __syncthreads();
-  const int at = threadIdx.x, row = first_row + at / stq::kTile;
-  if (at >= kRows * stq::kTile || row >= rows) return;
-  int sum = 0;
-#pragma unroll
-  for (int w = 0; w < kWarps; ++w) sum += partial[w][at];
-  // The rounding of matmul_int8_scaled_with_triton, so that the row count changes no result.
-  const int output = blockIdx.x * stq::kTile + at % stq::kTile;
-  const float row_scale =
-      row_scales ? row_scales[output] : bfloat16_value(row_scales_bf16[output]);
-  const float scaled = __fmul_rn(__fmul_rn(float(sum), x_scales[row]), row_scale);
-  const float value = bias ? __fmaf_rn(scaled, scale, static_cast<float>(bias[output]))
-                           : __fmul_rn(scaled, scale);
-  out[size_t(row) * gridDim.x * stq::kTile + output] = static_cast<T>(value);
-}
 
 // Each thread writes four consecutive inputs of one output.
 template <int kBits, typename T>
@@ -149,27 +62,41 @@ void dispatch_bits(int64_t bits, Function &&function) {
   }
 }
 
-template <int kBits, typename T>
-void launch_rows(OrbitQuantTensor &out, OrbitQuantTensor const &x, OrbitQuantTensor const &x_scales,
-                 const uint32_t *packed, OrbitQuantTensor const &row_scales,
-                 OrbitQuantTensor const &bias, bool has_bias, double scale) {
-  const int rows = int(x.size(0)), columns = int(x.size(1) / stq::kTile);
-  const unsigned bands = unsigned(out.size(1) / stq::kTile), groups = unsigned(rows + 3) / 4;
-  const bool wide = row_scales.scalar_type() == ScalarType::Float;
-  const float *scales = wide ? row_scales.mutable_data_ptr<float>() : nullptr;
-  const auto *scales_bf16 =
-      wide ? nullptr : reinterpret_cast<const uint16_t *>(row_scales.data_ptr());
-  const T *offsets = has_bias ? bias.mutable_data_ptr<T>() : nullptr;
-  const auto stream = orbitquant::cuda::current_stream();
-  if (rows == 1) {
-    orbitquant_stq_rows_kernel<kBits, 1, T><<<bands, kThreads, 0, stream>>>(
-        out.mutable_data_ptr<T>(), x.mutable_data_ptr<int8_t>(), x_scales.mutable_data_ptr<float>(),
-        packed, scales, scales_bf16, offsets, stq::int8_factor(kBits), float(scale), rows, columns);
-  } else {
-    orbitquant_stq_rows_kernel<kBits, 4, T><<<dim3(bands, groups), kThreads, 0, stream>>>(
-        out.mutable_data_ptr<T>(), x.mutable_data_ptr<int8_t>(), x_scales.mutable_data_ptr<float>(),
-        packed, scales, scales_bf16, offsets, stq::int8_factor(kBits), float(scale), rows, columns);
+std::optional<stq::ValueType> value_type(OrbitQuantTensor const &tensor) {
+  switch (tensor.scalar_type()) {
+    case ScalarType::Float:
+      return stq::ValueType::kFloat32;
+    case ScalarType::BFloat16:
+      return stq::ValueType::kBfloat16;
+    case ScalarType::Half:
+      return stq::ValueType::kFloat16;
+    default:
+      return std::nullopt;
   }
+}
+
+bool is_aligned(OrbitQuantTensor const &tensor, uintptr_t bytes) {
+  return reinterpret_cast<uintptr_t>(tensor.data_ptr()) % bytes == 0;
+}
+
+bool is_vector(OrbitQuantTensor const &tensor, OrbitQuantTensor const &like, ScalarType type,
+               int64_t size) {
+  return tensor.device() == like.device() && tensor.is_contiguous() &&
+         tensor.scalar_type() == type && tensor.numel() == size;
+}
+
+// Checks what the rotation kernels read, and returns the device tables of the rotation.
+stq::cuda::RotationTables rotation_tables(OrbitQuantTensor const &x,
+                                          OrbitQuantTensor const &permutation,
+                                          OrbitQuantTensor const &signs, int64_t block) {
+  STD_TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.dim() == 2 && value_type(x),
+                  "x must be a contiguous CUDA matrix of float32, float16 or bfloat16");
+  STD_TORCH_CHECK(is_vector(permutation, x, ScalarType::Int, x.size(1)),
+                  "permutation must be one contiguous int32 per input");
+  STD_TORCH_CHECK(is_vector(signs, x, ScalarType::Char, x.size(1)),
+                  "signs must be one contiguous int8 per input");
+  return {permutation.mutable_data_ptr<int32_t>(), signs.mutable_data_ptr<int8_t>(), x.size(1),
+          block};
 }
 
 template <int kBits, typename T>
@@ -184,44 +111,98 @@ void launch_decode(OrbitQuantTensor &out, const uint32_t *packed,
 
 }  // namespace
 
-void matmul_stq_rows(OrbitQuantTensor &out, OrbitQuantTensor const &x,
-                     OrbitQuantTensor const &x_scales, OrbitQuantTensor const &packed,
-                     OrbitQuantTensor const &row_scales, OrbitQuantTensor const &bias,
-                     bool has_bias, double scale, int64_t bits) {
+void matmul_stq(OrbitQuantTensor &out, OrbitQuantTensor const &x, OrbitQuantTensor const &x_scales,
+                OrbitQuantTensor const &packed, OrbitQuantTensor const &row_scales,
+                OrbitQuantTensor const &bias, bool has_bias, OrbitQuantTensor const &workspace,
+                double scale, int64_t bits) {
   STD_TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.scalar_type() == ScalarType::Char &&
-                      x.dim() == 2 && reinterpret_cast<uintptr_t>(x.data_ptr()) % 4 == 0,
+                      x.dim() == 2 && is_aligned(x, 4),
                   "x must be a contiguous, 4-byte aligned CUDA INT8 matrix");
   const int64_t rows = x.size(0);
-  STD_TORCH_CHECK(rows >= 1 && rows <= kMaxRows, "matmul_stq_rows takes 1 to 8 rows");
   const auto on_device = [&](OrbitQuantTensor const &tensor) {
     return tensor.device() == x.device() && tensor.is_contiguous();
   };
-  STD_TORCH_CHECK(on_device(out) && out.dim() == 2 && out.size(0) == rows &&
-                      (out.scalar_type() == ScalarType::BFloat16 ||
-                       out.scalar_type() == ScalarType::Half),
-                  "out must be a contiguous BF16 or FP16 matrix with the rows of x");
-  STD_TORCH_CHECK(on_device(x_scales) && x_scales.scalar_type() == ScalarType::Float &&
-                      x_scales.numel() == rows,
+  STD_TORCH_CHECK(on_device(out) && out.dim() == 2 && out.size(0) == rows && value_type(out),
+                  "out must be a contiguous floating point matrix with the rows of x");
+  STD_TORCH_CHECK(is_vector(x_scales, x, ScalarType::Float, rows),
                   "x_scales must be one contiguous float32 per row");
   STD_TORCH_CHECK(on_device(row_scales) && row_scales.numel() == out.size(1) &&
-                      (row_scales.scalar_type() == ScalarType::Float ||
-                       row_scales.scalar_type() == ScalarType::BFloat16),
-                  "row_scales must be one contiguous float32 or bfloat16 per output");
-  STD_TORCH_CHECK(!has_bias || (on_device(bias) && bias.scalar_type() == out.scalar_type() &&
-                                bias.numel() == out.size(1)),
+                      value_type(row_scales),
+                  "row_scales must be one contiguous floating point value per output");
+  STD_TORCH_CHECK(!has_bias || is_vector(bias, x, out.scalar_type(), out.size(1)),
                   "bias must be one contiguous value of the output type per output");
-  STD_TORCH_CHECK(packed.device() == x.device(), "packed must be on the device of x");
-  const uint32_t *words = packed_words(packed, out.size(1), x.size(1), int(bits));
+  STD_TORCH_CHECK(packed.device() == x.device() && is_aligned(packed, 16),
+                  "packed must be 16-byte aligned on the device of x");
+  packed_words(packed, out.size(1), x.size(1), int(bits));
+  const size_t scratch = stq::cuda::product_workspace_bytes(rows, x.size(1));
+  STD_TORCH_CHECK(scratch == 0 ||
+                      (on_device(workspace) && workspace.scalar_type() == ScalarType::Char &&
+                       size_t(workspace.numel()) >= scratch && is_aligned(workspace, 16)),
+                  "workspace must be 16-byte aligned INT8 values for every block of 8 rows and 64 "
+                  "inputs");
   const orbitquant::cuda::DeviceGuard guard(x);
-  dispatch_bits(bits, [&](auto width) {
-    constexpr int kBits = decltype(width)::value;
-    if (out.scalar_type() == ScalarType::BFloat16) {
-      launch_rows<kBits, c10::BFloat16>(out, x, x_scales, words, row_scales, bias, has_bias, scale);
-    } else {
-      launch_rows<kBits, c10::Half>(out, x, x_scales, words, row_scales, bias, has_bias, scale);
-    }
-  });
-  STD_CUDA_KERNEL_LAUNCH_CHECK();
+  stq::cuda::Product product{};
+  product.x = x.mutable_data_ptr<int8_t>();
+  product.x_scales = x_scales.mutable_data_ptr<float>();
+  product.packed = packed.mutable_data_ptr<uint8_t>();
+  product.bits = int(bits);
+  product.order = stq::TileOrder::kOutputMajor;
+  product.output_scales = row_scales.data_ptr();
+  product.output_scales_type = *value_type(row_scales);
+  product.scale = float(scale);
+  product.bias = has_bias ? bias.data_ptr() : nullptr;
+  product.out = out.mutable_data_ptr();
+  product.type = *value_type(out);
+  product.rows = rows;
+  product.outputs = out.size(1);
+  product.inputs = x.size(1);
+  stq::cuda::multiply(product, scratch == 0 ? nullptr : workspace.mutable_data_ptr(),
+                      orbitquant::cuda::current_stream());
+}
+
+void rpbh_rotate(OrbitQuantTensor &out, OrbitQuantTensor const &x,
+                 OrbitQuantTensor const &permutation, OrbitQuantTensor const &signs,
+                 int64_t block) {
+  const auto tables = rotation_tables(x, permutation, signs, block);
+  STD_TORCH_CHECK(is_vector(out, x, x.scalar_type(), x.numel()),
+                  "out must be contiguous and have the type and the size of x");
+  const orbitquant::cuda::DeviceGuard guard(x);
+  stq::cuda::rotate(x.data_ptr(), *value_type(x), x.size(0), tables, out.mutable_data_ptr(),
+                    orbitquant::cuda::current_stream());
+}
+
+void rpbh_quantize(OrbitQuantTensor &codes, OrbitQuantTensor &scales, OrbitQuantTensor const &x,
+                   OrbitQuantTensor const &permutation, OrbitQuantTensor const &signs,
+                   int64_t block, OrbitQuantTensor const &boundaries,
+                   OrbitQuantTensor const &level_codes, double eps) {
+  const auto tables = rotation_tables(x, permutation, signs, block);
+  STD_TORCH_CHECK(is_vector(codes, x, ScalarType::Char, x.numel()) && is_aligned(codes, 4),
+                  "codes must be contiguous, 4-byte aligned int8 of the size of x");
+  STD_TORCH_CHECK(is_vector(scales, x, ScalarType::Float, x.size(0)),
+                  "scales must be one contiguous float32 per row");
+  const int64_t levels = level_codes.numel();
+  STD_TORCH_CHECK(levels == 0 ||
+                      (is_vector(level_codes, x, ScalarType::Char, levels) &&
+                       is_vector(boundaries, x, ScalarType::Float, levels - 1)),
+                  "a codebook has one int8 code per level and a float32 boundary between levels");
+  stq::cuda::ActivationTables table{};
+  if (levels > 0) {
+    table = {boundaries.mutable_data_ptr<float>(), level_codes.mutable_data_ptr<int8_t>(),
+             int(levels), float(eps)};
+  }
+  const orbitquant::cuda::DeviceGuard guard(x);
+  stq::cuda::quantize_activations(x.data_ptr(), *value_type(x), x.size(0), tables,
+                                  levels > 0 ? &table : nullptr, codes.mutable_data_ptr<int8_t>(),
+                                  scales.mutable_data_ptr<float>(),
+                                  orbitquant::cuda::current_stream());
+}
+
+// Whether the kernels above rotate rows of `dim` values in Hadamard blocks of `block` on the GPU of
+// `tensor`.
+bool rpbh_supports(OrbitQuantTensor const &tensor, int64_t dim, int64_t block) {
+  STD_TORCH_CHECK(tensor.is_cuda(), "rpbh_supports takes a CUDA tensor");
+  const orbitquant::cuda::DeviceGuard guard(tensor);
+  return stq::cuda::rotation_supported(dim, block);
 }
 
 void stq_decode(OrbitQuantTensor &out, OrbitQuantTensor const &packed,

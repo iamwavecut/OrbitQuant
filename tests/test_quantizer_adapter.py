@@ -1,4 +1,8 @@
+import errno
+import os
+import threading
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -6,7 +10,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from orbitquant import checkpoint_streaming
+from orbitquant import checkpoint_streaming, parallel
 from orbitquant.adaln import RTNInt4Linear
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.layers import OrbitQuantLinear
@@ -400,27 +404,48 @@ def test_transformers_streaming_conversion_preserves_mixed_module_bits(tmp_path)
     assert quantizer._transformers_orbit_module_bits == {}
 
 
-@pytest.mark.parametrize("weight_bits", [2, 4])
-def test_streaming_conversion_checks_the_disk_before_the_work(tmp_path, monkeypatch, weight_bits):
-    model = FluxTransformer2DModel()
-    orbit, adaln = "transformer_blocks.0.attn.to_q", "transformer_blocks.0.norm1.linear"
+ORBIT = [f"transformer_blocks.0.attn.{name}" for name in ("to_q", "to_k", "to_v")]
+ADALN = "transformer_blocks.0.norm1.linear"
+
+
+def _conversion(tmp_path, weight_bits=4, every_gpu=False, device=None):
     checkpoint = tmp_path / "model.safetensors"
-    save_file(
-        {f"{name}.weight": model.get_submodule(name).weight for name in (orbit, adaln)}, checkpoint
-    )
+    model = FluxTransformer2DModel()
+    for name in ("to_k", "to_v"):
+        model.transformer_blocks[0]["attn"][name] = torch.nn.Linear(16, 16)
+    if not checkpoint.exists():
+        weights = {f"{name}.weight": model.get_submodule(name).weight for name in (*ORBIT, ADALN)}
+        save_file(weights, checkpoint)
     config = OrbitQuantConfig(
         weight_bits=weight_bits, activation_bits=4, block_size=8, adaln_group_size=8
     )
+    return checkpoint_streaming._Conversion(
+        model, config, [checkpoint],
+        orbit_module_names=ORBIT, orbit_module_bits=None, adaln_module_names=[ADALN],
+        base_model_prefix="", quantization_device=device, every_gpu=every_gpu,
+        apply_transformers_mapping=False,
+    )  # fmt: skip
 
-    def convert(directory):
-        return checkpoint_streaming._convert_streaming_checkpoint(
-            model, config, [checkpoint],
-            orbit_module_names=[orbit], orbit_module_bits=None, adaln_module_names=[adaln],
-            base_model_prefix="", quantization_device=None, apply_transformers_mapping=False,
-            directory=directory,
-        )  # fmt: skip
 
-    whole = convert(None).packed_state
+def _tensors(files):
+    return {name: tensor for file in files for name, tensor in load_file(file).items()}
+
+
+def _same_tensors(first, second):
+    return first.keys() == second.keys() and all(
+        torch.equal(first[name], tensor) for name, tensor in second.items()
+    )
+
+
+def _converted(conversion, directory):
+    directory.mkdir()
+    return _tensors(conversion.run(directory, needs_files=True).packed_files)
+
+
+@pytest.mark.parametrize("weight_bits", [2, 4])
+def test_streaming_conversion_checks_the_disk_before_the_work(tmp_path, monkeypatch, weight_bits):
+    conversion = _conversion(tmp_path, weight_bits)
+    whole = _converted(conversion, tmp_path / "whole")
     needed = sum(
         tensor.nbytes for name, tensor in whole.items() if not name.endswith("row_norms")
     )
@@ -430,17 +455,164 @@ def test_streaming_conversion_checks_the_disk_before_the_work(tmp_path, monkeypa
     )
     directory = tmp_path / "parts"
     directory.mkdir()
-    with pytest.raises(RuntimeError, match="GB free; set TMPDIR"):
-        convert(directory)
+    with pytest.raises(RuntimeError, match="GB free; set ORBITQUANT_CONVERSION_DIR"):
+        conversion.run(directory, needs_files=True)
     assert not any(directory.iterdir())
 
     usage[0] = needed
     monkeypatch.setattr(checkpoint_streaming, "_PART_BYTES", 1)
-    files = convert(directory).packed_files
-    assert len(files) == 2
-    parts = {name: tensor for file in files for name, tensor in load_file(file).items()}
-    assert parts.keys() == whole.keys()
-    assert all(torch.equal(parts[name], tensor) for name, tensor in whole.items())
+    files = conversion.run(directory, needs_files=True).packed_files
+    assert len(files) == 4
+    assert _same_tensors(_tensors(files), whole)
+
+
+@pytest.mark.parametrize("free", [0, 1 << 40])
+def test_a_diffusers_conversion_does_without_the_disk(tmp_path, monkeypatch, free):
+    monkeypatch.setenv("ORBITQUANT_CONVERSION_DIR", str(tmp_path / "conversions"))
+    monkeypatch.setattr(checkpoint_streaming, "_PART_BYTES", 1)
+    monkeypatch.setattr(
+        checkpoint_streaming.shutil, "disk_usage", lambda path: SimpleNamespace(free=free)
+    )
+    conversion = _conversion(tmp_path)
+    whole = {name: tensor for item in ORBIT + [ADALN]
+             for name, tensor in conversion.convert(item, None).items()}
+    save, calls = checkpoint_streaming.save_file, []
+
+    def refuse_the_third(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 3:
+            raise OSError(errno.EDQUOT, "Disk quota exceeded")
+        save(*args, **kwargs)
+
+    monkeypatch.setattr(checkpoint_streaming, "save_file", refuse_the_third)
+    result = checkpoint_streaming.build_diffusers_streaming_conversion(
+        conversion.model,
+        conversion.config,
+        [tmp_path / "model.safetensors"],
+        orbit_module_names=ORBIT,
+        adaln_module_names=[ADALN],
+        quantization_device=None,
+    )
+    assert len(calls) == (3 if free else 0)
+    assert _same_tensors(result.packed_state, whole)
+    result.directory.cleanup()
+
+
+def test_an_interrupted_conversion_continues(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("ORBITQUANT_CONVERSION_DIR", str(tmp_path / "conversions"))
+    monkeypatch.setattr(checkpoint_streaming, "_PART_SECONDS", 0.0)
+    conversion = _conversion(tmp_path)
+    whole = _converted(conversion, tmp_path / "whole")
+    build = checkpoint_streaming.build_diffusers_streaming_conversion
+    converted = []
+    original = checkpoint_streaming._Conversion.convert
+
+    def convert(self, name, device):
+        converted.append(name)
+        if name == ORBIT[2] and converted.count(name) == 1:
+            raise KeyboardInterrupt
+        return original(self, name, device)
+
+    monkeypatch.setattr(checkpoint_streaming._Conversion, "convert", convert)
+    arguments = dict(
+        orbit_module_names=ORBIT, adaln_module_names=[ADALN], quantization_device=None
+    )
+    source = (conversion.model, conversion.config, [tmp_path / "model.safetensors"])
+    with pytest.raises(KeyboardInterrupt):
+        build(*source, **arguments)
+    assert "The same conversion continues" in caplog.text
+    (kept,) = (path for path in (tmp_path / "conversions").iterdir() if path.is_dir())
+    parts = sorted(kept.iterdir())
+    assert len(parts) == 2
+    # A file that the disk did not keep whole is made again.
+    parts[1].write_bytes(parts[1].read_bytes()[:-1])
+
+    converted.clear()
+    converted.append(ORBIT[2])
+    result = build(*source, **arguments)
+    assert converted == [ORBIT[2], ORBIT[1], ORBIT[2], ADALN]
+    assert result.directory.path == kept
+    assert _same_tensors(result.packed_state, whole)
+
+    # Another thread or process with the same conversion works in a directory of its own.
+    with ThreadPoolExecutor(1) as pool:
+        second = pool.submit(build, *source, **arguments).result()
+    assert second.directory.path != kept
+    assert _same_tensors(second.packed_state, whole)
+    second.directory.cleanup()
+
+    # The load after the conversion failed, and the user repeats it in the same process.
+    converted.clear()
+    again = build(*source, **arguments)
+    assert not converted
+    assert again.directory.path == kept
+    result.directory.cleanup()  # the late end of the first load
+    assert kept.is_dir()
+    assert _same_tensors(again.packed_state, whole)
+    again.directory.cleanup()
+    assert [path.suffix for path in (tmp_path / "conversions").iterdir()] == [".lock"]
+
+
+def test_another_source_or_setting_starts_a_new_conversion(tmp_path):
+    first = _conversion(tmp_path).identity()
+    assert first == _conversion(tmp_path).identity()
+    assert first != _conversion(tmp_path, weight_bits=3).identity()
+    os.utime(tmp_path / "model.safetensors", ns=(0, 0))
+    assert first != _conversion(tmp_path).identity()
+
+
+def test_every_gpu_converts_with_the_result_of_one(tmp_path, monkeypatch):
+    conversion = _conversion(tmp_path, every_gpu=True, device=torch.device("cuda"))
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    # The GPU 2 is in use by another program, and the GPU 3 cannot run the fast search.
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda device: (1_000 if device.index == 2 else 8 << 30, 0)
+    )
+    monkeypatch.setattr(
+        parallel, "stq_encoder", lambda device: "slow" if device.index == 3 else "fast"
+    )
+    used = set()
+    original = checkpoint_streaming._Conversion.convert
+    together = threading.Barrier(2, timeout=10)
+
+    def convert(self, name, device):
+        if len(used) < 2:
+            used.add(device)
+            together.wait()
+        return original(self, name, None)
+
+    monkeypatch.setattr(checkpoint_streaming._Conversion, "convert", convert)
+    state = _converted(conversion, tmp_path / "several")
+    assert used == {torch.device("cuda", 0), torch.device("cuda", 1)}
+    assert _same_tensors(state, _converted(_conversion(tmp_path), tmp_path / "one"))
+    assert parallel.quantization_devices(torch.device("cuda"), every_gpu=False) == [
+        torch.device("cuda")
+    ]
+    assert parallel.quantization_devices(torch.device("cuda:2"), every_gpu=True) == [
+        torch.device("cuda:2")
+    ]
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    assert parallel.quantization_devices(torch.device("cuda"), every_gpu=True) == [
+        torch.device("cuda")
+    ]
+
+
+@pytest.mark.parametrize("healthy", [1, 0])
+def test_a_gpu_without_memory_leaves_its_work_to_the_others(healthy):
+    devices = [torch.device("cuda", index) for index in range(3)]
+
+    def work(item, device):
+        if device.index >= healthy:
+            raise torch.OutOfMemoryError("full")
+        return item * 2
+
+    results = parallel.map_in_order(work, range(20), devices)
+    if healthy:
+        assert list(results) == [(item, item * 2) for item in range(20)]
+    else:
+        with pytest.raises(torch.OutOfMemoryError):
+            list(results)
 
 
 def test_pre_quantized_skeleton_accepts_packed_state_dict_strictly():

@@ -1,15 +1,20 @@
 # orbitquant_stq
 
-C++17 codec of STQ (Sushi Trellis Quant) weight tiles at 2, 3 and 4 bits. OrbitQuant uses it in
-its native CPU package. Other engines can link it to read OrbitQuant weights or to write STQ
-tiles of their own. The library has no dependency on PyTorch.
+C++17 library for STQ (Sushi Trellis Quant) weight tiles at 2, 3 and 4 bits: the codec, the CUDA
+product of INT8 activations and tiles, and the RPBH rotation of OrbitQuant. OrbitQuant uses it in its
+native libraries. Other engines can link it to run OrbitQuant weights or to write STQ tiles of their
+own. The library has no dependency on PyTorch.
 
 | Header | Contents |
 | --- | --- |
 | `orbitquant/stq_format.h` | Format constants and the decoder of one trellis window, for host and CUDA code |
 | `orbitquant/stq.h` | CPU encoder, decoder and tile reordering (`orbitquant::stq`) |
+| `orbitquant/rpbh.h` | RPBH rotations from the seed of a package, and a CPU implementation (`orbitquant::stq`) |
 | `orbitquant/stq_cuda.h` | CUDA encoder and decoders to INT8 and FP32 (`orbitquant::stq_cuda`) |
-| `orbitquant/stq_kernels.cuh` | The CUDA kernels, self-contained for run-time compilation with NVRTC |
+| `orbitquant/stq_product.h` | CUDA product of INT8 activations and tiles, without a dense weight (`orbitquant::stq_cuda`) |
+| `orbitquant/rpbh_cuda.h` | CUDA rotation, and activations quantized in the rotated basis (`orbitquant::stq_cuda`) |
+| `orbitquant/stq_kernels.cuh`, `stq_product.cuh`, `rpbh.cuh` | The CUDA kernels, without system headers for run-time compilation with NVRTC |
+| `orbitquant/stq_tile.cuh` | Device functions that decode a tile in the registers of your own kernels and multiply it. It defines no kernel, so several `.cu` files can include it |
 
 License: Apache-2.0, see `LICENSE`. `NOTICE` has the license of the format constants.
 
@@ -34,7 +39,7 @@ FetchContent_Declare(orbitquant_stq
 FetchContent_MakeAvailable(orbitquant_stq)
 ```
 
-Or install it and use `find_package(orbitquant_stq 1.0 REQUIRED)`:
+Or install it and use `find_package(orbitquant_stq 1.1 REQUIRED)`:
 
 ```bash
 cmake -S . -B build -DORBITQUANT_STQ_CUDA=ON
@@ -88,6 +93,44 @@ which gives weights of unit variance.
 - `kInputMajor`, `[in / 16][out / 16]`: sushi and NInfer.
 
 `reorder` converts one into the other without decoding.
+
+## Run an OrbitQuant layer
+
+A package stores the tiles in `packed_weight_indices` and one BF16 scale per output in `row_norms`.
+The output of the row `x` is
+
+```text
+y[o] = row_norms[o] / sqrt(in) * sum_i decode(...)[o][i] * (x R)[i] + bias[o]
+```
+
+`R` is `make_rpbh(in, rotation_seed, block)`, where `block` is the `block_size` of the package, or 0
+if that is `"paper"`. With two rounds, `x` is first rotated by
+`make_rpbh(in, rotation_seed + kPreRotationSeedOffset, block)`; `rotation_rounds="auto"` in the
+settings of a package means two rounds where the block is smaller than both 512 and `in`, and a
+package without the setting has one round.
+
+On CUDA:
+
+1. Copy the tables of the rotation to the device.
+2. `cuda::quantize_activations` rotates the rows of `x` and quantizes them to INT8, with one scale per
+   row. Without a codebook it makes 8-bit activations. The codebook of narrower activations comes from
+   `orbitquant.codebooks`: the boundaries of `get_codebook(in, bits)`, and the INT8 codes and their
+   scale from `fit_int8_centroid_surrogate`.
+3. `cuda::multiply` with `output_scales = row_norms` and
+   `scale = int8_scale(bits) / sqrt(in) * activation_scale`. `activation_scale` is the scale of the
+   codebook, or 1 without one.
+
+Layers that the package lists under `outlier_channels` keep these input channels outside the tiles:
+add the product with their BF16 columns.
+
+The kernels run from compute capability 6.0 on. Products of more than 4 rows are much faster on the
+tensor cores of 8.0 (Ampere) and newer, but only with code for them. nvcc takes an older generation
+by default: put 80 or newer into `CMAKE_CUDA_ARCHITECTURES` of your project.
+
+`cuda::rotation_supported` tells whether the Hadamard block of a rotation fits into the shared memory
+of the GPU. The rotation does not depend on the tiles: `cuda::rotate` applies it alone.
+
+## Scales
 
 `encode` takes weights of unit variance and `decode` returns them. The caller applies its own
 rotation and scales:

@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import torch
 
-from orbitquant.kernels.triton_cuda import _load_triton, fit_int8_centroid_surrogate
+from orbitquant.codebooks.int8_surrogate import fit_int8_centroid_surrogate
+from orbitquant.kernels.triton_cuda import _load_triton
 
 triton, tl = _load_triton()
 

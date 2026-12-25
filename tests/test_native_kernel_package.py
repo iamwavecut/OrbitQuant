@@ -158,6 +158,12 @@ def test_kernel_sources_expose_the_current_runtime_contract() -> None:
     assert "hw.perflevel0.physicalcpu" in cpu_threads_source
 
 
+def test_tile_header_defines_no_kernel() -> None:
+    """A program may include it in several .cu files, and a kernel would then be defined twice."""
+    headers = KERNEL_ROOT / "orbitquant_stq/include/orbitquant"
+    assert "__global__" not in (headers / "stq_tile.cuh").read_text(encoding="utf-8")
+
+
 def test_cuda_kernel_uses_wmma_for_supported_bf16_and_fp16_low_bit_modes() -> None:
     cuda_source = (KERNEL_ROOT / "orbitquant_packed_matmul_cuda/packed_matmul.cu").read_text(
         encoding="utf-8"
