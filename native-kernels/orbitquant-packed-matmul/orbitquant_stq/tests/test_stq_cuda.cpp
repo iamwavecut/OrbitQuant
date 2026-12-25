@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <tuple>
 #include <vector>
 
 #include "orbitquant/rpbh.h"
@@ -172,6 +173,47 @@ void test_rotation(std::int64_t dim, std::int64_t block) {
   }
 }
 
+// A row at an aligned address stays in registers, and at another one in shared memory. Both kinds
+// of kernels must write the same bits.
+void test_rotation_kernels(std::int64_t dim, std::int64_t block, std::int64_t rows) {
+  if (!cuda::rotation_supported(dim, block)) return;
+  const std::size_t count = std::size_t(rows * dim);
+  const Rpbh rotation = make_rpbh(dim, 5, block);
+  std::mt19937 rng(7);
+  std::normal_distribution<float> normal;
+  std::vector<float> x(count), boundaries(15);
+  for (std::size_t i = 0; i < count; ++i) {
+    // Rows of zeros, of tiny values and of integers, whose sums cancel, are among them.
+    const std::size_t kind = i / std::size_t(dim) % 4;
+    const float value = normal(rng);
+    x[i] = kind == 0 ? value : kind == 1 ? 0.0f : kind == 2 ? value * 1e-13f : std::rint(value);
+  }
+  for (int i = 0; i < 15; ++i) boundaries[i] = float(i - 7) * 0.3f / std::sqrt(float(dim));
+  std::vector<std::int8_t> levels(16);
+  for (int i = 0; i < 16; ++i) levels[i] = std::int8_t(i * 16 - 120);
+  const Device<std::int8_t> signs(rotation.signs), level_codes(levels);
+  const Device<std::int32_t> permutation(rotation.permutation);
+  const Device<float> level_boundaries(boundaries);
+  const cuda::RotationTables tables{permutation.data, signs.data, dim, rotation.block};
+  const cuda::ActivationTables codebook{level_boundaries.data, level_codes.data, 16, 1e-10f};
+  const auto run = [&](const float* rows_of_x) {
+    const Device<float> out(count), scales(rows), norms(rows);
+    const Device<std::int8_t> codes(count), book_codes(count);
+    const auto type = ValueType::kFloat32;
+    cuda::rotate(rows_of_x, type, rows, tables, out.data, nullptr);
+    cuda::quantize_activations(rows_of_x, type, rows, tables, nullptr, codes.data, scales.data,
+                               nullptr);
+    cuda::quantize_activations(rows_of_x, type, rows, tables, &codebook, book_codes.data,
+                               norms.data, nullptr);
+    return std::make_tuple(out.host(), scales.host(), norms.host(), codes.host(),
+                           book_codes.host());
+  };
+  std::vector<float> shifted(1);
+  shifted.insert(shifted.end(), x.begin(), x.end());
+  const Device<float> device_x(x), device_shifted(shifted);
+  REQUIRE(run(device_x.data) == run(device_shifted.data + 1));
+}
+
 void time_codec(int bits) {
   const int outputs = 1024, inputs = 4096;
   const double count = double(outputs) * inputs;
@@ -232,5 +274,12 @@ int main() {
   test_rotation(50240, 0);
   test_rotation(49152, 0);
   test_rotation(40000, 1);
+  for (const int rows : {4, 70}) {
+    test_rotation_kernels(48, 16, rows);
+    test_rotation_kernels(1536, 512, rows);
+    test_rotation_kernels(5120, 1024, rows);
+    test_rotation_kernels(8192, 8192, rows);
+    test_rotation_kernels(17408, 1024, rows);
+  }
   std::puts("ok");
 }
