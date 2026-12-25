@@ -276,14 +276,22 @@ int main() {
   // With these the cases take every kernel with every shape and size of its blocks that the library
   // picks on V100, RTX 2080 Ti, 3090, 4060 Ti, 4090, 5090 and PRO 6000.
   const int more[][2] = {
-      {1, 2304}, {1, 4480}, {1, 13184}, {2, 2304}, {2, 4480}, {2, 13184},
-      {16, 5376}, {24, 2688}, {24, 4224}, {104, 848}, {136, 592}, {136, 11008},
-      {256, 336}, {512, 176}, {512, 336}, {512, 368}, {512, 9088}, {600, 2688}};
+      {1, 1920}, {1, 3840}, {1, 4736}, {1, 6784}, {1, 14208}, {1, 16512}, {1, 25600}, {1, 28672},
+      {8, 1920}, {8, 3840}, {8, 4736}, {8, 6784}, {8, 14208}, {8, 16512}, {8, 25600}, {8, 28672},
+      {16, 1920}, {16, 2304}, {16, 5504}, {16, 13184}, {16, 20736}, {16, 21248}, {16, 27648},
+      {16, 30720}, {16, 31744}, {32, 2304}, {32, 3584}, {32, 4736}, {32, 13184}, {32, 16384},
+      {32, 18816}, {100, 656}, {100, 16384}, {100, 25600}, {160, 816}, {160, 21120}, {200, 304},
+      {200, 848}, {512, 336}};
   for (const auto& [rows, outputs] : more) {
     for (int bits = 2; bits <= 4; ++bits) {
       test_product(bits, TileOrder::kOutputMajor, rows, outputs);
     }
   }
+  // The kernels for the FP16 tensor cores of Volta pass their sums on after every 4096 inputs.
+  // These rows and outputs take both of them on V100.
+  test_product(4, TileOrder::kOutputMajor, 40, 2640, 4048);
+  test_product(4, TileOrder::kOutputMajor, 40, 2640, 8208);
+  test_product(4, TileOrder::kOutputMajor, 100, 2640, 8208);
   // Enough random tiles for all windows of the format.
   for (int bits = 2; bits <= 4; ++bits) {
     test_product(bits, TileOrder::kOutputMajor, 1, 4096, 1040);
@@ -307,5 +315,9 @@ int main() {
     test_rotation_kernels(8192, 8192, rows);
     test_rotation_kernels(17408, 1024, rows);
   }
+  // So many rows take other cells, or other stores, than a few.
+  test_rotation_kernels(1536, 512, 570);
+  test_rotation_kernels(2560, 512, 570);
+  test_rotation_kernels(24576, 8192, 260);
   std::puts("ok");
 }

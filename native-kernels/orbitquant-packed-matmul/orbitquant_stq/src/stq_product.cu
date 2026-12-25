@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "gpu.h"
 #include "orbitquant/stq.h"
 #include "orbitquant/stq_product.cuh"
 
@@ -20,13 +21,6 @@ unsigned blocks(std::int64_t items, std::int64_t per_block) {
   return unsigned((items + per_block - 1) / per_block);
 }
 
-int device_attribute(cudaDeviceAttr attribute) {
-  int device = 0, value = 0;
-  check(cudaGetDevice(&device));
-  check(cudaDeviceGetAttribute(&value, attribute, device));
-  return value;
-}
-
 // The compute capability of the code that runs on the current device, times 10. A newer GPU also
 // runs code for an older one, which has empty bodies in place of newer instructions.
 int code_version() {
@@ -35,31 +29,45 @@ int code_version() {
   return attributes.ptxVersion;
 }
 
-// The shape of a block: rows / 8 and bands of 16 outputs, of staged_product_kernel or tiles_kernel.
+// The shape of a block for many rows: rows / 8 and bands of 16 outputs, of tiles_kernel or of
+// staged_product_kernel, with either of its loops.
 struct Shape {
   int octets, bands;
-  bool staged = false;
+  enum { kTiles, kStaged, kTileByTile } kind = kTiles;
+};
+
+// How long a multiprocessor works on blocks of staged_product_kernel. It holds up to three blocks
+// of 128 rows or two of 256: `first` is the time of 1, 2 and 3 blocks, `more` what each further
+// group adds.
+struct Rounds {
+  int first[3], more;
 };
 
 // What a block takes time for. tiles_kernel decodes the tiles of each band, multiplies them by each
-// octet and loads each octet. A block of staged_product_kernel with 128 or 256 rows costs less when
-// its multiprocessor has several at a time: the costs are those of one round, of two rounds (only
-// for 128 rows), and of each of more.
+// octet and loads each octet.
 struct Costs {
-  int decode, multiply, load, staged_128[3], staged_256[2];
+  int decode, multiply, load;
+  Rounds staged_128, staged_256;
 };
-// Fitted to the times of RTX 3090, 4060 Ti and 4090, and to those of RTX 5090 and PRO 6000.
-constexpr Costs kCosts = {10, 3, 4, {432, 621, 270}, {559, 430}};
-constexpr Costs kBlackwellCosts = {12, 2, 12, {436, 610, 340}, {612, 594}};
+// Fitted to the times of RTX 3090, 4060 Ti and 4090, and to those of RTX 5090.
+constexpr Costs kCosts = {10, 3, 4, {{432, 550, 710}, 635}, {{500, 700}, 690}};
+constexpr Costs kBlackwellCosts = {12, 2, 12, {{436, 660, 905}, 850}, {{632, 1111}, 950}};
+// The other loop: the blocks that are left after full groups take less time, the groups more.
+constexpr Rounds kTileByTile128 = {{365, 458, 745}, 660}, kTileByTile256 = {{310, 740}, 735};
 
-// How long the busiest multiprocessor works if each one takes a block at a time.
+// How long the busiest multiprocessor works.
 std::int64_t cost(Shape shape, std::int64_t blocks, std::int64_t processors, const Costs& c) {
   const std::int64_t rounds = (blocks + processors - 1) / processors;
-  if (!shape.staged) {
+  if (shape.kind == Shape::kTiles) {
     return rounds * (shape.bands * (c.decode + c.multiply * shape.octets) + c.load * shape.octets);
   }
-  if (shape.octets == 32) return rounds == 1 ? c.staged_256[0] : rounds * c.staged_256[1];
-  return rounds <= 2 ? c.staged_128[rounds - 1] : rounds * c.staged_128[2];
+  const bool many = shape.octets == 32, other = shape.kind == Shape::kTileByTile;
+  const Rounds& r = other ? (many ? kTileByTile256 : kTileByTile128)
+                          : (many ? c.staged_256 : c.staged_128);
+  const std::int64_t group = many ? 2 : 3, groups = (rounds - 1) / group;
+  // Measured only for blocks that come after a full group.
+  if (other && groups == 0) return INT64_MAX;
+  return groups * r.more + r.first[(rounds - 1) % group];
 }
 
 template <int kBits>
@@ -69,9 +77,11 @@ struct Launcher {
   Epilogue epilogue;
   cudaStream_t stream;
   int version = code_version();
-  std::int64_t processors = device_attribute(cudaDevAttrMultiProcessorCount);
+  const Gpu& gpu = current_gpu(check);
+  std::int64_t processors = gpu.processors;
   // The GPU itself: it may run code for an older one.
-  bool blackwell = device_attribute(cudaDevAttrComputeCapabilityMajor) >= 10;
+  bool blackwell = gpu.generation >= 100, ada = gpu.generation == 89;
+  bool turing = version >= 75 && version < 80;
 
   std::int64_t grid(Shape shape, std::int64_t rows) const {
     return std::int64_t(blocks(rows, shape.octets * kOctet)) * blocks(tiles.bands, shape.bands);
@@ -95,46 +105,139 @@ struct Launcher {
     }
   }
 
-  // One row, or up to 8 rows on tensor cores, straight from the codes.
+  // The widest block of up to `most` bands with which the last round of blocks leaves few
+  // multiprocessors idle. A wide block decodes more tiles at a time.
+  int full_bands(int most, int percent) const {
+    for (; most > 1; most /= 2) {
+      const std::int64_t count = blocks(tiles.bands, most);
+      if (count * 100 >= blocks(count, processors) * processors * percent) break;
+    }
+    return most;
+  }
+  // Whether a multiprocessor has at most `count` blocks of these bands.
+  bool at_most(std::int64_t count, int bands) const {
+    return blocks(tiles.bands, bands) <= count * processors;
+  }
+
+  // The shapes for up to 32 rows are the fastest or close to it for weights outside the cache, by
+  // the times of all shapes for five matrices on RTX 5090, 4090, 4060 Ti, 3090, 2080 Ti and V100.
+  // Up to 8 rows are read straight from the codes: one row, or on tensor cores.
   template <class Inputs>
-  void run_few(std::int64_t rows, int max_bands) const {
-    static constexpr Shape kShapes[] = {{1, 1}, {1, 2}};
-    const Shape shape = cheapest(kShapes, max_bands, rows);
-    // Many small blocks fill the multiprocessors evenly, few ones only with more warps.
-    const int warps = grid(shape, rows) <= processors * (shape.bands == 1 ? 3 : 5) ? 16 : 8;
-    if (shape.bands == 1) {
-      run<Inputs, 1>(0, rows, 1, warps);
+  void run_few(std::int64_t rows) const {
+    int bands = full_bands(4, 86), warps;
+    if (blackwell) {
+      const bool small = at_most(4, 1);
+      bands = rows > 1 && small ? 1 : 2;
+      warps = rows > 1 ? (small ? 16 : 8) : at_most(1, 2) ? 32 : at_most(2, 2) ? 16 : 8;
+    } else if (ada && kBits == 4) {
+      // Ada decodes 4-bit tiles faster than it reads them.
+      if (bands < 4) bands = !at_most(4, 1) && at_most(12, 1) ? 2 : 1;
+      warps = at_most(bands == 4 ? 12 : 4, 1) ? 8 : 4;
+    } else if (bands == 4) {
+      warps = version < 75 || at_most(1, 4) ? 16 : 8;
+    } else if (bands == 2) {
+      warps = at_most(5, 2) || (ada && kBits == 3) ? 16 : 8;
     } else {
+      warps = ada && kBits > 2 ? 8 : 16;
+    }
+    if (bands == 4) {
+      run<Inputs, 4>(0, rows, 1, warps);
+    } else if (bands == 2) {
       run<Inputs, 2>(0, rows, 1, warps);
+    } else {
+      run<Inputs, 1>(0, rows, 1, warps);
     }
   }
 
-  template <int kRowWarps>
+  // 9 to 16 rows of the blocks of interleave_kernel, on tensor cores.
+  void run_two_octets(int first, std::int64_t rows) const {
+    const int bands = blackwell && at_most(4, 1) ? 1 : full_bands(2, 86);
+    if (kBits == 2 && bands == 2 && !turing) {
+      return run<Octets<2>, 2>(first, rows, 1, at_most(5, 2) ? 16 : 8);
+    }
+    if (bands == 2 && (blackwell || at_most(2, 2))) {
+      return run<Octets<2>>(first, rows, 2, blackwell ? 8 : 16);
+    }
+    const bool eight = at_most(10, 1) || (kBits == 3 && !turing);
+    const bool sixteen = at_most(2, 1) || (blackwell && at_most(4, 1));
+    run<Octets<2>>(first, rows, 1, sixteen ? 16 : eight ? 8 : 4);
+  }
+
+  // 17 to 32 rows.
+  void run_four_octets(int first, std::int64_t rows) const {
+    const bool small = blackwell && at_most(4, 1);
+    const int bands = small ? 1 : full_bands(4, blackwell ? 78 : 86);
+    const int warps = bands == 4 ? 16
+                      : bands == 2 ? (blackwell ? 8 : 16)
+                                   : (small || at_most(2, 1) ? 16 : at_most(3, 1) ? 8 : 4);
+    run<Octets<4>>(first, rows, bands, warps);
+  }
+
+  template <int kRowWarps, bool kTileByTile>
   void run_staged(int first, std::int64_t rows) const {
     const dim3 blocks_of(blocks(rows, kRowWarps * 64), blocks(tiles.bands, 4));
-    staged_product_kernel<kBits, kRowWarps><<<blocks_of, kRowWarps * 64u, 0, stream>>>(
+    staged_product_kernel<kBits, kRowWarps, kTileByTile><<<blocks_of, kRowWarps * 64u, 0, stream>>>(
         static_cast<const uint4*>(x), tiles, first, epilogue);
   }
 
-  // Rows of the blocks of interleave_kernel, on tensor cores.
+  // More rows.
   void run_octets(int first, std::int64_t rows) const {
-    static constexpr Shape kShapes[] = {
-        {2, 1}, {2, 2}, {4, 1}, {4, 2}, {8, 2}, {8, 4}, {16, 4},
-        {16, 4, true}, {32, 4, true}};  // these two need compute capability 8.0
-    const Shape shape = cheapest(kShapes, version >= 80 ? 9 : 7, rows);
-    if (shape.staged) {
-      return shape.octets == 16 ? run_staged<2>(first, rows) : run_staged<4>(first, rows);
+    if (rows <= 2 * kOctet) return run_two_octets(first, rows);
+    if (rows <= 4 * kOctet) return run_four_octets(first, rows);
+    static constexpr Shape kShapes[] = {{4, 1}, {4, 2}, {8, 2}, {8, 4}, {16, 4},
+                                        // These need compute capability 8.0.
+                                        {16, 4, Shape::kStaged},
+                                        {32, 4, Shape::kStaged},
+                                        // Slower on Blackwell, and no faster on RTX 4060 Ti.
+                                        {16, 4, Shape::kTileByTile},
+                                        {32, 4, Shape::kTileByTile}};
+    const int count = version < 80 ? 5 : blackwell || processors < 64 ? 7 : 9;
+    const Shape shape = cheapest(kShapes, count, rows);
+    if (shape.kind == Shape::kStaged) {
+      return shape.octets == 16 ? run_staged<2, false>(first, rows)
+                                : run_staged<4, false>(first, rows);
     }
-    const int warps = shape.bands == 1 && grid(shape, rows) > processors ? 8 : 16;
-    if (shape.octets == 2) {
-      run<Octets<2>>(first, rows, shape.bands, warps);
-    } else if (shape.octets == 4) {
-      run<Octets<4>>(first, rows, shape.bands, warps);
+    if (shape.kind == Shape::kTileByTile) {
+      return shape.octets == 16 ? run_staged<2, true>(first, rows)
+                                : run_staged<4, true>(first, rows);
+    }
+    if (shape.octets == 4) {
+      run<Octets<4>>(first, rows, shape.bands,
+                     shape.bands == 1 && grid(shape, rows) > processors ? 8 : 16);
     } else if (shape.octets == 8) {
       run<Octets<8>>(first, rows, shape.bands, 16);
     } else {
       run<Octets<16>>(first, rows, shape.bands, 8);
     }
+  }
+
+  // Rows of the blocks of volta_interleave_kernel.
+  template <int kRowWarps>
+  void run_volta(std::int64_t rows) const {
+    const auto kernel = volta_product_kernel<kBits, kRowWarps>;
+    constexpr std::size_t kShared = sizeof(VoltaShared<kRowWarps>);
+    check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kShared)));
+    const dim3 blocks_of(blocks(rows, kRowWarps * 32), blocks(tiles.bands, kVoltaBands));
+    kernel<<<blocks_of, kRowWarps * kVoltaBands * 32u, kShared, stream>>>(
+        static_cast<const uint4*>(x), tiles, epilogue);
+  }
+
+  // How many warps for rows a block of volta_product_kernel should have, 2 or 4, or 0 if integer
+  // dot products are faster than the FP16 tensor cores of Volta. The numbers are times on V100: of
+  // one block of 64 rows and of two at a time in a multiprocessor, of one of 128 rows, and of a
+  // block of run_dots.
+  int volta_row_warps(std::int64_t rows) const {
+    if (version < 70 || version >= 75 || rows <= 32) return 0;
+    const auto rounds = [&](int octets, int bands) {
+      return (grid(Shape{octets, bands}, rows) + processors - 1) / processors;
+    };
+    const std::int64_t small = rounds(8, 4), two = small / 2 * 207 + small % 2 * 133;
+    const std::int64_t dots = rounds(4, 1) * 28;
+    // Turing runs code for Volta, but has less shared memory for a block.
+    const bool fits = sizeof(VoltaShared<4>) <= std::size_t(gpu.shared);
+    const std::int64_t four = fits ? rounds(16, 4) * 185 : INT64_MAX;
+    if (dots < std::min(two, four)) return 0;
+    return two < four ? 2 : 4;
   }
 
   // The same without tensor cores.
@@ -160,17 +263,20 @@ void launch(const Product& p, void* workspace, cudaStream_t stream) {
   const Epilogue epilogue{p.out,   p.x_scales,  p.output_scales, p.bias, p.type, p.output_scales_type,
                           p.scale, int(p.rows), int(p.outputs)};
   Launcher<kBits> launcher{p.x, tiles, epilogue, stream};
-  if (p.rows == 1) return launcher.template run_few<OneRow>(1, 2);
+  if (p.rows == 1) return launcher.template run_few<OneRow>(1);
   if (launcher.version >= 75 && p.rows <= kOctet) {
-    // Two bands are slower on Blackwell.
-    return launcher.template run_few<FewRows>(p.rows, launcher.blackwell ? 1 : 2);
+    return launcher.template run_few<FewRows>(p.rows);
   }
 
+  const int volta = launcher.volta_row_warps(p.rows);
   const int groups = int(blocks(columns, kGroupTiles));
-  interleave_kernel<<<blocks(p.rows, kOctet) * unsigned(groups), 128, 0, stream>>>(
+  const auto interleave = volta > 0 ? volta_interleave_kernel : interleave_kernel;
+  interleave<<<blocks(p.rows, kOctet) * unsigned(groups), 128, 0, stream>>>(
       reinterpret_cast<const std::uint8_t*>(p.x), static_cast<std::uint32_t*>(workspace),
       int(p.rows), int(p.inputs), groups);
   launcher.x = workspace;
+  if (volta == 2) return launcher.template run_volta<2>(p.rows);
+  if (volta == 4) return launcher.template run_volta<4>(p.rows);
   if (launcher.version < 75) return launcher.run_dots(p.rows);
   // Whole blocks of the largest shape first, then the rest.
   const std::int64_t whole = p.rows / 256 * 256;

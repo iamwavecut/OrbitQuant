@@ -38,23 +38,36 @@ __device__ __forceinline__ std::uint32_t two_codes(std::uint32_t first, std::uin
   return value;
 }
 
-// INT8 codes of four consecutive slots. Their last window ends `late` bits before `bits` does.
+// 2^i, in memory: the compiler would turn a multiplication by a constant into a shift.
+static __constant__ const std::uint32_t kPowersOfTwo[18] = {
+    0x1,   0x2,   0x4,   0x8,    0x10,   0x20,   0x40,   0x80,   0x100,
+    0x200, 0x400, 0x800, 0x1000, 0x2000, 0x4000, 0x8000, 0x10000, 0x20000};
+
+// The window that ends `shift` bits before the end of `bits`. GPUs multiply integers at a higher
+// rate than they shift and mask them.
 template <int kBits>
-__device__ __forceinline__ std::uint32_t four_slot_codes(std::uint32_t bits, int late) {
+__device__ __forceinline__ std::uint32_t window_at(std::uint32_t bits, int shift) {
+  constexpr int kUnused = 32 - format(kBits).window_bits;
+  if (shift == 0) return bits & (0xffffffffu >> kUnused);
+  return bits * kPowersOfTwo[kUnused - shift] >> kUnused;
+}
+
+// The masked hashes of four consecutive slots. Their last window ends `late` bits before `bits`
+// does.
+template <int kBits>
+__device__ __forceinline__ void slot_hashes(std::uint32_t bits, int late,
+                                            std::uint32_t (&hashes)[4]) {
   constexpr Format f = format(kBits);
   constexpr Codebook c = codebook_constants(kBits);
-  std::uint32_t hashes[4];
 #pragma unroll
   for (int i = 0; i < 4; i += f.values_per_window) {
     const int shift = (3 - i) / f.values_per_window * f.fresh_bits() + late;
-    const std::uint32_t hash = ((bits >> shift) & ((1u << f.window_bits) - 1u)) * c.multiplier;
+    const std::uint32_t hash = window_at<kBits>(bits, shift) * c.multiplier;
     hashes[i] = hash & c.masks[0];
     if constexpr (f.values_per_window == 2) {
       hashes[i + 1] = __funnelshift_l(hash, hash, 3) & c.masks[1];
     }
   }
-  return __byte_perm(two_codes<kBits>(hashes[0], hashes[1]), two_codes<kBits>(hashes[2], hashes[3]),
-                     0x6420);
 }
 
 // The two words of a tile that hold the lane's eight slots. They are the weights of the outputs
@@ -77,23 +90,97 @@ struct LaneWindow {
     return make_uint2(tile[first], tile[second]);
   }
 
-  // The codes of outputs lane / 4 (x) and lane / 4 + 8 (y), one byte for each of the four inputs.
-  __device__ __forceinline__ uint2 codes(uint2 words) const {
+  // The masked hashes of the slots of outputs lane / 4 and lane / 4 + 8.
+  __device__ __forceinline__ void hashes(uint2 words, std::uint32_t (&low)[4],
+                                         std::uint32_t (&high)[4]) const {
     if constexpr (kBits == 4) {  // the offset is 16
-      return make_uint2(four_slot_codes<4>(__funnelshift_l(words.y, words.x, 16), 0),
-                        four_slot_codes<4>(words.y, 0));
+      slot_hashes<4>(__funnelshift_l(words.y, words.x, 16), 0, low);
+      slot_hashes<4>(words.y, 0, high);
     } else {
       const std::uint32_t bits = __funnelshift_l(words.y, words.x, offset);
+      slot_hashes<kBits>(bits, kBits == 2 ? 8 : 5, low);
       if constexpr (kBits == 2) {
-        return make_uint2(four_slot_codes<2>(bits, 8), four_slot_codes<2>(bits, 0));
+        slot_hashes<2>(bits, 0, high);
       } else {
-        const std::uint32_t late = __funnelshift_lc(words.y, words.x, offset + 7);
-        return make_uint2(four_slot_codes<3>(bits, 5), four_slot_codes<3>(late, 0));
+        slot_hashes<3>(__funnelshift_lc(words.y, words.x, offset + 7), 0, high);
       }
     }
   }
+
+  // The codes of outputs lane / 4 (x) and lane / 4 + 8 (y), one byte for each of the four inputs.
+  __device__ __forceinline__ uint2 codes(uint2 words) const {
+    std::uint32_t low[4], high[4];
+    hashes(words, low, high);
+    return make_uint2(__byte_perm(two_codes<kBits>(low[0], low[1]),
+                                  two_codes<kBits>(low[2], low[3]), 0x6420),
+                      __byte_perm(two_codes<kBits>(high[0], high[1]),
+                                  two_codes<kBits>(high[2], high[3]), 0x6420));
+  }
   __device__ __forceinline__ uint2 codes(const std::uint32_t* tile) const {
     return codes(words(tile));
+  }
+};
+
+// The same codes in less time: tensor cores add the halves of the hashes, as binary16. All 32 lanes
+// of a warp have to call `codes` for the same tile at the same time. Code for GPUs before compute
+// capability 7.5 decodes as LaneWindow does.
+template <int kBits>
+struct WarpWindow : LaneWindow<kBits> {
+  std::uint32_t even, odd;  // the lane's part of the second operand
+
+  // The first operand holds the four hashes of a result in its columns 2 * p, 2 * p + 1, 2 * p + 8
+  // and 2 * p + 9, with p = lane % 4. Column 2 * p of the product adds up the first two of these
+  // columns, column 2 * p + 1 the last two.
+  __device__ __forceinline__ explicit WarpWindow(int lane) : LaneWindow<kBits>(lane) {
+    // 32768, or 1 at 2 bits, where scaling in the same step would round other codes.
+    constexpr std::uint32_t kFactors = kBits == 2 ? 0x3C003C00 : 0x78007800;
+    const int column = lane / 4, first = lane % 4 * 2;
+    even = column == first ? kFactors : 0;
+    odd = column == first + 1 ? kFactors : 0;
+  }
+
+  __device__ __forceinline__ uint2 codes(uint2 words) const {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    return LaneWindow<kBits>::codes(words);
+#else
+    std::uint32_t low[4], high[4];
+    this->hashes(words, low, high);
+    return make_uint2(four_codes(low), four_codes(high));
+#endif
+  }
+  __device__ __forceinline__ uint2 codes(const std::uint32_t* tile) const {
+    return codes(this->words(tile));
+  }
+
+ private:
+  __device__ __forceinline__ std::uint32_t four_codes(const std::uint32_t (&hashes)[4]) const {
+    constexpr std::uint32_t kRound = kBits == 2 ? 0 : 0x5E005E00;  // 384 as in code_of
+    std::uint32_t first, second;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3, %4, %5}, {%6, %7}, "
+        "{%8, %8};"
+        : "=r"(first), "=r"(second)
+        : "r"(hashes[0]), "r"(hashes[2]), "r"(hashes[1]), "r"(hashes[3]), "r"(even), "r"(odd),
+          "r"(kRound));
+#else
+    asm("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3}, {%4}, {%5, %5};"
+        : "=r"(first), "=r"(second)
+        : "r"(hashes[0]), "r"(hashes[2]), "r"(even), "r"(kRound));
+    asm("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3}, {%4}, {%0, %1};"
+        : "+r"(first), "+r"(second)
+        : "r"(hashes[1]), "r"(hashes[3]), "r"(odd));
+#endif
+    if constexpr (kBits == 2) {
+      first = scale_two(first);
+      second = scale_two(second);
+    }
+    return __byte_perm(first, second, 0x6420);
+  }
+
+  // The last step of code_of<2> for the two halves of `sums`.
+  __device__ __forceinline__ static std::uint32_t scale_two(std::uint32_t sums) {
+    asm("fma.rn.f16x2 %0, %0, %1, %2;" : "+r"(sums) : "r"(0x79D179D1), "r"(0x5E005E00));
+    return sums;
   }
 };
 
@@ -120,6 +207,17 @@ __device__ __forceinline__ void multiply_tiles(int (&sums)[4], uint2 first, uint
                  : "+r"(sums[i / 2 * 2]), "+r"(sums[i / 2 * 2 + 1])
                  : "r"(codes[i / 2][i % 2]), "r"(i % 2 == 0 ? first_inputs : second_inputs));
   }
+#endif
+}
+
+// The same for one tile. Code for GPUs before compute capability 8.0 does nothing.
+__device__ __forceinline__ void multiply_tile(int (&sums)[4], uint2 codes, std::uint32_t inputs) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, "
+      "{%0, %1, %2, %3};"
+      : "+r"(sums[0]), "+r"(sums[1]), "+r"(sums[2]), "+r"(sums[3])
+      : "r"(codes.x), "r"(codes.y), "r"(inputs));
 #endif
 }
 
