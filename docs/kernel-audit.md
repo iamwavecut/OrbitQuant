@@ -664,12 +664,14 @@ the packed configuration.
 ## A few rows on CUDA
 
 A matrix product with a few input rows reads the packed weight once and computes
-little, so tensor-core kernels waste most of their time there. The CUDA library
-has separate kernels for a few rows. They decode the weight in registers and
-keep no unpacked copy.
+little, so the kernels for many rows waste most of their time there. The CUDA
+library has separate kernels for a few rows. They decode the weight in registers
+and keep no unpacked copy.
 
-- STQ weights, up to 4 rows: `matmul_stq`, for every tile shape. It multiplies
-  more rows on tensor cores.
+- STQ weights: `matmul_stq`, for every tile shape. One row takes DP4A. 2 to 8 rows
+  take tensor cores from compute capability 7.5 on, straight from the activation
+  codes. The library picks the shape of the CUDA blocks from the outputs and the
+  multiprocessors of the GPU.
 - Lloyd-Max W4A4, up to 8 rows, with row-major packed weights and input widths up to 16384: a
   DP4A kernel. With 1024 or more inputs and 2048 or more outputs two rows share
   each decoded weight vector, and on compute capability 8.9 and 12.0 the codebook

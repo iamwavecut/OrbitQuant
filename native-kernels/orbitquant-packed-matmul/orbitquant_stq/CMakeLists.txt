@@ -24,8 +24,8 @@ set(targets orbitquant_stq)
 
 if(ORBITQUANT_STQ_CUDA)
   if(PROJECT_IS_TOP_LEVEL AND NOT CMAKE_CUDA_ARCHITECTURES AND "$ENV{CUDAARCHS}" STREQUAL "")
-    # The tensor core kernels need 8.0, and the default of nvcc is older. The driver compiles the PTX
-    # of 8.0 for newer GPUs.
+    # The kernel for many rows needs 8.0, and the default of nvcc is older. The driver compiles the
+    # PTX of 8.0 for newer GPUs.
     set(CMAKE_CUDA_ARCHITECTURES 75-real 80)
   endif()
   enable_language(CUDA)

@@ -180,8 +180,8 @@ def native_cuda_operation_available(name: str) -> bool:
     return callable(getattr(kernel, name, None))
 
 
-# Up to this many rows the products that need no tensor cores read STQ tiles directly: on the CPU
-# and on GPUs before compute capability 8.0.
+# Up to this many rows the products read STQ tiles directly on the CPU and on GPUs before compute
+# capability 8.0.
 STQ_DIRECT_ROWS = 8
 # Up to this many rows the product of the CUDA library, which decodes the tiles once for every 256
 # rows, is faster than decoding the whole weight for the Triton GEMM (RTX 4060 Ti).
@@ -189,7 +189,7 @@ STQ_NATIVE_ROWS = 768
 
 
 def has_low_precision_tensor_cores(device: torch.device) -> bool:
-    """NVIDIA GPUs multiply INT8 and BF16 on tensor cores from compute capability 8.0 on."""
+    """NVIDIA GPUs multiply both INT8 and BF16 on tensor cores from compute capability 8.0 on."""
     return torch.cuda.get_device_capability(device)[0] >= 8
 
 

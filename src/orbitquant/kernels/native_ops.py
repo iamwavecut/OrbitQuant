@@ -601,14 +601,13 @@ def matmul_stq(
 ) -> torch.Tensor:
     """INT8 activations ``[rows, in]`` by STQ tiles of ``[out, in]`` weights, on CUDA.
 
-    Bit for bit what ``matmul_int8_scaled_with_triton`` makes of the decoded INT8 weight. More than
-    4 rows run on tensor cores where the GPU has them.
+    Bit for bit what ``matmul_int8_scaled_with_triton`` makes of the decoded INT8 weight. The
+    library picks a kernel for the number of rows, the shape of the weight and the GPU.
     """
     (rows, inputs), outputs = x_int8.shape, row_scales.numel()
     out = torch.empty((rows, outputs), device=x_int8.device, dtype=output_dtype)
-    # The activations in the order in which the tensor cores read them: blocks of 8 rows and 64
-    # inputs.
-    block = (-(-rows // 8) * 8, -(-inputs // 64) * 64) if rows > 4 else (0, 0)
+    # The activations in the order in which the kernels read them: blocks of 8 rows and 64 inputs.
+    block = (-(-rows // 8) * 8, -(-inputs // 64) * 64) if rows > 1 else (0, 0)
     workspace = torch.empty(block, device=x_int8.device, dtype=torch.int8)
     _ops("cuda").matmul_stq(
         out,
