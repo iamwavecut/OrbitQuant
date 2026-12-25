@@ -596,6 +596,10 @@ class ActivationQuantizer:
                 and self.gather
                 and self.pre_rotator.block <= FWHT_CHUNK
             )
+            # The kernel would need more shared memory for a wider row than most GPUs have.
+            self.wide_rotator = None
+            if triton.next_power_of_2(self.dim) > GATHER_MAX_ROW:
+                self.wide_rotator = RPBHRotator(rotation, device)
             return
         self.bounds = codebook.boundaries.to(device=device, dtype=torch.float32).contiguous()
         self.levels = int(codebook.centroids.numel())
@@ -748,6 +752,8 @@ class ActivationQuantizer:
     def _absmax(self, y, pre_rotate, q=None, scales=None):
         """INT8 codes and per-token scales of a bf16 ``[rows, dim]`` row view (unit column
         stride), with the first RPBH round in front when ``pre_rotate``."""
+        if self.wide_rotator is not None:
+            return quantize_rows_int8_with_triton(self.wide_rotator(y.float()))
         rows = y.shape[0]
         if q is None:
             q = torch.empty((rows, self.dim), device=y.device, dtype=torch.int8)

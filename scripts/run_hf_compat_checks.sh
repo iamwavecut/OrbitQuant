@@ -220,6 +220,14 @@ prepare_venv() {
   fi
 
   install_with_python "$python_path" --no-deps -e "$ROOT_DIR"
+  # Transformers imports the torchvision of the base environment, which may belong to another torch.
+  if ! "$python_path" -c '
+import importlib.util
+if importlib.util.find_spec("torchvision"): import torchvision
+'; then
+    echo "The torchvision of $PYTHON_BIN does not work with its torch: install a matching one" >&2
+    exit 3
+  fi
   stage "$mode-env-done"
   PREPARED_PYTHON_PATH="$python_path"
 }
