@@ -26,8 +26,8 @@ from orbitquant.gptq import HessianCollector, load_rounded_codes, round_groups
 from orbitquant.kernels import cuda_stq, native_packed_matmul
 from orbitquant.kernels.mps import mps_metal_available
 from orbitquant.kernels.native_packed_matmul import (
+    native_cuda_operation_available,
     native_stq_available,
-    native_stq_rows_available,
 )
 from orbitquant.layers import OrbitQuantLinear
 from orbitquant.modeling import quantize_model
@@ -321,6 +321,7 @@ def test_cuda_forward_matches_the_dense_reference(weight_bits, activation_bits):
     config = OrbitQuantConfig(weight_bits=weight_bits, activation_bits=activation_bits)
     layer = OrbitQuantLinear.from_linear(linear, config=config, module_name="p").cuda()
     x = torch.randn(40, 512, device="cuda", dtype=torch.bfloat16)
+    layer.runtime_mode = "triton_packed_matmul"
     fast = layer(x)
     assert layer.last_effective_runtime_mode == "triton_packed_matmul"
     layer.runtime_mode = "dequant_bf16"
@@ -707,37 +708,69 @@ def test_layers_off_cuda_decode_their_weight_for_each_forward(device):
         ({"dtype": torch.float64}, "torch.float64"),
         ({"activation_bits": 8, "activation_quantizer": "lloyd_max"}, "8-bit Lloyd-Max"),
         ({"hip": True}, "NVIDIA"),
-        ({"triton": False}, "Triton"),
+        ({"native": False}, None),
+        ({"triton": False}, None),
+        ({"native": False, "triton": False}, "Triton"),
     ],
 )
 def test_cuda_runtime_follows_the_input_and_the_platform(monkeypatch, change, obstacle):
     options = {key: value for key, value in change.items() if key.startswith("activation")}
     layer = _quantized(nn.Linear(64, 32), **options)
     monkeypatch.setattr(layers, "_torch_uses_hip", lambda: change.get("hip", False))
-    monkeypatch.setattr(layers, "_has_low_precision_tensor_cores", lambda device: True)
+    monkeypatch.setattr(layers, "has_low_precision_tensor_cores", lambda device: True)
+    native, triton = change.get("native", True), change.get("triton", True)
+    monkeypatch.setattr(layers, "native_stq_product_available", lambda rows, device: native)
     monkeypatch.setattr(
-        layer, "_cached_runtime_probe", lambda name, probe: change.get("triton", True)
+        layer, "_cached_runtime_probe", lambda name, probe: triton if "triton" in name else native
     )
     x = SimpleNamespace(
         is_cuda=True, device=torch.device("cuda"), dtype=change.get("dtype", torch.bfloat16),
         shape=(40, 64), numel=lambda: 40 * 64,
     )  # fmt: skip
-    expected = "dequant_transient" if obstacle else "triton_packed_matmul"
-    assert layer._resolve_stq_runtime(x) == expected
+    int8 = "native_packed_matmul" if native else "triton_packed_matmul"
+    assert layer._resolve_stq_runtime(x) == ("dequant_transient" if obstacle else int8)
     layer.runtime_mode = "triton_packed_matmul"
-    if obstacle is None:
+    if obstacle is None and triton:
         assert layer._resolve_stq_runtime(x) == "triton_packed_matmul"
     else:
-        with pytest.raises(RuntimeError, match=obstacle):
+        with pytest.raises(RuntimeError, match=obstacle or "Triton"):
             layer._resolve_stq_runtime(x)
 
 
 @pytest.mark.parametrize(
-    ("rows", "expected"), [(8, "triton_packed_matmul"), (9, "dequant_transient")]
+    ("mode", "rows", "triton", "expected"),
+    [
+        ("auto_fused", 768, True, "native_packed_matmul"),
+        ("auto_fused", 769, True, "triton_packed_matmul"),
+        ("auto_fused", 769, False, "native_packed_matmul"),
+        ("native_packed_matmul", 4096, True, "native_packed_matmul"),
+    ],
+)
+def test_many_rows_take_the_triton_gemm_where_there_is_one(
+    monkeypatch, mode, rows, triton, expected
+):
+    layer = _quantized(nn.Linear(64, 32))
+    layer.runtime_mode = mode
+    monkeypatch.setattr(layers, "_torch_uses_hip", lambda: False)
+    monkeypatch.setattr(layers, "has_low_precision_tensor_cores", lambda device: True)
+    monkeypatch.setattr(
+        layer,
+        "_stq_int8_obstacle",
+        lambda x, mode: None if triton or mode.startswith("native") else "it needs Triton",
+    )
+    x = SimpleNamespace(
+        is_cuda=True, device=torch.device("cuda"), shape=(rows, 64), numel=lambda: rows * 64
+    )
+    assert layer._resolve_stq_runtime(x) == expected
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"), [(8, "native_packed_matmul"), (9, "dequant_transient")]
 )
 def test_gpus_without_int8_tensor_cores_take_the_dense_product(monkeypatch, rows, expected):
     layer = _quantized(nn.Linear(64, 32))
-    monkeypatch.setattr(layer, "_stq_int8_obstacle", lambda x: None)
+    monkeypatch.setattr(layers, "_torch_uses_hip", lambda: False)
+    monkeypatch.setattr(layer, "_stq_int8_obstacle", lambda x, mode: None)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (7, 5))
     x = SimpleNamespace(
         is_cuda=True, device=torch.device("cuda"), shape=(rows, 64), numel=lambda: rows * 64
@@ -765,19 +798,46 @@ def test_slow_fallbacks_are_announced_once(monkeypatch, caplog):
     assert "decode with PyTorch operations" in messages[2]
 
 
-@pytest.mark.skipif(
-    not _cuda_triton_available() or not native_stq_rows_available(1),
-    reason="native CUDA library and Triton required",
-)
+def _native_cuda_product_available() -> bool:
+    return torch.cuda.is_available() and native_cuda_operation_available("matmul_stq")
+
+
+@pytest.mark.skipif(not _native_cuda_product_available(), reason="native CUDA library required")
 @pytest.mark.parametrize("bits", BITS)
 @pytest.mark.parametrize("activation_bits", [4, 8])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_a_few_rows_give_the_rows_of_a_large_batch(bits, activation_bits, dtype):
-    # Up to eight rows multiply with the packed tiles, more with the decoded INT8 matrix.
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_the_row_count_changes_no_result(bits, activation_bits, dtype):
+    # Every range of rows has its own kernel; the largest batch goes through Triton if there is one.
     torch.manual_seed(bits)
     linear = nn.Linear(1040, 528).cuda()
     layer = _quantized(linear, weight_bits=bits, activation_bits=activation_bits)
-    x = torch.randn(40, 1040, device="cuda", dtype=dtype)
+    x = torch.randn(800, 1040, device="cuda", dtype=dtype)
     batch = layer(x)
-    for rows in (1, 3, 4, 7, 8):
+    assert layer.last_effective_runtime_mode == (
+        "triton_packed_matmul" if _cuda_triton_available() else "native_packed_matmul"
+    )
+    for rows in (0, 1, 3, 8, 9, 40, 100, 300):
         assert torch.equal(layer(x[:rows]), batch[:rows])
+        assert layer.last_effective_runtime_mode == "native_packed_matmul"
+
+
+@pytest.mark.skipif(not _native_cuda_product_available(), reason="native CUDA library required")
+@pytest.mark.parametrize("bits", BITS)
+@pytest.mark.parametrize(
+    ("inputs", "options"),
+    [
+        (1040, {}),
+        (1040, {"rotation_rounds": 1}),
+        (4096, {"activation_bits": 8}),
+        (1536, {"activation_bits": 6}),
+    ],
+)
+def test_native_cuda_forward_matches_the_dense_reference(bits, inputs, options):
+    torch.manual_seed(bits)
+    layer = _quantized(nn.Linear(inputs, 256).cuda(), weight_bits=bits, **options)
+    layer.runtime_mode = "native_packed_matmul"
+    x = torch.randn(20, inputs, device="cuda", dtype=torch.bfloat16)
+    fast = layer(x)
+    assert layer.last_activation_kernel_backend.startswith("native_cuda")
+    layer.runtime_mode = "dequant_bf16"
+    assert _relative_error(fast.float(), layer(x).float()) < 2e-3

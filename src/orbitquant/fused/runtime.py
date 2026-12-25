@@ -24,8 +24,9 @@ from orbitquant.fused.groups import Bf16Group, Int8Group, PackedGroup
 from orbitquant.kernels import triton_activation as act
 from orbitquant.kernels import triton_int8_gemm as gemm
 from orbitquant.kernels.native_packed_matmul import (
-    matmul_stq_rows_with_native_kernel,
-    native_stq_rows_available,
+    STQ_NATIVE_ROWS,
+    matmul_stq_with_native_cuda_kernel,
+    native_stq_product_available,
 )
 from orbitquant.kernels.triton_attention import int8_attention_with_triton
 from orbitquant.rotations import get_pre_rotation, get_rpbh_rotation
@@ -197,9 +198,10 @@ class FusedRuntime:
                 and out is None
                 and bits is not None
                 and group.stores_stq(bits)
-                and native_stq_rows_available(len(codes))
+                and len(codes) <= STQ_NATIVE_ROWS
+                and native_stq_product_available(len(codes), codes.device)
             ):
-                return matmul_stq_rows_with_native_kernel(
+                return matmul_stq_with_native_cuda_kernel(
                     codes,
                     norms,
                     group.packed,

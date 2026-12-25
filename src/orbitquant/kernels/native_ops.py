@@ -116,10 +116,10 @@ def matmul_stq_rows_cpu(
     return out
 
 
-def _tile_words(packed: torch.Tensor) -> torch.Tensor:
-    """Tiles where the CUDA kernels can read them as 32-bit words."""
+def _aligned_tiles(packed: torch.Tensor, alignment: int) -> torch.Tensor:
+    """Tiles at an address where the CUDA kernels can read ``alignment`` bytes at once."""
     flat = packed.reshape(-1).contiguous()
-    return flat.clone() if flat.data_ptr() % 4 else flat
+    return flat.clone() if flat.data_ptr() % alignment else flat
 
 
 def stq_decode(
@@ -133,7 +133,7 @@ def stq_decode(
     """:func:`stq_decode_cpu` on a CUDA device."""
     out = torch.empty((out_features, in_features), dtype=dtype, device=packed.device)
     scales = row_scales.to(torch.float32).contiguous()
-    _ops("cuda").stq_decode(out, _tile_words(packed), scales, bits)
+    _ops("cuda").stq_decode(out, _aligned_tiles(packed, 4), scales, bits)
     return out
 
 
@@ -588,7 +588,7 @@ def matmul_int8_rows(
     return out.reshape(*original_shape[:-1], n)
 
 
-def matmul_stq_rows(
+def matmul_stq(
     x_int8: torch.Tensor,
     x_scales: torch.Tensor,
     packed: torch.Tensor,
@@ -599,23 +599,66 @@ def matmul_stq_rows(
     bias: torch.Tensor | None = None,
     output_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """INT8 activations ``[rows, in]`` (1 to 8 rows) by STQ tiles of ``[out, in]`` weights.
+    """INT8 activations ``[rows, in]`` by STQ tiles of ``[out, in]`` weights, on CUDA.
 
-    Bit for bit what ``matmul_int8_scaled_with_triton`` makes of the decoded INT8 weight.
+    Bit for bit what ``matmul_int8_scaled_with_triton`` makes of the decoded INT8 weight. More than
+    4 rows run on tensor cores where the GPU has them.
     """
-    outputs = row_scales.numel()
-    out = torch.empty((len(x_int8), outputs), device=x_int8.device, dtype=output_dtype)
-    if row_scales.dtype != torch.bfloat16:
-        row_scales = row_scales.to(torch.float32)
-    _ops("cuda").matmul_stq_rows(
+    (rows, inputs), outputs = x_int8.shape, row_scales.numel()
+    out = torch.empty((rows, outputs), device=x_int8.device, dtype=output_dtype)
+    # The activations in the order in which the tensor cores read them: blocks of 8 rows and 64
+    # inputs.
+    block = (-(-rows // 8) * 8, -(-inputs // 64) * 64) if rows > 4 else (0, 0)
+    workspace = torch.empty(block, device=x_int8.device, dtype=torch.int8)
+    _ops("cuda").matmul_stq(
         out,
         x_int8.contiguous(),
         x_scales.to(torch.float32).contiguous().reshape(-1),
-        _tile_words(packed),
+        _aligned_tiles(packed, 16),
         row_scales.contiguous().reshape(-1),
         out if bias is None else bias.to(output_dtype).contiguous(),
         bias is not None,
+        workspace,
         scale,
         bits,
     )
     return out
+
+
+def rpbh_supports(dim: int, block: int, device: torch.device) -> bool:
+    """Whether the kernels below rotate rows of ``dim`` values in blocks of ``block`` there."""
+    return _ops("cuda").rpbh_supports(torch.empty(0, device=device), dim, block)
+
+
+def rpbh_rotate(
+    x: torch.Tensor, permutation: torch.Tensor, signs: torch.Tensor, block_size: int
+) -> torch.Tensor:
+    """``x [rows, dim]`` in the basis of an RPBH rotation, in the type of ``x``."""
+    out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+    _ops("cuda").rpbh_rotate(out, x.contiguous(), permutation, signs, block_size)
+    return out
+
+
+def rpbh_quantize(
+    x: torch.Tensor,
+    permutation: torch.Tensor,
+    signs: torch.Tensor,
+    block_size: int,
+    *,
+    boundaries: torch.Tensor | None = None,
+    codes: torch.Tensor | None = None,
+    eps: float = 1e-12,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """INT8 codes of ``x [rows, dim]`` in the basis of an RPBH rotation and one scale per row.
+
+    With a codebook (``boundaries`` and the INT8 ``codes`` of its levels) a scale is the norm of the
+    row, without one its largest rotated value divided by 127.
+    """
+    quantized = torch.empty(x.shape, device=x.device, dtype=torch.int8)
+    scales = torch.empty(len(x), device=x.device, dtype=torch.float32)
+    if codes is None:
+        codes, boundaries = quantized.new_empty(0), scales.new_empty(0)
+    _ops("cuda").rpbh_quantize(
+        quantized, scales, x.contiguous(), permutation, signs, block_size, boundaries, codes, eps
+    )
+    return quantized, scales

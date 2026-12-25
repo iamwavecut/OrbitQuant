@@ -3,6 +3,7 @@ import torch
 
 import orbitquant.kernels.dispatch as dispatch_module
 from orbitquant.codebooks import get_codebook
+from orbitquant.codebooks.int8_surrogate import fit_int8_centroid_surrogate
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.functional import quantize_activations
 from orbitquant.kernels import (
@@ -1181,7 +1182,6 @@ def test_cuda_quantize_linear_modules_keeps_packed_buffers_on_gpu_until_serializ
 
 def _build_w4a4_triton_fixture(in_features: int, out_features: int) -> dict:
     from orbitquant.kernels.triton_cuda import (
-        fit_int8_centroid_surrogate,
         quantize_weight_packed_with_triton,
         row_norms_with_triton,
     )

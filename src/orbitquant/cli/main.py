@@ -540,16 +540,6 @@ def _parse_block_size(value: str) -> int | str:
         raise argparse.ArgumentTypeError("block size must be 'paper' or an integer") from exc
 
 
-def _resolve_device(device: str) -> str:
-    if device != "auto":
-        return device
-    if torch.cuda.is_available():
-        return "cuda"
-    if torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
-
-
 def _path_is_relative_to(path: Path, root: Path) -> bool:
     try:
         path.resolve().relative_to(root.resolve())
@@ -1560,7 +1550,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "quantize":
         command_started_at = time.perf_counter()
-        device = _resolve_device(args.device)
         suite = None if args.suite is None else get_native_suite(args.suite)
         model_id = args.model_id if args.model_id is not None else None
         if model_id is None:
@@ -1604,7 +1593,7 @@ def main(argv: list[str] | None = None) -> int:
         summary = quantize_linear_modules(
             component,
             config,
-            quantization_device=device,
+            quantization_device=args.device,
             staging_mode=args.staging_mode,
             synchronize_per_module=args.synchronize_per_module,
         )

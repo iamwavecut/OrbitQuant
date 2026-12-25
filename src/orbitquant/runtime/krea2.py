@@ -40,12 +40,12 @@ from safetensors.torch import save_file
 from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from orbitquant.codebooks.int8_surrogate import fit_int8_centroid_surrogate
 from orbitquant.codebooks.stq import get_stq_codebook
 from orbitquant.int8_head import quantize_int8_rows
 from orbitquant.kernels import triton_activation as act
 from orbitquant.kernels import triton_int8_gemm as gemm
 from orbitquant.kernels.triton_attention import int8_attention_with_triton
-from orbitquant.kernels.triton_cuda import fit_int8_centroid_surrogate
 from orbitquant.kernels.triton_stq import decode_stq_to_int8_with_triton
 from orbitquant.layers import OrbitQuantLinear
 

@@ -3,16 +3,16 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # Before project(), which would choose Debug for MSVC.
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type")
 endif()
-project(orbitquant_stq VERSION 1.0.0 LANGUAGES CXX)
+project(orbitquant_stq VERSION 1.1.0 LANGUAGES CXX)
 
-option(ORBITQUANT_STQ_CUDA "Build the CUDA codec (target orbitquant::stq_cuda)" OFF)
+option(ORBITQUANT_STQ_CUDA "Build the CUDA library (target orbitquant::stq_cuda)" OFF)
 option(ORBITQUANT_STQ_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
 option(ORBITQUANT_STQ_INSTALL "Install the library and its CMake package" ${PROJECT_IS_TOP_LEVEL})
 
 find_package(Threads REQUIRED)
 include(GNUInstallDirs)
 
-add_library(orbitquant_stq STATIC src/stq.cpp)
+add_library(orbitquant_stq STATIC src/rpbh.cpp src/stq.cpp)
 add_library(orbitquant::stq ALIAS orbitquant_stq)
 set_target_properties(orbitquant_stq PROPERTIES EXPORT_NAME stq POSITION_INDEPENDENT_CODE ON)
 target_compile_features(orbitquant_stq PUBLIC cxx_std_17)
@@ -23,14 +23,31 @@ target_link_libraries(orbitquant_stq PRIVATE Threads::Threads)
 set(targets orbitquant_stq)
 
 if(ORBITQUANT_STQ_CUDA)
+  if(PROJECT_IS_TOP_LEVEL AND NOT CMAKE_CUDA_ARCHITECTURES AND "$ENV{CUDAARCHS}" STREQUAL "")
+    # The tensor core kernels need 8.0, and the default of nvcc is older. The driver compiles the PTX
+    # of 8.0 for newer GPUs.
+    set(CMAKE_CUDA_ARCHITECTURES 75-real 80)
+  endif()
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
-  add_library(orbitquant_stq_cuda STATIC src/stq_cuda.cu)
+  add_library(orbitquant_stq_cuda STATIC
+    src/rpbh.cu src/stq_cuda.cu src/stq_product.cu)
   add_library(orbitquant::stq_cuda ALIAS orbitquant_stq_cuda)
   set_target_properties(orbitquant_stq_cuda PROPERTIES
     EXPORT_NAME stq_cuda POSITION_INDEPENDENT_CODE ON)
   target_compile_features(orbitquant_stq_cuda PUBLIC cxx_std_17 cuda_std_17)
-  target_link_libraries(orbitquant_stq_cuda PUBLIC orbitquant_stq CUDA::cudart)
+  # The runtime of the project's own CUDA code: its choice, or what nvcc links by default.
+  set(cuda_runtime "${CMAKE_CUDA_RUNTIME_LIBRARY}")
+  if(NOT cuda_runtime)
+    set(cuda_runtime "${CMAKE_CUDA_RUNTIME_LIBRARY_DEFAULT}")
+  endif()
+  string(TOUPPER "${cuda_runtime}" cuda_runtime)
+  if(cuda_runtime STREQUAL "STATIC")
+    set(cuda_runtime CUDA::cudart_static)
+  else()
+    set(cuda_runtime CUDA::cudart)
+  endif()
+  target_link_libraries(orbitquant_stq_cuda PUBLIC orbitquant_stq ${cuda_runtime})
   list(APPEND targets orbitquant_stq_cuda)
 endif()
 

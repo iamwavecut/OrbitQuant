@@ -8,6 +8,7 @@ import torch
 import orbitquant.kernels.dispatch as dispatch_module
 import orbitquant.layers as layers_module
 from orbitquant.codebooks import clear_codebook_cache
+from orbitquant.codebooks.int8_surrogate import fit_int8_centroid_surrogate
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.layers import OrbitQuantLinear
 
@@ -1240,21 +1241,16 @@ def test_orbit_linear_triton_packed_matmul_runtime_matches_dequant_bf16(use_bias
 
 
 def test_int8_centroid_surrogate_supports_low_bit_codebooks():
-    try:
-        from orbitquant.kernels import triton_cuda
-    except (ImportError, RuntimeError):
-        pytest.skip("Triton is not installed")
-
     for levels in (4, 8, 16, 64):
         centroids = torch.linspace(-1.5, 1.5, levels, dtype=torch.float32)
-        codes, scale = triton_cuda.fit_int8_centroid_surrogate(centroids)
+        codes, scale = fit_int8_centroid_surrogate(centroids)
         assert codes.shape == (levels,)
         assert codes.dtype == torch.int8
         recovered = codes.to(torch.float64) * scale
         assert torch.allclose(recovered, centroids.to(torch.float64), atol=2e-2)
 
     with pytest.raises(ValueError, match="4, 8, 16, or 64"):
-        triton_cuda.fit_int8_centroid_surrogate(torch.zeros(5))
+        fit_int8_centroid_surrogate(torch.zeros(5))
 
 
 def test_orbit_linear_fused_w2a4_layer_forward_matches_dequant():

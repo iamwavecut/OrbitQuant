@@ -59,8 +59,13 @@ STABLE_TORCH_LIBRARY(orbitquant_cuda, ops) {
       "matmul_int8_rows(Tensor! out, Tensor x, Tensor x_scales, Tensor w, Tensor w_scales, "
       "Tensor bias, bool has_bias) -> ()");
   ops.def(
-      "matmul_stq_rows(Tensor! out, Tensor x, Tensor x_scales, Tensor packed, "
-      "Tensor row_scales, Tensor bias, bool has_bias, float scale, int bits) -> ()");
+      "matmul_stq(Tensor! out, Tensor x, Tensor x_scales, Tensor packed, Tensor row_scales, "
+      "Tensor bias, bool has_bias, Tensor workspace, float scale, int bits) -> ()");
+  ops.def("rpbh_rotate(Tensor! out, Tensor x, Tensor permutation, Tensor signs, int block) -> ()");
+  ops.def(
+      "rpbh_quantize(Tensor! codes, Tensor! scales, Tensor x, Tensor permutation, Tensor signs, "
+      "int block, Tensor boundaries, Tensor level_codes, float eps) -> ()");
+  ops.def("rpbh_supports(Tensor tensor, int dim, int block) -> bool");
   ops.def("stq_decode(Tensor! out, Tensor packed, Tensor row_scales, int bits) -> ()");
   ops.def("has_code_for(Tensor tensor) -> bool");
 }
@@ -72,7 +77,10 @@ STABLE_TORCH_LIBRARY_IMPL(orbitquant_cuda, CUDA, ops) {
   ops.impl("quantize_activations_int8", TORCH_BOX(&quantize_activations_int8));
   ops.impl("quantize_rows_int8", TORCH_BOX(&quantize_rows_int8));
   ops.impl("matmul_int8_rows", TORCH_BOX(&matmul_int8_rows));
-  ops.impl("matmul_stq_rows", TORCH_BOX(&matmul_stq_rows));
+  ops.impl("matmul_stq", TORCH_BOX(&matmul_stq));
+  ops.impl("rpbh_rotate", TORCH_BOX(&rpbh_rotate));
+  ops.impl("rpbh_quantize", TORCH_BOX(&rpbh_quantize));
+  ops.impl("rpbh_supports", TORCH_BOX(&rpbh_supports));
   ops.impl("stq_decode", TORCH_BOX(&stq_decode));
   ops.impl("has_code_for", TORCH_BOX(&has_code_for));
 }

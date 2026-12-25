@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
 import threading
 import weakref
 from collections.abc import Callable
@@ -14,6 +13,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from orbitquant.codebooks import get_codebook
+from orbitquant.codebooks.int8_surrogate import fit_int8_centroid_surrogate
 from orbitquant.codebooks.lloyd_max import codebook_retained_energy
 from orbitquant.codebooks.stq import TILE, decode_stq, get_stq_codebook, stq_row_fit
 from orbitquant.config import OrbitQuantConfig
@@ -27,11 +27,14 @@ from orbitquant.kernels import (
 )
 from orbitquant.kernels.native_packed_matmul import (
     STQ_DIRECT_ROWS,
+    STQ_NATIVE_ROWS,
     decode_stq_with_native_kernel,
-    matmul_stq_rows_with_native_kernel,
+    has_low_precision_tensor_cores,
     matmul_stq_with_native_cpu_kernel,
+    matmul_stq_with_native_cuda_kernel,
+    native_rotation_available,
     native_stq_available,
-    native_stq_rows_available,
+    native_stq_product_available,
 )
 from orbitquant.kernels.provision import library_detail
 from orbitquant.linear_adapters import canonical_linear_weight, linear_module_spec
@@ -223,11 +226,6 @@ _TRITON_PACKED_MATMUL_IMPORT_ERROR: object | Exception | None = _PACKED_MATMUL_P
 
 def _rows(x: torch.Tensor) -> int:
     return x.numel() // x.shape[-1]
-
-
-def _has_low_precision_tensor_cores(device: torch.device) -> bool:
-    """NVIDIA GPUs multiply INT8 and BF16 on tensor cores from compute capability 8.0 on."""
-    return torch.cuda.get_device_capability(device)[0] >= 8
 
 
 def _torch_uses_hip() -> bool:
@@ -1128,7 +1126,7 @@ class OrbitQuantLinear(nn.Module):
             or self.weight_bits != 4
             or self.activation_bits != 4
             or self.in_features % 64 != 0
-            or not _has_low_precision_tensor_cores(x.device)
+            or not has_low_precision_tensor_cores(x.device)
         ):
             return False
 
@@ -1216,8 +1214,6 @@ class OrbitQuantLinear(nn.Module):
             )
             if cached_device == device_key:
                 return activation_codes, activation_scale, weight_codes, weight_scale
-
-        from orbitquant.kernels.triton_cuda import fit_int8_centroid_surrogate
 
         if self.activation_quantizer == "absmax_int8":
             # Absmax INT8 activations carry their own per-token scale; only the
@@ -1360,7 +1356,7 @@ class OrbitQuantLinear(nn.Module):
                 # Older GPUs run large packed products without tensor cores; the dense product
                 # of PyTorch is faster there, if Triton decodes the weight on the GPU.
                 if (
-                    not _has_low_precision_tensor_cores(x.device)
+                    not has_low_precision_tensor_cores(x.device)
                     and _rows(x) > STQ_DIRECT_ROWS
                     and self._transient_dequant_allowed()
                     and _triton_packed_matmul_import_error() is None
@@ -1508,54 +1504,56 @@ class OrbitQuantLinear(nn.Module):
         weight = decode_stq(packed, bits=self.weight_bits, **shape)
         return weight.mul_(scales[:, None]).to(dtype=dtype)
 
-    def _stq_cuda_forward(self, x: torch.Tensor) -> torch.Tensor:
-        """INT8 GEMM of the quantized activations against the STQ tiles, decoded to INT8 for
-        this call. ``x`` is the unrotated input: the quantizer applies both RPBH rounds."""
-        from orbitquant.kernels.triton_activation import ActivationQuantizer
-        from orbitquant.kernels.triton_int8_gemm import matmul_int8_scaled_with_triton
-        from orbitquant.kernels.triton_stq import decode_stq_to_int8_with_triton
-
-        device_key = str(x.device)
-        if self._absmax_quantizer is None or self._absmax_quantizer[0] != device_key:
-            self._absmax_quantizer = (
-                device_key,
-                ActivationQuantizer(
-                    self.rotation,
-                    self.activation_codebook,
-                    self.activation_eps,
-                    x.device,
-                    pre_rotation=self.pre_rotation,
-                ),
+    def _stq_activation_quantizer(self, device: torch.device, native: bool):
+        """The kernels that rotate and quantize the input of an INT8 STQ product."""
+        key = f"{device} {'native' if native else 'triton'}"
+        if self._absmax_quantizer is None or self._absmax_quantizer[0] != key:
+            if native:
+                from orbitquant.kernels.native_activation import (
+                    NativeActivationQuantizer as Quantizer,
+                )
+            else:
+                from orbitquant.kernels.triton_activation import ActivationQuantizer as Quantizer
+            quantizer = Quantizer(
+                self.rotation,
+                self.activation_codebook,
+                self.activation_eps,
+                device,
+                pre_rotation=self.pre_rotation,
             )
-        quantizer = self._absmax_quantizer[1]
+            self._absmax_quantizer = (key, quantizer)
+        return self._absmax_quantizer[1]
+
+    def _stq_cuda_forward(self, x: torch.Tensor, runtime_mode: str) -> torch.Tensor:
+        """INT8 product of the quantized activations and the STQ tiles. The native kernel decodes
+        the tiles in registers, the Triton GEMM reads a weight decoded to INT8 for this call. ``x``
+        is the unrotated input: the quantizer applies both RPBH rounds."""
         rows = x.reshape(-1, self.in_features)
         absmax = self.activation_codebook is None
+        # One quantizer for every row count: the kernels differ in the last bits of a few norms.
+        native = self._quantizes_with_native_library(x.device)
+        quantizer = self._stq_activation_quantizer(x.device, native)
+        backend = "native_cuda" if native else "triton_cuda"
         signature = (
-            ("triton_absmax_int8", id(self.rotation), id(self.pre_rotation))
-            if absmax
-            else (
-                "triton_stq_activation",
-                id(self.rotation),
-                id(self.pre_rotation),
-                id(self.activation_codebook),
-                self.activation_eps,
-            )
+            f"{backend}_stq_activation",
+            id(self.rotation),
+            id(self.pre_rotation),
+            id(self.activation_codebook),
+            self.activation_eps,
         )
         (codes, token_scales), self.last_activation_cache_hit = (
             _get_or_create_shared_activation_quantization(x, signature, lambda: quantizer(rows))
         )
         self.last_activation_kernel_backend = (
-            "triton_cuda_absmax_int8" if absmax else "triton_cuda_int8_surrogate"
+            f"{backend}_absmax_int8" if absmax else f"{backend}_int8_surrogate"
         )
         self.last_native_int8_activation_enabled = True
         packed, row_scales = self.packed_weight_indices.to(x.device), self.row_norms.to(x.device)
         weight_scale = get_stq_codebook(self.weight_bits).int8_scale * self.in_features**-0.5
         scale = quantizer.scale * weight_scale
         bias = self._bias_for(x.device, x.dtype)
-        weight = self._int8_weight_for(x.device)
-        few_rows = x.dtype != torch.float32 and native_stq_rows_available(len(rows))
-        if weight is None and few_rows:
-            output = matmul_stq_rows_with_native_kernel(
+        if runtime_mode == "native_packed_matmul":
+            output = matmul_stq_with_native_cuda_kernel(
                 codes,
                 token_scales,
                 packed,
@@ -1566,6 +1564,11 @@ class OrbitQuantLinear(nn.Module):
                 output_dtype=x.dtype,
             )
             return output.reshape(*x.shape[:-1], self.out_features)
+
+        from orbitquant.kernels.triton_int8_gemm import matmul_int8_scaled_with_triton
+        from orbitquant.kernels.triton_stq import decode_stq_to_int8_with_triton
+
+        weight = self._int8_weight_for(x.device)
         if weight is None:
             weight = decode_stq_to_int8_with_triton(
                 packed,
@@ -1584,8 +1587,26 @@ class OrbitQuantLinear(nn.Module):
         )
         return output.reshape(*x.shape[:-1], self.out_features)
 
-    def _stq_int8_obstacle(self, x: torch.Tensor) -> str | None:
-        """What keeps this input from the INT8 GEMM of STQ weights, or None."""
+    def _native_rotation_available(self, device: torch.device) -> bool:
+        return self._cached_runtime_probe(
+            f"native_rotation {device}",
+            lambda: native_rotation_available(self.in_features, self.rotation.block_size, device),
+        )
+
+    def _quantizes_with_native_library(self, device: torch.device) -> bool:
+        """Whether the INT8 products of STQ weights take activations from the native library."""
+        explicit_triton = self.runtime_mode == "triton_packed_matmul"
+        return not explicit_triton and self._native_rotation_available(device)
+
+    def _triton_absmax_takes_input(self) -> bool:
+        """The Triton kernel for 8-bit activations holds one row, padded to a power of two, in
+        shared memory: consumer GPUs have enough for 16384 values."""
+        return self.in_features in (8192, 16384) or (
+            self.in_features <= 16384 and self.rotation.block_size <= 4096
+        )
+
+    def _stq_int8_obstacle(self, x: torch.Tensor, runtime_mode: str) -> str | None:
+        """What keeps this input from the INT8 product of STQ weights, or None."""
         if not x.is_cuda or _torch_uses_hip():
             return "it needs an NVIDIA GPU"
         if x.dtype not in _STQ_DECODE_DTYPES:
@@ -1596,11 +1617,17 @@ class OrbitQuantLinear(nn.Module):
                 f"it does not take {self.activation_bits}-bit Lloyd-Max activations; "
                 "activation_quantizer='absmax_int8' runs there"
             )
-        if self.rotation.block_size > 4096 and (
-            self.rotation.block_size > 16384
-            or (self.activation_codebook is None and self.in_features not in (8192, 16384))
-        ):
-            return f"it does not take RPBH blocks of {self.rotation.block_size}"
+        if runtime_mode == "native_packed_matmul":
+            if not native_stq_product_available(_rows(x), x.device):
+                return f"it needs the native CUDA library ({library_detail('cuda')})"
+            if not self._native_rotation_available(x.device):
+                return f"the GPU cannot rotate blocks of {self.rotation.block_size} values"
+            return None
+        if not self._quantizes_with_native_library(x.device):
+            if self.rotation.block_size > 16384:
+                return f"Triton does not rotate blocks of {self.rotation.block_size} values"
+            if self.activation_codebook is None and not self._triton_absmax_takes_input():
+                return f"Triton does not make 8-bit activations of {self.in_features} values"
 
         def probe() -> bool:
             try:
@@ -1612,23 +1639,33 @@ class OrbitQuantLinear(nn.Module):
         return None if self._cached_runtime_probe("triton_stq", probe) else "it needs Triton"
 
     def _resolve_stq_runtime(self, x: torch.Tensor) -> str:
-        """STQ tiles run through the INT8 GEMM on CUDA; elsewhere, and for inputs that path does
+        """STQ tiles run through an INT8 product on CUDA; elsewhere, and for inputs that it does
         not take, each forward decodes the weight for one dense product."""
         mode = self.runtime_mode
-        if mode not in {"auto_fused", "native_packed_matmul", "triton_packed_matmul"}:
+        native, triton = "native_packed_matmul", "triton_packed_matmul"
+        if mode not in {"auto_fused", native, triton}:
             return mode
-        obstacle = self._stq_int8_obstacle(x)
-        if mode == "triton_packed_matmul":
+        if mode == triton:
+            obstacle = self._stq_int8_obstacle(x, triton)
             if obstacle is not None:
                 raise RuntimeError(f"triton_packed_matmul cannot run this STQ layer: {obstacle}")
             return mode
-        if obstacle is None:
+        rows = _rows(x)
+        nvidia = x.is_cuda and not _torch_uses_hip()
+        if nvidia and rows > STQ_DIRECT_ROWS and not has_low_precision_tensor_cores(x.device):
             # Without tensor cores the dense product of PyTorch is faster for many rows.
-            if _rows(x) <= STQ_DIRECT_ROWS or _has_low_precision_tensor_cores(x.device):
-                return "triton_packed_matmul"
-        elif x.is_cuda and sys.platform == "linux":
-            # PyTorch has no Triton on Windows, so nothing can be done there.
-            _warn_dense_stq_forward(obstacle)
+            return "dequant_transient"
+        # The Triton GEMM is ahead for many rows, and it alone reads the persistent INT8 weight.
+        prefer_triton = mode != native and (rows > STQ_NATIVE_ROWS or self.w4a4_int8_weight_cache)
+        obstacles = []
+        for runtime in (triton, native) if prefer_triton else (native, triton):
+            obstacle = self._stq_int8_obstacle(x, runtime)
+            if obstacle is None:
+                return runtime
+            if obstacle not in obstacles:
+                obstacles.append(obstacle)
+        if x.is_cuda and obstacles:
+            _warn_dense_stq_forward("; ".join(obstacles))
         if x.device.type == "cpu" and not native_stq_available():
             # Decoding with PyTorch in every forward would dominate: keep the dense weight, as
             # Lloyd-Max layers do without the native library.
@@ -1665,7 +1702,7 @@ class OrbitQuantLinear(nn.Module):
             return False
         if self.in_features % 64 != 0 or self.out_features % 16 != 0:
             return False
-        if self.rotation.block_size > 4096 and self.in_features not in (8192, 16384):
+        if not self._triton_absmax_takes_input():
             return False
 
         def probe() -> bool:
@@ -1841,8 +1878,8 @@ class OrbitQuantLinear(nn.Module):
         self.last_native_int8_activation_enabled = False
         self.last_activation_cache_hit = False
 
-        if stq and runtime_mode == "triton_packed_matmul":
-            return self._stq_cuda_forward(x)
+        if stq and runtime_mode in {"native_packed_matmul", "triton_packed_matmul"}:
+            return self._stq_cuda_forward(x, runtime_mode)
         if runtime_mode == "triton_packed_matmul":
             self._validate_triton_packed_matmul_input(x)
         elif runtime_mode == "native_packed_matmul":

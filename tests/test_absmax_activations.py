@@ -224,3 +224,27 @@ def test_cuda_absmax_int8_layer_applies_the_pre_rotation_once(in_features):
         expected = layer(rotated)
 
     assert torch.equal(output, expected)
+
+
+@pytest.mark.skipif(not _cuda_triton_available(), reason="CUDA with Triton required")
+@pytest.mark.parametrize("native_rotation", [True, False])
+@pytest.mark.parametrize("weight_quantizer", ["stq", "lloyd_max"])
+def test_cuda_layer_runs_inputs_wider_than_the_triton_kernel_takes(
+    monkeypatch, weight_quantizer, native_rotation
+):
+    if not native_rotation:
+        monkeypatch.setattr(OrbitQuantLinear, "_native_rotation_available", lambda *_: False)
+    torch.manual_seed(0)
+    config = OrbitQuantConfig(
+        weight_bits=4,
+        activation_bits=8,
+        activation_quantizer="absmax_int8",
+        weight_quantizer=weight_quantizer,
+    )
+    linear = torch.nn.Linear(16640, 64, bias=False, device="cuda", dtype=torch.bfloat16)
+    layer = OrbitQuantLinear.from_linear(linear, config=config, module_name="proj")
+    for rows in (4, 40, 1000):
+        x = torch.randn(rows, 16640, device="cuda", dtype=torch.bfloat16)
+        with torch.no_grad():
+            error = (layer(x) - linear(x)).float().norm() / linear(x).float().norm()
+        assert error < 0.15

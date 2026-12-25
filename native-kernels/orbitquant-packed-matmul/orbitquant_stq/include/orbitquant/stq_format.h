@@ -52,6 +52,13 @@ ORBITQUANT_STQ_HD constexpr Format format(int bits) {
 // hold; input-major [in / 16][out / 16] is what sushi and NInfer read.
 enum class TileOrder { kOutputMajor, kInputMajor };
 
+// Floating point types of the tensors that the CUDA kernels read and write.
+enum class ValueType : int { kFloat32, kBfloat16, kFloat16 };
+
+ORBITQUANT_STQ_HD constexpr int value_bytes(ValueType type) {
+  return type == ValueType::kFloat32 ? 4 : 2;
+}
+
 // Column (output) and row (input) inside a tile of a stream slot.
 ORBITQUANT_STQ_HD constexpr int slot_output(int slot) {
   return slot / 32 + 8 * ((slot % 8) / 4);

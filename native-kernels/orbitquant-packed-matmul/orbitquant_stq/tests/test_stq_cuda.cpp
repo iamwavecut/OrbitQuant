@@ -1,4 +1,4 @@
-// The CUDA codec against the CPU one, with timings.
+// The CUDA codec, product and rotation against the CPU, with timings of the codec.
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -6,8 +6,11 @@
 #include <random>
 #include <vector>
 
+#include "orbitquant/rpbh.h"
+#include "orbitquant/rpbh_cuda.h"
 #include "orbitquant/stq.h"
 #include "orbitquant/stq_cuda.h"
+#include "orbitquant/stq_product.h"
 
 using namespace orbitquant::stq;
 
@@ -94,6 +97,81 @@ void test_codec(int bits, TileOrder order) {
   }
 }
 
+void test_product(int bits, TileOrder order, int rows) {
+  const int outputs = 80, inputs = 208;
+  std::mt19937 rng{std::uint32_t(rows)};
+  std::vector<std::uint8_t> packed(packed_bytes(outputs, inputs, bits));
+  for (auto& byte : packed) byte = std::uint8_t(rng());
+  std::vector<std::int8_t> x(rows * inputs);
+  for (auto& code : x) code = std::int8_t(int(rng() % 255) - 127);
+  std::vector<float> x_scales(rows), output_scales(outputs), bias(outputs);
+  for (auto& value : x_scales) value = float(rng() % 1000 + 1) / 1000;
+  for (auto& value : output_scales) value = float(rng() % 1000 + 1) / 1000;
+  for (auto& value : bias) value = float(rng() % 1000) / 1000;
+  const float scale = 1.0f / 1024;
+
+  const Device<std::uint8_t> device_packed(packed);
+  const Device<std::int8_t> codes(outputs * inputs), device_x(x);
+  const Device<std::uint8_t> workspace(cuda::product_workspace_bytes(rows, inputs) + 1);
+  const Device<float> device_x_scales(x_scales), device_output_scales(output_scales),
+      device_bias(bias), out(rows * outputs);
+  cuda::decode_int8(device_packed.data, outputs, inputs, bits, order, codes.data, nullptr);
+  cuda::Product product{};
+  product.x = device_x.data;
+  product.x_scales = device_x_scales.data;
+  product.packed = device_packed.data;
+  product.bits = bits;
+  product.order = order;
+  product.output_scales = device_output_scales.data;
+  product.scale = scale;
+  product.bias = device_bias.data;
+  product.out = out.data;
+  product.rows = rows;
+  product.outputs = outputs;
+  product.inputs = inputs;
+  cuda::multiply(product, workspace.data, nullptr);
+  const auto weight = codes.host();
+  const auto actual = out.host();
+  for (int r = 0; r < rows; ++r) {
+    for (int o = 0; o < outputs; ++o) {
+      int sum = 0;
+      for (int i = 0; i < inputs; ++i) sum += x[r * inputs + i] * weight[o * inputs + i];
+      const float scaled = float(sum) * x_scales[r] * output_scales[o];
+      REQUIRE(actual[r * outputs + o] == std::fma(scaled, scale, bias[o]));
+    }
+  }
+}
+
+void test_rotation(std::int64_t dim, std::int64_t block) {
+  if (!cuda::rotation_supported(dim, block)) return;
+  const std::int64_t rows = 5;
+  const Rpbh rotation = make_rpbh(dim, 3, block);
+  std::mt19937 rng(9);
+  std::normal_distribution<float> normal;
+  std::vector<float> x(rows * dim), expected(x.size());
+  for (auto& value : x) value = normal(rng);
+  rotate(x.data(), rows, rotation, expected.data());
+  const Device<float> device_x(x), out(x.size()), scales(rows);
+  const Device<std::int8_t> codes(x.size()), signs(rotation.signs);
+  const Device<std::int32_t> permutation(rotation.permutation);
+  const cuda::RotationTables tables{permutation.data, signs.data, dim, rotation.block};
+  cuda::rotate(device_x.data, ValueType::kFloat32, rows, tables, out.data, nullptr);
+  REQUIRE(out.host() == expected);
+
+  cuda::quantize_activations(device_x.data, ValueType::kFloat32, rows, tables, nullptr, codes.data,
+                             scales.data, nullptr);
+  const auto host_codes = codes.host();
+  const auto host_scales = scales.host();
+  for (std::int64_t r = 0; r < rows; ++r) {
+    float peak = 0.0f;
+    for (std::int64_t i = 0; i < dim; ++i) peak = std::fmax(peak, std::fabs(expected[r * dim + i]));
+    REQUIRE(host_scales[r] == peak / 127.0f);
+    for (std::int64_t i = 0; i < dim; ++i) {
+      REQUIRE(host_codes[r * dim + i] == std::nearbyint(expected[r * dim + i] / host_scales[r]));
+    }
+  }
+}
+
 void time_codec(int bits) {
   const int outputs = 1024, inputs = 4096;
   const double count = double(outputs) * inputs;
@@ -137,5 +215,22 @@ int main() {
     test_codec(bits, TileOrder::kInputMajor);
     time_codec(bits);
   }
+  for (const int rows : {1, 7, 8, 9, 30, 64, 100, 200, 330}) {
+    for (int bits = 2; bits <= 4; ++bits) {
+      test_product(bits, TileOrder::kOutputMajor, rows);
+      test_product(bits, TileOrder::kInputMajor, rows);
+    }
+  }
+  REQUIRE(cuda::rotation_supported(48) && cuda::rotation_supported(48, 16));
+  REQUIRE(!cuda::rotation_supported(48, 32) && !cuda::rotation_supported(48, 12));
+  test_rotation(48, 1);
+  test_rotation(48, 0);
+  test_rotation(3360, 0);
+  test_rotation(4096, 0);
+  test_rotation(24576, 0);
+  // Wider than the shared memory of consumer GPUs: in parts.
+  test_rotation(50240, 0);
+  test_rotation(49152, 0);
+  test_rotation(40000, 1);
   std::puts("ok");
 }

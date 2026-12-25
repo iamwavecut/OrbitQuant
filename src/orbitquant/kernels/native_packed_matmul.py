@@ -180,13 +180,31 @@ def native_cuda_operation_available(name: str) -> bool:
     return callable(getattr(kernel, name, None))
 
 
-# Up to this many rows the product that reads STQ tiles directly beats decoding the whole weight.
+# Up to this many rows the products that need no tensor cores read STQ tiles directly: on the CPU
+# and on GPUs before compute capability 8.0.
 STQ_DIRECT_ROWS = 8
+# Up to this many rows the product of the CUDA library, which decodes the tiles once for every 256
+# rows, is faster than decoding the whole weight for the Triton GEMM (RTX 4060 Ti).
+STQ_NATIVE_ROWS = 768
 
 
-def native_stq_rows_available(rows: int) -> bool:
+def has_low_precision_tensor_cores(device: torch.device) -> bool:
+    """NVIDIA GPUs multiply INT8 and BF16 on tensor cores from compute capability 8.0 on."""
+    return torch.cuda.get_device_capability(device)[0] >= 8
+
+
+def native_stq_product_available(rows: int, device: torch.device) -> bool:
     """Whether the CUDA library multiplies this many rows of activations by STQ tiles."""
-    return 0 < rows <= STQ_DIRECT_ROWS and native_cuda_operation_available("matmul_stq_rows")
+    return native_cuda_operation_available("matmul_stq") and (
+        rows <= STQ_DIRECT_ROWS or has_low_precision_tensor_cores(device)
+    )
+
+
+def native_rotation_available(dim: int, block: int, device: torch.device) -> bool:
+    """Whether the CUDA library quantizes activations of this width in the RPBH basis."""
+    return native_cuda_operation_available("rpbh_quantize") and native_ops.rpbh_supports(
+        dim, block, device
+    )
 
 
 @cache
@@ -238,7 +256,7 @@ def matmul_stq_with_native_cpu_kernel(
     return output.reshape(*x.shape[:-1], out_features)
 
 
-def matmul_stq_rows_with_native_kernel(
+def matmul_stq_with_native_cuda_kernel(
     codes: torch.Tensor,
     token_scales: torch.Tensor,
     packed: torch.Tensor,
@@ -249,7 +267,7 @@ def matmul_stq_rows_with_native_kernel(
     bias: torch.Tensor | None = None,
     output_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    return load_native_packed_matmul_kernel("cuda").matmul_stq_rows(
+    return load_native_packed_matmul_kernel("cuda").matmul_stq(
         codes,
         token_scales,
         packed,

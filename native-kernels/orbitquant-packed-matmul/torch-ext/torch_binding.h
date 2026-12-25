@@ -114,7 +114,7 @@ void matmul_int8_rows(
     OrbitQuantTensor const &bias,
     bool has_bias);
 
-void matmul_stq_rows(
+void matmul_stq(
     OrbitQuantTensor &out,
     OrbitQuantTensor const &x,
     OrbitQuantTensor const &x_scales,
@@ -122,8 +122,29 @@ void matmul_stq_rows(
     OrbitQuantTensor const &row_scales,
     OrbitQuantTensor const &bias,
     bool has_bias,
+    OrbitQuantTensor const &workspace,
     double scale,
     int64_t bits);
+
+void rpbh_rotate(
+    OrbitQuantTensor &out,
+    OrbitQuantTensor const &x,
+    OrbitQuantTensor const &permutation,
+    OrbitQuantTensor const &signs,
+    int64_t block);
+
+void rpbh_quantize(
+    OrbitQuantTensor &codes,
+    OrbitQuantTensor &scales,
+    OrbitQuantTensor const &x,
+    OrbitQuantTensor const &permutation,
+    OrbitQuantTensor const &signs,
+    int64_t block,
+    OrbitQuantTensor const &boundaries,
+    OrbitQuantTensor const &level_codes,
+    double eps);
+
+bool rpbh_supports(OrbitQuantTensor const &tensor, int64_t dim, int64_t block);
 
 void stq_decode(
     OrbitQuantTensor &out,

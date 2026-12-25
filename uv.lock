@@ -860,9 +860,10 @@ wheels = [
 
 [[package]]
 name = "orbitquant"
-version = "0.20.0"
+version = "0.21.0"
 source = { editable = "." }
 dependencies = [
+    { name = "filelock" },
     { name = "huggingface-hub" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -895,6 +896,7 @@ hf = [
 requires-dist = [
     { name = "accelerate", marker = "extra == 'hf'", specifier = ">=1.8" },
     { name = "diffusers", marker = "extra == 'hf'", specifier = ">=0.35" },
+    { name = "filelock", specifier = ">=3.12" },
     { name = "hatchling", marker = "extra == 'dev'", specifier = ">=1.26" },
     { name = "huggingface-hub", specifier = ">=0.33" },
     { name = "imageio", marker = "extra == 'eval'", specifier = ">=2.37" },

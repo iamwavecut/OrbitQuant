@@ -20,6 +20,7 @@ import torch
 from torch import nn
 
 from orbitquant.codebooks import get_codebook
+from orbitquant.codebooks.int8_surrogate import fit_int8_centroid_surrogate
 from orbitquant.codebooks.stq import STQ_BITS, TILE, get_stq_codebook
 from orbitquant.int8_head import quantize_int8_rows
 from orbitquant.layers import OrbitQuantLinear
@@ -82,8 +83,6 @@ def surrogate_constants(
     """INT8 surrogate codes of the weight codebook and ``alpha = a_scale * w_scale`` (8-bit
     activations carry their absolute scale per token: ``a_scale = 1``). STQ tiles decode to
     INT8 without a code table."""
-    from orbitquant.kernels.triton_cuda import fit_int8_centroid_surrogate
-
     act_scale = 1.0
     if activation_bits != 8:
         _, act_scale = fit_int8_centroid_surrogate(

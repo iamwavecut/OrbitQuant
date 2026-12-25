@@ -12,21 +12,25 @@ with a dimension that is not divisible by 16, other widths and artifacts without
 
 | Device | STQ weights | Lloyd-Max weights |
 | --- | --- | --- |
-| CUDA | Triton decode of the tiles to a transient INT8 matrix, then the Triton INT8 GEMM. Up to 8 rows: `matmul_stq_rows` of the CUDA library on the tiles | W4A4: native activation kernel, then from 32 to 2047 rows a fused Triton GEMM on the packed codes and from 2048 rows a decode to INT8 (in chunks from 8192 outputs) and `torch._int_mm`; packed MMA kernels for the other widths and for 9 to 31 rows; packed GEMV kernels for up to 8 rows |
+| CUDA | `rpbh_quantize` and `matmul_stq` of the CUDA library: INT8 activations times the tiles, which are decoded in registers. More than 768 rows: Triton decode of the tiles to a transient INT8 matrix, then the Triton INT8 GEMM | W4A4: native activation kernel, then from 32 to 2047 rows a fused Triton GEMM on the packed codes and from 2048 rows a decode to INT8 (in chunks from 8192 outputs) and `torch._int_mm`; packed MMA kernels for the other widths and for 9 to 31 rows; packed GEMV kernels for up to 8 rows |
 | MPS | Metal decode of the tiles to a transient dense weight, then a dense product | Metal shader on the packed codes |
 | CPU | Native decode of the tiles for a band of outputs, then a dense product in FP32, or in BF16 on processors with BF16 instructions; then the next band. Up to 8 rows: a native product with the tiles | Native product with the packed codes |
 
-Conditions for the INT8 path of STQ weights: an NVIDIA GPU, Triton, BF16, FP16 or FP32 input,
-absmax INT8 or up to 6-bit Lloyd-Max activations, and an RPBH block of at most 16384. With absmax
-activations a block above 4096 needs 8192 or 16384 inputs. FP32 input does not use the kernel for
-up to 8 rows. Other cases decode a transient dense weight with the CUDA library, or with PyTorch
-operations without it, and one warning gives the reason; explicit `triton_packed_matmul` raises an
-error instead.
+Conditions for the INT8 path of STQ weights: an NVIDIA GPU, the CUDA library or Triton, BF16, FP16
+or FP32 input, and absmax INT8 or up to 6-bit Lloyd-Max activations. The CUDA library rotates a row
+of any width whose RPBH block fits into the shared memory of a CUDA block, `4 * block + 1344` bytes:
+blocks of up to 16384 values on GeForce cards since Ampere and 8192 on older ones. Rows that do not
+fit as a whole (`4 * inputs + 1344` bytes) are rotated in parts. Without the library Triton rotates
+blocks of up to 16384 values; for absmax activations it takes up to 16384 inputs with a block of at
+most 4096, or 8192 or 16384 inputs. Other cases decode a transient dense weight with the CUDA
+library, or with PyTorch operations without it, and one warning gives the reason; explicit
+`triton_packed_matmul` raises an error instead. Explicit `native_packed_matmul` prefers the CUDA
+library for every row count.
 
 | Missing part | STQ weights | Lloyd-Max weights |
 | --- | --- | --- |
 | Tensor cores (compute capability below 8.0), more than 8 rows | Transient dense weight | Transient dense weight up to `ORBITQUANT_TRANSIENT_DEQUANT_MAX_MB` (512) of BF16 weight, packed kernels above and without Triton |
-| Triton | Transient dense weight; INT4 AdaLN layers keep a dense BF16 weight | Packed BF16 kernels of the CUDA library instead of the INT8 GEMM; INT4 AdaLN layers keep a dense BF16 weight |
+| Triton | `matmul_stq` for every row count; INT4 AdaLN layers keep a dense BF16 weight | Packed BF16 kernels of the CUDA library instead of the INT8 GEMM; INT4 AdaLN layers keep a dense BF16 weight |
 | CUDA library | Triton decode and GEMM for every row count | Transient dense weight up to the same limit, the generic Triton GEMM above, an error without Triton |
 | CPU library | Dense weight kept in memory | Dense weight kept in memory |
 | `torch.mps.compile_shader` | PyTorch decode to a transient dense weight | Error |
@@ -36,17 +40,19 @@ apply to STQ weights. Use `runtime_mode="dequant_bf16"` explicitly for compatibi
 numerical comparison.
 
 One W4A4 projection with 4096 inputs, 12288 outputs and BF16 input on an RTX 4060 Ti (PyTorch
-2.12.1, activation quantization included, best of three runs):
+2.12.1, activation quantization included, best of six runs):
 
 | Rows | Lloyd-Max | STQ |
 | ---: | ---: | ---: |
-| 1 | 0.115 ms | 0.159 ms |
-| 8 | 0.250 ms | 0.201 ms |
-| 16 | 0.755 ms | 0.529 ms |
-| 64 | 0.178 ms | 0.535 ms |
-| 4096 | 3.56 ms | 3.55 ms |
+| 1 | 0.131 ms | 0.115 ms |
+| 8 | 0.308 ms | 0.127 ms |
+| 16 | 0.927 ms | 0.132 ms |
+| 64 | 0.194 ms | 0.155 ms |
+| 256 | 0.490 ms | 0.351 ms |
+| 1024 | 1.32 ms | 1.14 ms |
+| 4096 | 3.57 ms | 3.45 ms |
 
-Without Triton one STQ row takes 1.60 ms and 1024 rows take 5.41 ms.
+Without Triton STQ takes the same time up to 768 rows, 1.15 ms for 1024 rows and 4.45 ms for 4096.
 
 Quantization searches the trellis with the first of these that works: on CUDA the kernels of
 `orbitquant_stq` compiled by NVRTC (10-18 million weights per second on the RTX 3090), Triton
@@ -655,15 +661,16 @@ must use native model settings and report the reference configuration beside
 the packed configuration.
 
 
-## One to eight rows on CUDA
+## A few rows on CUDA
 
 A matrix product with a few input rows reads the packed weight once and computes
 little, so tensor-core kernels waste most of their time there. The CUDA library
-has separate kernels for 1 to 8 rows. They decode the weight in registers and
+has separate kernels for a few rows. They decode the weight in registers and
 keep no unpacked copy.
 
-- STQ weights: `matmul_stq_rows`, for every tile shape.
-- Lloyd-Max W4A4 with row-major packed weights and input widths up to 16384: a
+- STQ weights, up to 4 rows: `matmul_stq`, for every tile shape. It multiplies
+  more rows on tensor cores.
+- Lloyd-Max W4A4, up to 8 rows, with row-major packed weights and input widths up to 16384: a
   DP4A kernel. With 1024 or more inputs and 2048 or more outputs two rows share
   each decoded weight vector, and on compute capability 8.9 and 12.0 the codebook
   lookup uses register byte permutations. Unaligned contiguous slices use byte
