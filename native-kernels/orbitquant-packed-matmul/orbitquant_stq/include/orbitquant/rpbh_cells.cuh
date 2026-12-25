@@ -17,7 +17,7 @@ inline constexpr int kRegisterStages = 14;  // of the largest Hadamard block
 
 ORBITQUANT_STQ_HD constexpr int cell_stages(int cell) { return cell / 2; }
 
-// The most threads a kernel takes for a row.
+// The most threads for a row that the launch bounds of every kernel allow.
 ORBITQUANT_STQ_HD constexpr int max_register_threads(int cell) {
   return cell == 4 ? 1024 : cell == 2 ? 768 : 512;
 }

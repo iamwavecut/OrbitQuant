@@ -357,8 +357,26 @@ __device__ __forceinline__ void store_row(void* out, const Rotation& r,
   }
 }
 
-// rotate_kernel for whole rows. The grid is [rows], with register_threads threads.
+// Writes the values of a row one by one instead of in cells.
 template <int kCell>
+__device__ __forceinline__ void store_values(void* out, ValueType type, std::size_t row,
+                                             const Rotation& r,
+                                             const float (&v)[kCell << kCellBits]) {
+  const int shift = last_cell_shift(r.stages - cell_stages(kCell));
+#pragma unroll
+  for (int i = 0; i < 1 << kCellBits; ++i) {
+    const int at = cell_index(i, shift) * kCell;
+    if (at >= r.dim) continue;
+#pragma unroll
+    for (int j = 0; j < kCell; ++j) {
+      store(out, type, row + at + j, v[i * kCell + j] * r.normalization);
+    }
+  }
+}
+
+// rotate_kernel for whole rows. The grid is [rows], with register_threads threads. kCells: whether
+// a store takes a cell or a single value.
+template <int kCell, bool kCells>
 __global__ void __launch_bounds__(1024, 1) register_rotate_kernel(
     const void* __restrict__ x, void* __restrict__ out, ValueType type, Rotation r) {
   extern __shared__ __align__(16) float shared[];
@@ -366,13 +384,17 @@ __global__ void __launch_bounds__(1024, 1) register_rotate_kernel(
   const std::size_t row = std::size_t(blockIdx.x) * r.dim;
   load_permuted(r, x, type, row, shared, v);
   register_transform<kCell>(v, shared, r.stages);
-  out = static_cast<char*>(out) + row * value_bytes(type);
-  if (type == ValueType::kBfloat16) {
-    store_row<kCell, ValueType::kBfloat16>(out, r, v);
-  } else if (type == ValueType::kFloat16) {
-    store_row<kCell, ValueType::kFloat16>(out, r, v);
+  if constexpr (!kCells) {
+    store_values<kCell>(out, type, row, r, v);
   } else {
-    store_row<kCell, ValueType::kFloat32>(out, r, v);
+    out = static_cast<char*>(out) + row * value_bytes(type);
+    if (type == ValueType::kBfloat16) {
+      store_row<kCell, ValueType::kBfloat16>(out, r, v);
+    } else if (type == ValueType::kFloat16) {
+      store_row<kCell, ValueType::kFloat16>(out, r, v);
+    } else {
+      store_row<kCell, ValueType::kFloat32>(out, r, v);
+    }
   }
 }
 
@@ -396,10 +418,11 @@ inline constexpr int kQuantizeThreads = 1024, kQuantizeBlocks = 1;
 inline constexpr int kQuantizeThreads = 768, kQuantizeBlocks = 2;
 #endif
 
-// quantize_kernel for whole rows. The grid is [rows], with register_threads threads.
-template <int kCell, bool kCodebook>
-__global__ void __launch_bounds__(kCell == 4 ? 1024 : kQuantizeThreads,
-                                  kCell == 4 ? 1 : kQuantizeBlocks)
+// quantize_kernel for whole rows. The grid is [rows], with register_threads threads. kWide: whether
+// these may be more than max_register_threads, up to 1024. It is for cells of two values.
+template <int kCell, bool kCodebook, bool kWide = false>
+__global__ void __launch_bounds__(kCell == 4 || kWide ? 1024 : kQuantizeThreads,
+                                  kCell == 4 || kWide ? 1 : kQuantizeBlocks)
     register_quantize_kernel(const void* __restrict__ x, ValueType type, Rotation r,
                              ActivationCodebook codebook, std::uint32_t* __restrict__ out,
                              float* __restrict__ scales) {
