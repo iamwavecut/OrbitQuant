@@ -867,6 +867,81 @@ def test_quantize_activations_int8_matches_blocked_rpbh_reference() -> None:
     assert torch.allclose(norms, expected_norms, atol=1e-5, rtol=1e-6)
 
 
+def _reference_w4_rotation(x, permutation, signs, *, block, sums, eps):
+    """The rotated rows and norms of the kernels, to the bit: the order of the additions counts."""
+    work = x.float()[:, permutation] * signs.float()
+    # The squares of BF16 and FP16 values are exact in FP32, as in a fused multiply-add.
+    squares = (work * work).reshape(len(x), -1, sums)
+    total = torch.zeros_like(squares[:, 0])
+    for part in squares.unbind(1):
+        total = total + part
+    while total.shape[1] > 1:
+        left, right = total.chunk(2, dim=1)
+        total = left + right
+    norms = total[:, 0].sqrt()
+    work = work * (1.0 / (norms + eps))[:, None]
+    width = 1
+    while width < block:
+        left, right = work.reshape(len(x), -1, 2, width).unbind(2)
+        work = torch.stack((left + right, left - right), dim=2)
+        width *= 2
+    normalization = torch.tensor(block**-0.5, device=x.device, dtype=torch.float32)
+    return work.reshape(x.shape) * normalization, norms
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("threads", [128, 256, 512])
+@pytest.mark.parametrize("dim", [512, 1024, 2048, 4096, 8192, 12288, 16384])
+def test_w4_activation_kernels_match_the_reference_to_the_bit(dim, threads, dtype) -> None:
+    device = _cuda_device()
+    capability = torch.cuda.get_device_capability(device)
+    if (dim == 16384 and capability < (8, 0)) or (dim == 12288 and capability < (7, 0)):
+        pytest.skip("a row does not fit into the shared memory of this GPU")
+    block = 4096 if dim == 12288 else dim
+    generator = torch.Generator(device).manual_seed(dim + threads)
+    # The number of rows selects the layout of the kernel.
+    x = torch.randn((100, dim), device=device, generator=generator)
+    x[1] *= 1e-3
+    x[2] = 0
+    x = x.to(dtype)
+    permutation = torch.randperm(dim, device=device, generator=generator)
+    signs = torch.randint(0, 2, (dim,), device=device, generator=generator).to(torch.int8) * 2 - 1
+    rotated, norms = _reference_w4_rotation(
+        x, permutation, signs, block=block, sums=threads, eps=1e-10
+    )
+    # Boundaries at rotated values, every other one a step lower: a value that is off in its last
+    # bit gets another code.
+    boundaries = rotated[0].sort().values[torch.arange(1, 16, device=device) * dim // 16]
+    boundaries[::2] = torch.nextafter(boundaries[::2], torch.tensor(-1.0, device=device))
+    indices = torch.bucketize(rotated, boundaries)
+    codes = torch.arange(-120, 136, 16, device=device, dtype=torch.int8)
+    options = {"eps": 1e-10, "inv_sqrt_block": block**-0.5, "threads": threads}
+
+    def shifted(values):
+        """The same values one element after an address with the usual alignment."""
+        moved = torch.empty(values.numel() + 1, device=device, dtype=values.dtype)
+        moved[1:] = values.flatten()
+        return moved[1:].reshape(values.shape)
+
+    narrow = permutation.to(torch.int32)
+    for rows, inputs in (
+        (100, (x, narrow, signs)),
+        (100, (x, permutation, signs)),
+        (3, (x[:3], narrow, signs)),
+        (100, (shifted(x), shifted(narrow), shifted(signs))),
+    ):
+        quantized, quantized_norms = quantize_activations_int8(
+            *inputs, boundaries, codes, **options
+        )
+        assert torch.equal(quantized, codes[indices[:rows]])
+        assert torch.equal(quantized_norms, norms[:rows])
+        if block == dim:
+            packed, packed_norms = quantize_activations_packed_w4(*inputs, boundaries, **options)
+            assert torch.equal(packed & 15, indices[:rows, 0::2])
+            assert torch.equal(packed >> 4, indices[:rows, 1::2])
+            assert torch.equal(packed_norms, norms[:rows])
+
+
 def test_large_block_k_does_not_change_the_result() -> None:
     device = _device()
     torch.manual_seed(67)

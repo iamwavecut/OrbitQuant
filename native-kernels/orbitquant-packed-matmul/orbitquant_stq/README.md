@@ -15,6 +15,7 @@ own. The library has no dependency on PyTorch.
 | `orbitquant/rpbh_cuda.h` | CUDA rotation, and activations quantized in the rotated basis (`orbitquant::stq_cuda`) |
 | `orbitquant/stq_kernels.cuh`, `stq_product.cuh`, `rpbh.cuh` | The CUDA kernels, without system headers for run-time compilation with NVRTC |
 | `orbitquant/stq_tile.cuh` | Device functions that decode a tile in the registers of your own kernels and multiply it. It defines no kernel, so several `.cu` files can include it |
+| `orbitquant/rpbh_cells.cuh` | Device functions that run a Hadamard transform on a row in the registers of one CUDA block. It defines no kernel either |
 
 License: Apache-2.0, see `LICENSE`. `NOTICE` has the license of the format constants.
 

@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 KERNEL_ROOT = Path("native-kernels/orbitquant-packed-matmul")
 NATIVE_OPS = Path("src/orbitquant/kernels/native_ops.py")
 
@@ -158,10 +160,11 @@ def test_kernel_sources_expose_the_current_runtime_contract() -> None:
     assert "hw.perflevel0.physicalcpu" in cpu_threads_source
 
 
-def test_tile_header_defines_no_kernel() -> None:
-    """A program may include it in several .cu files, and a kernel would then be defined twice."""
+@pytest.mark.parametrize("name", ["stq_tile.cuh", "rpbh_cells.cuh"])
+def test_device_headers_define_no_kernel(name: str) -> None:
+    """A program may include them in several .cu files, and a kernel would then be defined twice."""
     headers = KERNEL_ROOT / "orbitquant_stq/include/orbitquant"
-    assert "__global__" not in (headers / "stq_tile.cuh").read_text(encoding="utf-8")
+    assert "__global__" not in (headers / name).read_text(encoding="utf-8")
 
 
 def test_cuda_kernel_uses_wmma_for_supported_bf16_and_fp16_low_bit_modes() -> None:
