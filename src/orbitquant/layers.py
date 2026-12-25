@@ -29,6 +29,7 @@ from orbitquant.kernels.native_packed_matmul import (
     STQ_DIRECT_ROWS,
     STQ_NATIVE_ROWS,
     decode_stq_with_native_kernel,
+    dense_stq_product_is_faster,
     has_low_precision_tensor_cores,
     matmul_stq_with_native_cpu_kernel,
     matmul_stq_with_native_cuda_kernel,
@@ -1623,6 +1624,8 @@ class OrbitQuantLinear(nn.Module):
             if not self._native_rotation_available(x.device):
                 return f"the GPU cannot rotate blocks of {self.rotation.block_size} values"
             return None
+        if not has_low_precision_tensor_cores(x.device):
+            return "Triton compiles its INT8 product for compute capability 8.0 and newer"
         if not self._quantizes_with_native_library(x.device):
             if self.rotation.block_size > 16384:
                 return f"Triton does not rotate blocks of {self.rotation.block_size} values"
@@ -1652,8 +1655,8 @@ class OrbitQuantLinear(nn.Module):
             return mode
         rows = _rows(x)
         nvidia = x.is_cuda and not _torch_uses_hip()
-        if nvidia and rows > STQ_DIRECT_ROWS and not has_low_precision_tensor_cores(x.device):
-            # Without tensor cores the dense product of PyTorch is faster for many rows.
+        absmax = self.activation_quantizer == "absmax_int8"
+        if nvidia and dense_stq_product_is_faster(rows, x.dtype, absmax, x.device):
             return "dequant_transient"
         # The Triton GEMM is ahead for many rows, and it alone reads the persistent INT8 weight.
         prefer_triton = mode != native and (rows > STQ_NATIVE_ROWS or self.w4a4_int8_weight_cache)

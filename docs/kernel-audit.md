@@ -29,9 +29,9 @@ library for every row count.
 
 | Missing part | STQ weights | Lloyd-Max weights |
 | --- | --- | --- |
-| Tensor cores (compute capability below 8.0), more than 8 rows | Transient dense weight | Transient dense weight up to `ORBITQUANT_TRANSIENT_DEQUANT_MAX_MB` (512) of BF16 weight, packed kernels above and without Triton |
+| Tensor cores for INT8 and BF16 (compute capability below 8.0), more than 8 rows | `matmul_stq`; on Volta (7.0) a transient dense weight for more than 256 rows of FP16 inputs with codebook activations, and below 7.0 for all | Transient dense weight up to `ORBITQUANT_TRANSIENT_DEQUANT_MAX_MB` (512) of BF16 weight, packed kernels above and without Triton |
 | Triton | `matmul_stq` for every row count; INT4 AdaLN layers keep a dense BF16 weight | Packed BF16 kernels of the CUDA library instead of the INT8 GEMM; INT4 AdaLN layers keep a dense BF16 weight |
-| CUDA library | Triton decode and GEMM for every row count | Transient dense weight up to the same limit, the generic Triton GEMM above, an error without Triton |
+| CUDA library | Triton decode and GEMM for every row count, below 8.0 a transient dense weight | Transient dense weight up to the same limit, the generic Triton GEMM above, an error without Triton |
 | CPU library | Dense weight kept in memory | Dense weight kept in memory |
 | `torch.mps.compile_shader` | PyTorch decode to a transient dense weight | Error |
 
@@ -670,8 +670,10 @@ and keep no unpacked copy.
 
 - STQ weights: `matmul_stq`, for every tile shape. One row takes DP4A. 2 to 8 rows
   take tensor cores from compute capability 7.5 on, straight from the activation
-  codes. The library picks the shape of the CUDA blocks from the outputs and the
-  multiprocessors of the GPU.
+  codes. For up to 32 rows the tensor cores also take part in decoding where that is
+  faster. The library picks the shape of the CUDA blocks from the rows, the outputs,
+  the bits and the GPU. On Volta (7.0) DP4A takes up to 32 rows and small products,
+  and its FP16 tensor cores take the rest.
 - Lloyd-Max W4A4, up to 8 rows, with row-major packed weights and input widths up to 16384: a
   DP4A kernel. With 1024 or more inputs and 2048 or more outputs two rows share
   each decoded weight vector, and on compute capability 8.9 and 12.0 the codebook
