@@ -11,6 +11,8 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file, save_file
 
+# Widths of packed Lloyd-Max codes.
+LLOYD_MAX_BITS = (2, 3, 4, 6, 8)
 _ALGORITHM_VERSION = 3
 _SUPPORTED_ALGORITHM_VERSIONS = {1, 2, 3}
 _DISABLE_CACHE_VALUES = {"1", "true", "yes", "on"}

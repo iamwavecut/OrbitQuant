@@ -15,14 +15,14 @@ The implementation is clean-room and Apache-2.0 licensed.
 - Built-in support for `torch.nn.Linear` and Hugging Face `Conv1D` projections.
 - Public adapters for custom `F.linear`-equivalent module types and transposed
   weight layouts.
-- RPBH rotation, STQ trellis codes for 1.5- to 4-bit weights, exact unit-sphere Lloyd-Max
-  codebooks for the other widths, and online activation quantization without calibration data.
+- RPBH rotation, STQ trellis codes for weights of 1 to less than 8 bits in steps of 1/8 bit, exact
+  unit-sphere Lloyd-Max codebooks, and online activation quantization without calibration data.
 - Model-specific policies for paper-sensitive AdaLN and output-layer handling.
 - Optional GPTQ rounding (`orbitquant.gptq`): calibrated codes in the same codebook and
   artifact format, for models that lose too much without calibration.
 - Measured defaults on top of the paper recipe: a second RPBH round where the paper's
   Hadamard block is narrower than 512, per-token absmax INT8 activations at 8 bits, and STQ
-  weights at 2 to 4 bits;
+  weights below 8 bits;
   `recipe(name, paper=True)` restores the paper fields. Opt-in knobs: MSE-fitted AdaLN
   scales, a Lloyd-Max gain correction, and BF16 side columns for massive activation
   channels (see [Quality options](#quality-options)).
@@ -196,9 +196,7 @@ config = replace(config, module_bits=plan_bits(cost, sizes, mean_bits=3, groups=
   checkpoint conversion and saved artifacts follow it. OrbitQuant 0.23 and older cannot load such an
   artifact.
 - `groups` keeps one width for projections that share an input, as GPTQ and the fused runtime need.
-- `widths=(1.5, 1.75, 2, 2.5, 3)` lets a plan use the fractional widths of STQ too. They have no
-  INT8 products: OrbitQuant decodes such a weight in every forward for a dense product, and fused
-  blocks do not take them.
+- `widths` takes any widths of STQ, for example `(1.5, 1.75, 2, 2.5, 3)`. The default is `(2, 3, 4)`.
 - `measure_sensitivity` reads `output.logits` and estimates the KL divergence. For another output,
   pass `score`. Every batch is one random draw: many short texts are better than a few long ones.
 - Use text of the kind that the model will see: answers that the model wrote itself for a chat model,
@@ -243,7 +241,7 @@ Artifacts saved before a default changed load with the value they were quantized
 | --- | --- | --- | --- |
 | `rotation_rounds` | `"auto"` (default), `1` (paper), `2` | An independent first RPBH round in front of the paper round. The paper block `h` is the largest power of two dividing `d`: `d = 3360` gets `h = 32`, `d = 3840` and `d = 8960` get `h = 256`, so one round spreads an outlier over few coordinates. `"auto"` adds the round where `h < 512`. | One extra RPBH round per activation, shared across the projections of one input. On CUDA the absmax INT8 activation kernel applies it in the same pass for inputs up to 16384 wide: on an RTX 5090 at 4096-9216 tokens the two-round quantizer takes 0.22-0.49 ms at `d = 9536` and 0.05-0.10 ms at `d = 3840`, at most 4% longer than the one-round quantizer of 0.16.0 (0.16.0 ran the round as a separate kernel: 0.57-1.31 ms and 0.12-0.28 ms). At `d = 3360` (`h = 32`) and 9216 tokens it takes 16-19% longer. A norm or modulation prologue keeps its own kernel: with one, the two-round quantizer takes 15-22% longer than the 0.16.0 one-round quantizer at `d = 9536` and `d = 13568`. Lloyd-Max activations get the round from a separate Triton kernel: +0.03-0.06 ms per call at `d = 3840` and +0.07-0.19 ms at `d = 9536` on the same GPU and token counts. MPS runs it as a Metal kernel (+0.06-0.18 ms at 256 tokens, +1.4-1.6 ms at 4096 on an M2 Max). The fused runtime, Krea 2 and the ExecuTorch Vulkan export (blocks up to 1024) support it. |
 | `activation_quantizer` | `"auto"` (default), `"lloyd_max"` (paper), `"absmax_int8"` | `"auto"` resolves to `"absmax_int8"` at `activation_bits=8` and to `"lloyd_max"` below. `"absmax_int8"` is per-token absmax INT8 of the rotated input, the numerics of the fused runtime's 8-bit activations; the artifact stores no activation codebook. On Z-Image W4A8 it matched 8-bit Lloyd-Max under the same rotation (LPIPS 0.331 against 0.330, paired difference -0.007 to +0.007). Codebook version 3 builds 8-bit Lloyd-Max tables in about 0.1 s per width, including `d >= 7680`, where version 2 does not converge. | CUDA runs absmax A8 as an INT8 GEMM against the packed W2/W4 weights, the same GEMM class as W4A4. On an RTX 4090 at 4096 tokens an absmax W4A8 projection takes 3.4-6.6x less time than Lloyd-Max A8 (for example 1.01 ms against 6.71 ms with 12288 inputs and 3072 outputs). |
-| `weight_quantizer` | `"auto"` (default), `"lloyd_max"` (paper), `"stq"` | `"auto"` resolves to `"stq"` up to 4 weight bits and to `"lloyd_max"` above. STQ codes 16x16 tiles of the rotated weights as trellis paths. The packed size and the tensor shapes are those of Lloyd-Max codes. The squared error on Gaussian weights is 0.069 / 0.018 / 0.0046 of the weight energy at 2 / 3 / 4 bits, against 0.117 / 0.035 / 0.0095. Projections with a dimension not divisible by 16 keep Lloyd-Max codes, and a fused group cannot mix the two formats: quantize such a model with `"lloyd_max"`. OrbitQuant 0.19 and older cannot load STQ artifacts. | Quantization runs a trellis search instead of rounding (see [STQ weights](#stq-weights)). On CUDA an INT8 product reads the tiles directly, and above 768 rows an INT8 GEMM multiplies with tiles decoded for that forward; on MPS and CPU each forward decodes the weight for a dense product, except for up to 8 rows on the CPU (see [Packed Runtime](#packed-runtime)). |
+| `weight_quantizer` | `"auto"` (default), `"lloyd_max"` (paper), `"stq"` | `"auto"` resolves to `"stq"` below 8 weight bits and to `"lloyd_max"` at 8. STQ codes 16x16 tiles of the rotated weights as trellis paths. The packed size and the tensor shapes are those of Lloyd-Max codes. The squared error on Gaussian weights is 0.069 / 0.018 / 0.0046 / 0.0003 of the weight energy at 2 / 3 / 4 / 6 bits, against 0.117 / 0.035 / 0.0095 / 0.0007. Projections with a dimension not divisible by 16 keep Lloyd-Max codes, and a fused group cannot mix the two formats: quantize such a model with `"lloyd_max"`. OrbitQuant 0.19 and older cannot load STQ artifacts. | Quantization runs a trellis search instead of rounding (see [STQ weights](#stq-weights)). On CUDA an INT8 product reads the tiles directly, and above 768 rows an INT8 GEMM multiplies with tiles decoded for that forward; on MPS and CPU each forward decodes the weight for a dense product, except for up to 8 rows on the CPU (see [Packed Runtime](#packed-runtime)). |
 | `adaln_scale` | `"absmax"` (paper implementation), `"mse"` | Per INT4 group, the BF16 scale with the lowest squared error from `absmax x [0.6, 1.15] / {7, 7.5, 8}`. | None: offline only, same packed format. Not recommended: it lowers the weight error but raised the AdaLN output error on 59 of 60 CogVideoX-2B projections (median 10x) and 17 of 32 Z-Image projections. |
 | `output_gain_correction` | `False` (default, paper), `True` | Divides the BF16 row norms by `E<u,Q(u)>` of the weight and activation codebooks (`0.9905` per side at 4 bits, `0.8826` at 2). This helps outputs whose weight rows and inputs are aligned and hurts uncorrelated ones. On Z-Image it raised LPIPS against BF16 at W2A4 (+0.016, 95% interval +0.004 to +0.029, worse on 24 of 30 pairs) and did not lower it at W4A4, W4A8 or W3A3, so no setting enables it by default. | None. |
 | `outlier_channels` | `{module name: [channels]}` | Input channels kept out of the quantizer and applied as a BF16 side GEMM over their weight columns. `orbitquant.outliers.find_outlier_channels(model, run)` finds channels above `ratio x` the median token RMS from calibration forwards. | A `k`-column BF16 GEMM per projection; not available on the fused block runtime or in checkpoint-streaming conversion. |
@@ -284,11 +282,29 @@ on all eight custom-input dimensions and on frame LPIPS against BF16 (0.339 agai
 ## STQ weights
 
 STQ is the weight format of [sushi](https://github.com/beamivalice/sushi), applied here to
-RPBH-rotated rows with one BF16 scale per row. New artifacts at 2 to 4 bits use it, and only STQ
-has widths of 1.5, 1.75 and 2.5 bits (see
-[Bits under one size limit](#bits-under-one-size-limit)). Artifacts
-without a `weight_quantizer` field contain Lloyd-Max codes and load as before. To write the old
-format, set it explicitly:
+RPBH-rotated rows with one BF16 scale per row. New artifacts below 8 bits use it. `weight_bits` and
+`module_bits` take every multiple of 1/8 bit from 1 to less than 8 bits:
+
+```python
+config = OrbitQuantConfig(weight_bits=2.125)
+```
+
+The squared error on Gaussian weights, relative to their energy:
+
+| Bits | 1 | 1.5 | 2 | 2.5 | 3 | 3.5 | 4 | 5 | 6 | 7 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Error | 0.268 | 0.136 | 0.069 | 0.035 | 0.018 | 0.0090 | 0.0046 | 0.0012 | 0.00031 | 0.00008 |
+
+An INT8 product adds about 0.0001 to the error because it rounds the decoded weight to INT8. This
+matters from 6 bits on.
+
+`orbitquant.calibration.plan_bits` divides a size limit between the projections (see
+[Bits under one size limit](#bits-under-one-size-limit)). OrbitQuant 0.24 and older load only
+artifacts with 1.5, 1.75, 2, 2.5, 3, 4 and 8 bits.
+
+Artifacts without a `weight_quantizer` field contain Lloyd-Max codes, 6-bit weights of an artifact
+that OrbitQuant 0.24 or older wrote are always such codes, and both load as before. To write the
+old format, set it explicitly:
 
 ```python
 config = OrbitQuantConfig(weight_bits=4, weight_quantizer="lloyd_max")
@@ -687,8 +703,6 @@ Exceptions:
 - Lloyd-Max layers on GPUs before Ampere also use such a dense weight for more than 8
   rows. Without Triton or above the limit below they use packed kernels that need no
   tensor cores.
-- Weights of 1.5, 1.75 and 2.5 bits have no INT8 product. On an NVIDIA GPU they use a dense
-  weight, decoded for each forward.
 - Without the native CPU library, CPU layers keep a dense copy of their weight.
 - Without the native CUDA library, Lloyd-Max layers decode a dense weight for each
   forward up to `ORBITQUANT_TRANSIENT_DEQUANT_MAX_MB` (512) of BF16 weight, and larger

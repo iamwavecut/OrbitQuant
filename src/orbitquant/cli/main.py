@@ -527,7 +527,7 @@ def _add_weight_quantizer_argument(parser: argparse.ArgumentParser) -> None:
         "--weight-quantizer",
         default="auto",
         choices=["auto", "stq", "lloyd_max"],
-        help="weight format; auto takes stq at 2 to 4 bits and lloyd_max above",
+        help="weight format; auto takes stq below 8 bits and lloyd_max at 8",
     )
 
 

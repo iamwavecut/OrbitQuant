@@ -21,7 +21,7 @@ from torch import nn
 
 from orbitquant.codebooks import get_codebook
 from orbitquant.codebooks.int8_surrogate import fit_int8_centroid_surrogate
-from orbitquant.codebooks.stq import STQ_BITS, STQ_INT8_BITS, TILE, get_stq_codebook
+from orbitquant.codebooks.stq import TILE, get_stq_codebook, packed_bytes, weight_width
 from orbitquant.int8_head import quantize_int8_rows
 from orbitquant.layers import OrbitQuantLinear
 
@@ -74,7 +74,7 @@ def _interleave(gate: torch.Tensor, up: torch.Tensor, chunk: int) -> torch.Tenso
 
 def surrogate_constants(
     in_features: int,
-    weight_bits: int,
+    weight_bits: int | float,
     activation_bits: int,
     codebook_version: int,
     *,
@@ -97,9 +97,9 @@ def surrogate_constants(
     return codes, float(act_scale * w_scale)
 
 
-def _segments(sizes_and_bits) -> tuple[tuple[int, int], ...]:
+def _segments(sizes_and_bits) -> tuple[tuple[int, int | float], ...]:
     """Consecutive ``(rows, bits)`` pieces merged into runs of one weight width."""
-    runs: list[list[int]] = []
+    runs: list[list[int | float]] = []
     for rows, bits in sizes_and_bits:
         if runs and runs[-1][1] == bits:
             runs[-1][0] += rows
@@ -130,12 +130,12 @@ class PackedGroup(nn.Module):
         segments,
         activation_bits: int,
         codebook_version: int,
-        weight_quantizer: str = "lloyd_max",
+        stq_widths=(),
     ):
         super().__init__()
-        self.weight_quantizer = weight_quantizer
+        self.stq_widths = frozenset(stq_widths)
         self.in_features = int(in_features)
-        self.segments = tuple((int(rows), int(bits)) for rows, bits in segments)
+        self.segments = tuple((int(rows), weight_width(bits)) for rows, bits in segments)
         self.out_features = sum(rows for rows, _ in self.segments)
         self.activation_bits = int(activation_bits)
         self.codebook_version = int(codebook_version)
@@ -160,7 +160,8 @@ class PackedGroup(nn.Module):
                 or any(rows % TILE for rows, width in self.segments if width == bits)
             ):
                 raise ValueError(f"STQ segments need dimensions divisible by {TILE}")
-            self.register_buffer(f"codes_w{bits}", codes, persistent=False)
+            if codes is not None:
+                self.register_buffer(f"codes_w{bits}", codes, persistent=False)
         self.alpha = constants[self.segments[0][1]][1]
         factor = None
         if len(constants) > 1:
@@ -172,20 +173,20 @@ class PackedGroup(nn.Module):
             )
         self.register_buffer("scale_factor", factor, persistent=False)
 
-    def stores_stq(self, bits: int) -> bool:
+    def stores_stq(self, bits: int | float) -> bool:
         """Whether the segments of this weight width hold STQ tiles."""
-        return self.weight_quantizer == "stq" and bits in STQ_BITS
+        return bits in self.stq_widths
 
     @staticmethod
     def packed_shape(segments, in_features: int) -> tuple[int, ...]:
         """``[rows, row_bytes]`` for one weight width, a flat byte run for mixed widths."""
         if len(segments) == 1:
             rows, bits = segments[0]
-            return (rows, in_features * bits // 8)
-        return (sum(rows * in_features * bits // 8 for rows, bits in segments),)
+            return (rows, packed_bytes(in_features, bits))
+        return (sum(packed_bytes(rows * in_features, bits) for rows, bits in segments),)
 
     @property
-    def weight_bits(self) -> int | None:
+    def weight_bits(self) -> int | float | None:
         return self.segments[0][1] if len(self.segments) == 1 else None
 
     @classmethod
@@ -198,7 +199,7 @@ class PackedGroup(nn.Module):
         codebook_version: int,
         bias: bool = False,
         device: torch.device | str = "meta",
-        weight_quantizer: str = "lloyd_max",
+        stq_widths=(),
     ) -> PackedGroup:
         segments = tuple(segments)
         rows = sum(count for count, _ in segments)
@@ -210,20 +211,23 @@ class PackedGroup(nn.Module):
             segments=segments,
             activation_bits=activation_bits,
             codebook_version=codebook_version,
-            weight_quantizer=weight_quantizer,
+            stq_widths=stq_widths,
         )
 
     @staticmethod
-    def source_segments(layers, sources, *, swiglu: bool = False) -> tuple[tuple[int, int], ...]:
+    def source_segments(
+        layers, sources, *, swiglu: bool = False
+    ) -> tuple[tuple[int, int | float], ...]:
         """Row segments of a group built from ``layers`` (loaded or skeleton projections)."""
         sizes = []
         for source, layer in zip(sources, layers, strict=True):
             start, stop = _rows(source, layer)
-            if layer.weight_quantizer == "stq" and layer.weight_bits not in STQ_INT8_BITS:
+            if layer.in_features * layer.weight_bits % 8:
                 raise ValueError(
-                    f"{source.path}: fused groups do not take {layer.weight_bits}-bit weights"
+                    f"{source.path}: {layer.in_features} weights of {layer.weight_bits} bits are "
+                    "no whole number of bytes, which the rows of a fused group need"
                 )
-            sizes.append((stop - start, int(layer.weight_bits)))
+            sizes.append((stop - start, layer.weight_bits))
         if swiglu:
             if len(sizes) != 2:
                 raise ValueError("a SwiGLU group takes exactly a gate and an up source")
@@ -233,19 +237,19 @@ class PackedGroup(nn.Module):
         return _segments(sizes)
 
     @staticmethod
-    def source_quantizer(layers, sources) -> str:
-        """Weight format of a group built from ``layers`` (loaded or skeleton projections)."""
-        if all(layer.weight_quantizer != "stq" for layer in layers):
-            return "lloyd_max"
+    def source_stq_widths(layers, sources) -> frozenset[int | float]:
+        """The weight widths that a group built from ``layers`` (loaded or skeleton projections)
+        holds as STQ tiles."""
+        widths = {layer.weight_bits for layer in layers if layer.weight_quantizer == "stq"}
         for source, layer in zip(sources, layers, strict=True):
-            if layer.weight_bits not in STQ_BITS:
+            if layer.weight_bits not in widths:
                 continue
             if layer.weight_quantizer != "stq" or any(v % TILE for v in _rows(source, layer)):
                 raise ValueError(
                     f"{source.path}: a fused group with STQ weights takes whole {TILE}-row tiles; "
                     'quantize this model with weight_quantizer="lloyd_max"'
                 )
-        return "stq"
+        return frozenset(widths)
 
     @classmethod
     def from_sources(
@@ -282,7 +286,7 @@ class PackedGroup(nn.Module):
                 )
             if signature(layer) != signature(first):
                 raise ValueError("projections of one group must share width and rotation")
-        weight_quantizer = cls.source_quantizer(layers, sources)
+        stq_widths = cls.source_stq_widths(layers, sources)
         segments = cls.source_segments(layers, sources, swiglu=swiglu)
         packed, norms, biases = [], [], []
         has_bias = [layer.bias is not None for layer in layers]
@@ -290,7 +294,7 @@ class PackedGroup(nn.Module):
             raise ValueError("either every projection of a group has a bias or none has")
         for source, layer in zip(sources, layers, strict=True):
             start, stop = _rows(source, layer)
-            row_bytes = layer.in_features * layer.weight_bits // 8
+            row_bytes = packed_bytes(layer.in_features, layer.weight_bits)
             rows = layer.packed_weight_indices.reshape(layer.out_features, row_bytes)
             packed.append(rows[start:stop])
             norms.append(layer.row_norms.float().reshape(-1)[start:stop])
@@ -313,7 +317,7 @@ class PackedGroup(nn.Module):
             segments=segments,
             activation_bits=activation_bits or first.activation_bits,
             codebook_version=first.codebook_version,
-            weight_quantizer=weight_quantizer,
+            stq_widths=stq_widths,
         )
 
     def row_scales(self) -> torch.Tensor:
@@ -341,7 +345,7 @@ class PackedGroup(nn.Module):
         flat = self.packed.reshape(-1)
         row = offset = 0
         for rows, bits in self.segments:
-            nbytes = rows * self.in_features * bits // 8
+            nbytes = packed_bytes(rows * self.in_features, bits)
             if self.stores_stq(bits):
                 from orbitquant.kernels.triton_stq import decode_stq_to_int8_with_triton
 

@@ -282,7 +282,7 @@ def matmul_stq_with_native_cuda_kernel(
     packed: torch.Tensor,
     row_scales: torch.Tensor,
     *,
-    bits: int,
+    bits: int | float,
     scale: float,
     bias: torch.Tensor | None = None,
     output_dtype: torch.dtype = torch.bfloat16,

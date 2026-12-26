@@ -5,7 +5,7 @@ from __future__ import annotations
 import heapq
 from collections.abc import Mapping, Sequence
 
-from orbitquant.codebooks.stq import GAUSSIAN_NMSE, STQ_INT8_BITS
+from orbitquant.codebooks.stq import GAUSSIAN_NMSE
 
 __all__ = ["expected_error", "plan_bits"]
 
@@ -15,7 +15,7 @@ def plan_bits(
     sizes: Mapping[str, int],
     *,
     mean_bits: float,
-    widths: Sequence[int | float] = STQ_INT8_BITS,
+    widths: Sequence[int | float] = (2, 3, 4),
     groups: Sequence[Sequence[str]] = (),
     error: Mapping[int | float, float] = GAUSSIAN_NMSE,
     lowest_share: float = 1.0,
@@ -25,8 +25,8 @@ def plan_bits(
     ``cost`` is the harm of a projection per unit of relative weight error, as
     ``measure_sensitivity`` returns it, and ``sizes`` its number of weights. ``error`` is the
     relative weight error of a width, by default that of STQ tiles. Projections of one group get
-    one width, which fused blocks need. The mean is a limit: no plan is larger. ``widths`` may also
-    have 1.5, 1.75 and 2.5 bits, for a model that does not need the INT8 products.
+    one width, which fused blocks need. The mean is a limit: no plan is larger. ``widths`` may have
+    any widths of STQ, every multiple of 1/8 bit from 1 to less than 8.
 
     ``lowest_share`` is the largest part of all weights that may get the smallest width. A plan
     without it harms inputs of a kind that ``cost`` was not measured on more than equal widths

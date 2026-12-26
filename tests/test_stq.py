@@ -15,6 +15,10 @@ from orbitquant.adaln import RTNInt4Linear
 from orbitquant.artifacts import load_orbitquant_artifact, save_orbitquant_artifact
 from orbitquant.artifacts.manifest import OrbitQuantManifest
 from orbitquant.codebooks.stq import (
+    GAUSSIAN_NMSE,
+    HASH,
+    INT8_FACTOR,
+    STQ_BITS,
     UNIT_SCALE,
     decode_stq,
     get_stq_codebook,
@@ -32,7 +36,7 @@ from orbitquant.gptq import (
 )
 from orbitquant.kernels import cuda_stq, native_packed_matmul
 from orbitquant.kernels.mps import mps_metal_available
-from orbitquant.kernels.native_ops import matmul_stq, stq_decode, stq_width
+from orbitquant.kernels.native_ops import matmul_stq, stq_decode
 from orbitquant.kernels.native_packed_matmul import (
     STQ_VOLTA_FP16_ROWS,
     dense_stq_product_is_faster,
@@ -45,13 +49,12 @@ from orbitquant.modeling import quantize_model
 from orbitquant.recipes import recipe
 from orbitquant.trellis import encode_stq, search_stq_windows, stq_encoder
 
-BITS = (2, 3, 4)
-FRACTIONS = (1.5, 1.75, 2.5)  # widths without INT8 products
-ALL_BITS = (*BITS, *FRACTIONS)
+# Widths with kernels of their own and without, with even steps of the trellis and uneven ones.
+BITS = (1.125, 1.5, 1.75, 2, 2.5, 2.875, 3, 3.5, 4, 5, 6, 7.875)
+SHADER_SEARCH_BITS = (2, 3, 4)
 # Multiplier and masks per width, from the tables of https://github.com/beamivalice/sushi
 # (src/trellis_spec.zig at a1ffcba): pair1-w16-v1 from 1.5 to less than 3 bits, spec1-w15 for the
-# others. A pair1 row also has the rotation of the hash. Widths outside ALL_BITS are only in
-# orbitquant_stq.
+# others. A pair1 row also has the rotation of the hash. 8 bits are only in orbitquant_stq.
 SUSHI_ROWS = {
     1: (0x84D1CF89, 0x8FE08947),
     1.5: (0x58F41BF3, 0x8ED78C13, 0x8EEE8C03, 3),
@@ -117,7 +120,7 @@ def _relative_error(approx: torch.Tensor, exact: torch.Tensor) -> float:
     return float((approx - exact).square().sum() / exact.square().sum())
 
 
-@pytest.mark.parametrize("bits", ALL_BITS)
+@pytest.mark.parametrize("bits", [bits for bits in SUSHI_ROWS if bits in STQ_BITS])
 def test_decoder_follows_the_format_bit_by_bit(bits):
     rng = np.random.default_rng(int(16 * bits))
     data = rng.integers(0, 256, packed_bytes(32 * 48, bits), dtype=np.uint8)
@@ -144,7 +147,7 @@ def test_the_vectors_of_the_format_description():
         data = bytes((37 * k + 11) % 256 for k in range(int(32 * bits)))
         tile = _reference_tile(data, bits)
         assert tile[0, :4].tolist() == first and tile[15, 12:].tolist() == last
-        if bits not in ALL_BITS:
+        if bits not in STQ_BITS:
             continue
         decoded = decode_stq(
             torch.frombuffer(bytearray(data), dtype=torch.uint8),
@@ -155,7 +158,21 @@ def test_the_vectors_of_the_format_description():
         assert torch.equal(decoded[[15] * 4, range(12, 16)], expected[1])
 
 
-@pytest.mark.parametrize("bits", ALL_BITS)
+@pytest.mark.skipif(not FORMAT_TEXT.is_file(), reason="needs the repository")
+def test_the_constants_are_those_of_the_format_description():
+    lines = FORMAT_TEXT.read_text(encoding="utf-8").splitlines()
+    table = [[cell.strip(" `") for cell in line.split("|")[1:-1]] for line in lines]
+    rows = {float(row[1]): row for row in table if len(row) == 8 and row[0].isdigit()}
+    assert set(rows) == {*STQ_BITS, 8}
+    for bits in STQ_BITS:
+        rate, _, _, multiplier, masks, turn, unit_scale, int8_factor = rows[bits]
+        masks = tuple(int(mask.strip("` "), 16) for mask in masks.split(","))
+        assert int(rate) == 16 * bits
+        assert HASH[bits] == (int(multiplier, 16), masks, int(turn or 0))
+        assert (UNIT_SCALE[bits], INT8_FACTOR[bits]) == (float(unit_scale), float(int8_factor))
+
+
+@pytest.mark.parametrize("bits", STQ_BITS)
 def test_int8_codes_approximate_the_weights(bits):
     codebook = get_stq_codebook(bits)
     values = codebook.int8_table.float() * codebook.int8_scale
@@ -167,11 +184,8 @@ def test_tile_slots_are_a_permutation():
     assert torch.equal(tile_slot_positions().sort().values, torch.arange(256))
 
 
-@pytest.mark.parametrize(
-    ("bits", "limit"),
-    [(1.5, 0.147), (1.75, 0.105), (2, 0.075), (2.5, 0.0385), (3, 0.0195), (4, 0.0052)],
-)
-def test_search_reaches_the_trellis_error_on_gaussian_weights(bits, limit):
+@pytest.mark.parametrize("bits", BITS)
+def test_search_reaches_the_trellis_error_on_gaussian_weights(bits):
     codebook = get_stq_codebook(bits)
     weight = torch.randn(16, 128, generator=torch.Generator().manual_seed(int(bits)))
     packed = encode_stq(weight, bits=bits)
@@ -179,10 +193,10 @@ def test_search_reaches_the_trellis_error_on_gaussian_weights(bits, limit):
     windows = unpack_stq_windows(packed, codebook)
     assert torch.equal(pack_stq_windows(windows, codebook).reshape(-1), packed)
     decoded = decode_stq(packed, bits=bits, out_features=16, in_features=128)
-    assert _relative_error(decoded, weight) < limit
+    assert _relative_error(decoded, weight) == pytest.approx(GAUSSIAN_NMSE[bits], rel=0.15)
 
 
-@pytest.mark.parametrize("bits", ALL_BITS)
+@pytest.mark.parametrize("bits", BITS)
 def test_search_is_optimal_for_its_closing_window(bits):
     codebook = get_stq_codebook(bits)
     slots = torch.randn(1, 256, generator=torch.Generator().manual_seed(9))
@@ -210,7 +224,7 @@ def _devices():
     ]
 
 
-@pytest.mark.parametrize("bits", BITS)
+@pytest.mark.parametrize("bits", SHADER_SEARCH_BITS)
 @pytest.mark.parametrize("device", _devices())
 def test_device_search_finds_the_reference_windows(device, bits):
     codebook = get_stq_codebook(bits)
@@ -252,7 +266,7 @@ def test_a_broken_weight_is_an_error_that_names_the_layer(device, value, kind):
 
 
 @pytest.mark.skipif(not native_stq_available(), reason="native CPU library required")
-@pytest.mark.parametrize("bits", ALL_BITS)
+@pytest.mark.parametrize("bits", BITS)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("bias", [False, True])
 @pytest.mark.parametrize("bf16_instructions", [False, True])
@@ -294,7 +308,7 @@ def test_native_cpu_layers_never_hold_the_whole_weight(
 
 
 @pytest.mark.skipif(not native_stq_available(), reason="native CPU package with STQ required")
-@pytest.mark.parametrize("bits", ALL_BITS)
+@pytest.mark.parametrize("bits", BITS)
 def test_native_cpu_codec_matches_the_reference(bits):
     from orbitquant.kernels.native_packed_matmul import (
         decode_stq_with_native_kernel,
@@ -318,7 +332,7 @@ def test_native_cpu_codec_matches_the_reference(bits):
         assert torch.equal(native, (decoded * scales[:, None]).to(dtype))
 
 
-@pytest.mark.parametrize("bits", ALL_BITS)
+@pytest.mark.parametrize("bits", BITS)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.skipif(not mps_metal_available(), reason="MPS required")
 def test_metal_decoder_matches_the_reference(bits, dtype):
@@ -341,7 +355,7 @@ def test_metal_decoder_matches_the_reference(bits, dtype):
 def test_cuda_decoder_matches_the_int8_table(bits):
     from orbitquant.kernels.triton_stq import decode_stq_to_int8_with_triton
 
-    packed = torch.randint(0, 256, (48 * 336 * bits // 8,), dtype=torch.uint8)
+    packed = torch.randint(0, 256, (packed_bytes(48 * 336, bits),), dtype=torch.uint8)
     shape = {"out_features": 48, "in_features": 336}
     decoded = decode_stq_to_int8_with_triton(packed.cuda(), bits=bits, **shape)
     assert torch.equal(decoded.cpu(), decode_stq(packed, bits=bits, int8=True, **shape))
@@ -351,7 +365,10 @@ def _triton_product_available() -> bool:
     return _cuda_triton_available() and has_low_precision_tensor_cores(torch.device("cuda"))
 
 
-@pytest.mark.parametrize(("weight_bits", "activation_bits"), [(2, 4), (3, 4), (4, 4), (4, 8)])
+@pytest.mark.parametrize(
+    ("weight_bits", "activation_bits"),
+    [(1.5, 4), (2, 4), (3, 4), (3.5, 8), (4, 4), (4, 8), (6, 8)],
+)
 @pytest.mark.skipif(not _triton_product_available(), reason="Triton and an Ampere GPU required")
 def test_cuda_forward_matches_the_dense_reference(weight_bits, activation_bits):
     torch.manual_seed(0)
@@ -429,7 +446,7 @@ def test_legacy_packages_keep_their_bytes_and_their_reading(bits, digest):
     assert torch.equal(loaded(x), written(x))
 
 
-@pytest.mark.parametrize("bits", BITS)
+@pytest.mark.parametrize("bits", [2, 3, 4, 6])
 def test_stq_layers_keep_the_tensor_shapes_and_lower_the_error(bits):
     torch.manual_seed(bits)
     linear = nn.Linear(256, 64, bias=False).requires_grad_(False)
@@ -465,8 +482,8 @@ def test_fractional_widths_need_stq_and_whole_tiles():
     assert OrbitQuantConfig(weight_bits=2.0).to_dict()["weight_bits"] == 2
     with pytest.raises(ValueError, match="need weight_quantizer='stq'"):
         OrbitQuantConfig(weight_bits=1.5, weight_quantizer="lloyd_max")
-    with pytest.raises(ValueError, match="weight_bits must be one of"):
-        OrbitQuantConfig(weight_bits=2.25)
+    with pytest.raises(ValueError, match="weight_bits must be 8 or a multiple of 1/8 bit"):
+        OrbitQuantConfig(weight_bits=2.3)
     # One width with STQ tiles is enough for STQ, whatever the others are.
     assert OrbitQuantConfig(weight_bits=8, module_bits={"p": 3}).weight_quantizer == "stq"
 
@@ -477,7 +494,7 @@ def test_calibrated_fractional_widths_survive_a_saved_artifact(device, tmp_path)
         pytest.skip("needs a CUDA device")
     torch.manual_seed(0)
     model = nn.Sequential(nn.Linear(128, 64), nn.Linear(64, 32), nn.Linear(32, 32)).to(device)
-    plan = {"0": 1.5, "1": 1.75, "2": 2.5}
+    plan = {"0": 1.5, "1": 1.875, "2": 6}
     config = OrbitQuantConfig(
         weight_bits=2,
         activation_bits=8,
@@ -504,13 +521,14 @@ def test_calibrated_fractional_widths_survive_a_saved_artifact(device, tmp_path)
     load_orbitquant_artifact(loaded, tmp_path)
     assert {name: loaded.get_submodule(name).weight_bits for name in plan} == plan
     sizes = {n: loaded.get_submodule(n).packed_weight_indices.numel() for n in plan}
-    assert sizes == {"0": 128 * 64 * 3 // 16, "1": 64 * 32 * 7 // 32, "2": 32 * 32 * 5 // 16}
+    assert sizes == {"0": 128 * 64 * 3 // 16, "1": 64 * 32 * 15 // 64, "2": 32 * 32 * 3 // 4}
     x = torch.randn(40, 128, device=device)
     loaded.to(device)
     assert torch.equal(loaded(x), model(x))
-    assert loaded[0].last_effective_runtime_mode == (
-        "dequant_transient" if native_stq_available(device) else "dequant_bf16"
-    )
+    expected = "dequant_transient" if native_stq_available(device) else "dequant_bf16"
+    if _native_cuda_product_available() and device == "cuda":
+        expected = "native_packed_matmul"
+    assert loaded[0].last_effective_runtime_mode == expected
     dense = loaded[0]._dequantize_weight(device=torch.device("cpu"), dtype=torch.float32)
     weight = _to_quantization_basis(loaded[0].rotation, loaded[0].pre_rotation, source[0].weight)
     assert _relative_error(dense, weight.detach().cpu()) < 0.2
@@ -642,7 +660,7 @@ def test_calibration_that_never_reaches_a_projection_keeps_its_codes(caplog):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA GPU")
-@pytest.mark.parametrize("bits", ALL_BITS)
+@pytest.mark.parametrize("bits", BITS)
 def test_every_cuda_search_finds_the_same_windows(bits):
     from orbitquant.kernels.cuda_stq import cuda_stq_available, encode_stq_with_cuda
 
@@ -659,7 +677,7 @@ def test_every_cuda_search_finds_the_same_windows(bits):
     assert torch.equal(searched.cpu(), reference)
 
 
-@pytest.mark.parametrize("bits", ALL_BITS)
+@pytest.mark.parametrize("bits", BITS)
 def test_zero_rows_stay_zero(bits):
     torch.manual_seed(0)
     linear = nn.Linear(64, 48, bias=False)
@@ -690,16 +708,16 @@ def test_fused_groups_take_the_format_their_layers_hold():
         }
     )
 
-    def quantizer(*names):
-        return PackedGroup.source_quantizer(
+    def widths(*names):
+        return PackedGroup.source_stq_widths(
             [root[name] for name in names], [RowSource(name) for name in names]
         )
 
-    assert quantizer("tiles") == "stq"
+    assert widths("tiles") == {4}
     # These layers hold Lloyd-Max codes although their config asks for STQ.
-    assert quantizer("rows") == quantizer("columns") == "lloyd_max"
+    assert not widths("rows") and not widths("columns")
     with pytest.raises(ValueError, match="16-row tiles"):
-        quantizer("tiles", "rows")
+        widths("tiles", "rows")
 
 
 @pytest.mark.skipif(not _cuda_triton_available(), reason="CUDA with Triton required")
@@ -766,14 +784,14 @@ def _quantized(linear: nn.Linear, **options) -> OrbitQuantLinear:
 
 
 @pytest.mark.skipif(torch.version.cuda is None, reason="CUDA build of PyTorch required")
-@pytest.mark.parametrize("bits", ALL_BITS)
+@pytest.mark.parametrize("bits", BITS)
 @pytest.mark.parametrize("architecture", ["sm_75", "sm_86", "sm_120"])
 def test_the_cuda_search_compiles_without_a_gpu(bits, architecture):
     if architecture == "sm_120" and tuple(map(int, torch.version.cuda.split("."))) < (12, 8):
         pytest.skip("Blackwell needs the compiler of CUDA 12.8 or later")
-    binary, name = cuda_stq._compile(stq_width(bits), architecture)
+    binary, name = cuda_stq._compile(cuda_stq._search_width(bits), architecture)
     assert binary.startswith(b"\x7fELF")
-    assert b"encode_kernel" in name
+    assert (b"encode_kernel" if bits in (1.5, 1.75, 2, 2.5, 3, 4, 5) else b"encode_any") in name
 
 
 @pytest.mark.parametrize(
@@ -990,22 +1008,11 @@ def test_native_cuda_forward_matches_the_dense_reference(bits, inputs, options):
 
 
 @pytest.mark.skipif(not _native_cuda_product_available(), reason="native CUDA library required")
-@pytest.mark.parametrize("width", [24, 28, 40])
-def test_the_cuda_product_rejects_fractional_widths(width):
-    x = torch.zeros(2, 64, dtype=torch.int8, device="cuda")
-    packed = torch.zeros(64 * 64 * width // 128, dtype=torch.uint8, device="cuda")
+def test_the_cuda_operations_reject_a_width_that_is_none():
+    packed = torch.zeros(64 * 64 * 9 // 8, dtype=torch.uint8, device="cuda")
     scales = torch.ones(64, device="cuda")
-    with pytest.raises(RuntimeError, match="2, 3 or 4 bits"):
-        matmul_stq(x, scales[:2], packed, scales, bits=width, scale=1)
-
-
-@pytest.mark.skipif(not _native_cuda_product_available(), reason="native CUDA library required")
-def test_the_cuda_operations_reject_the_width_of_the_library_alone():
-    # orbitquant_stq has all widths; the operations of PyTorch have kernels for six.
-    packed = torch.zeros(64 * 64 * 5 // 8, dtype=torch.uint8, device="cuda")
-    scales = torch.ones(64, device="cuda")
-    with pytest.raises(RuntimeError, match="weight width"):
-        stq_decode(packed, scales, 64, 64, bits=5)
+    with pytest.raises(ValueError, match="STQ widths are 1 to 8 bits"):
+        stq_decode(packed, scales, 64, 64, bits=9)
     x = torch.zeros(2, 64, dtype=torch.int8, device="cuda")
-    with pytest.raises(RuntimeError, match="2, 3 or 4 bits"):
-        matmul_stq(x, scales[:2], packed, scales, bits=5, scale=1)
+    with pytest.raises(ValueError, match="STQ widths are 1 to 8 bits"):
+        matmul_stq(x, scales[:2], packed, scales, bits=9, scale=1)

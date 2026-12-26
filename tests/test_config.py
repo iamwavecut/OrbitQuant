@@ -37,13 +37,29 @@ def test_other_widths_have_no_stq_weights():
     config = OrbitQuantConfig()
     assert config.weight_quantizer == "stq"
     assert replace(config, weight_bits=8).weight_quantizer == "lloyd_max"
-    assert OrbitQuantConfig(weight_bits=6, weight_quantizer="stq").weight_quantizer == "lloyd_max"
+    assert OrbitQuantConfig(weight_bits=8, weight_quantizer="stq").weight_quantizer == "lloyd_max"
+
+
+@pytest.mark.parametrize("widths", [{"weight_bits": 6}, {"module_bits": {"p": 6}}])
+def test_six_bits_are_stq_tiles_from_format_3_on(widths):
+    # OrbitQuant 0.24 and older wrote Lloyd-Max codes of 6 bits next to STQ tiles.
+    config = OrbitQuantConfig(**widths)
+    assert config.weight_quantizer == "stq" and config.stores_stq(6) and not config.stores_stq(8)
+    written = config.to_dict()
+    assert written["artifact_format_version"] == 3
+    assert OrbitQuantConfig.from_dict(written).stores_stq(6)
+    old = OrbitQuantConfig.from_dict(written | {"artifact_format_version": 2})
+    assert old.stores_stq(4) and not old.stores_stq(6)
+    assert old.to_dict()["artifact_format_version"] == 2
+
+
+NEWER = ARTIFACT_FORMAT_VERSION + 1
 
 
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
-        ({"artifact_format_version": ARTIFACT_FORMAT_VERSION + 1}, "format 3"),
+        ({"artifact_format_version": NEWER}, f"format {NEWER}"),
         ({"codebook_tables": "x"}, r"format 2, unknown options \['codebook_tables'\]"),
     ],
 )
@@ -196,7 +212,7 @@ def test_orbit_quant_config_round_trips_packed_matmul_tile_config():
 
 def test_orbit_quant_config_rejects_invalid_bits():
     try:
-        OrbitQuantConfig(weight_bits=1, activation_bits=4)
+        OrbitQuantConfig(weight_bits=2.1, activation_bits=4)
     except ValueError as exc:
         assert "weight_bits" in str(exc)
     else:

@@ -131,7 +131,7 @@ weight layout and feature attributes. Inventory summaries are derived from confi
 outputs. Raw inventory JSON is audit evidence, not package or model artifact
 content.
 
-Universal W2 (also W1.5 and W1.75) uses an automatic mixed-bit safety policy rather than presenting
+Universal W2 (also every width below 2 bits) uses an automatic mixed-bit safety policy rather than presenting
 untested architectures as uniform W2: boundary and out-of-block projections
 use W4, separate interior Q/K projections remain W2, and other interior
 projections use W3. This policy is recorded through per-module bit widths in
@@ -185,7 +185,7 @@ paper fields.
 | --- | --- | --- |
 | `rotation_rounds` | `1` | Default `"auto"` (a second round where the paper block is below 512; on Z-Image-Turbo W4A4 it lowered LPIPS against BF16 from 0.438 to 0.348, better on 27 of 30 prompt/seed pairs); `2`/`"auto"` composes an independent RPBH (seed `rotation_seed + 0x9E3779B9`) in front of the paper rotation. The product is orthogonal, so Equations (4)-(8) hold in the composed basis; the first round is folded into the weights and applied to activations ahead of the paper round (on CUDA, inside the 8-bit absmax activation kernel). |
 | `activation_quantizer` | `"lloyd_max"` | Default `"auto"`: `"absmax_int8"` at 8 bits, `"lloyd_max"` otherwise. `"absmax_int8"` replaces Equation (7)'s 8-bit codebook with per-token absmax INT8 of the rotated input. The artifact then carries no activation codebook. The version 2 generator (tolerance `1e-13`, `6 * 4**8` iterations) does not converge at 8 bits for `d = 7680`, `10240`; version 3 builds those tables, so paper-recipe A8 is available. |
-| `weight_quantizer` | `"lloyd_max"` | Default `"auto"`: `"stq"` up to 4 bits, `"lloyd_max"` above. `"stq"` replaces the nearest-centroid codes of the rotated weight directions with STQ trellis tiles of the same size and refits each BF16 row scale to the coded row. The rotation and the activation path do not change. |
+| `weight_quantizer` | `"lloyd_max"` | Default `"auto"`: `"stq"` below 8 bits, `"lloyd_max"` at 8. `"stq"` replaces the nearest-centroid codes of the rotated weight directions with STQ trellis tiles of the same size and refits each BF16 row scale to the coded row. The rotation and the activation path do not change. |
 | `adaln_scale` | not fixed by the paper | `"mse"` replaces the absmax/7 implementation contract with a per-group squared-error scale search. It minimises the weight error, not the AdaLN output error; on 2026-10-29 it raised the output error on 59 of 60 CogVideoX-2B AdaLN projections. |
 | `output_gain_correction` | `False` | Divides the row norms of Equation (6) by the codebooks' retained energy `E<u,Q(u)>`. Stays off by default: on Z-Image-Turbo (30 prompt/seed pairs, 2026-10-29) it raised LPIPS against BF16 at W2A4 by 0.016 (95% interval +0.004 to +0.029) and lowered it at none of W4A4, W4A8, W3A3. |
 | `outlier_channels` | empty | Keeps listed input channels out of Equations (7)-(8); this uses calibration forwards, so it is not data-agnostic. |
