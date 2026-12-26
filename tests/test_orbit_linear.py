@@ -253,8 +253,8 @@ def test_orbit_linear_records_last_effective_runtime_and_activation_backend():
 
 
 def test_orbit_linear_reuses_cuda_activation_constant_buffers(monkeypatch):
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA is not available")
+    if not dispatch_module.available_backends()["triton_cuda"]:
+        pytest.skip("CUDA/Triton backend is not available")
 
     torch.manual_seed(2)
     source = torch.nn.Linear(16, 7, device="cuda", dtype=torch.float32)
