@@ -225,6 +225,11 @@ plan gives 1.20 times their divergence at 3 bits (1.16 to 1.24) and 1.12 times a
 1.15). `measure_sensitivity` rates a random error, and calibration leaves another one. Judge a plan
 against equal widths on your model before you use it.
 
+A plan can pay after calibration where the parts of a model differ more. The experts of Hy4.1-flash,
+calibrated and planned from 1.5, 1.75, 2, 2.5 and 3 bits, gave 0.62 times the divergence of equal 2
+bits at the same size (0.59 to 0.65, 95 answers of the model). Separate scripts did this: the
+library has no adapter for experts yet.
+
 ## Quality options
 
 The paper recipe is the baseline. A field defaults to another value only where that value
@@ -424,7 +429,8 @@ mixed-bit protection by default: out-of-block and the first/last four indexed
 blocks use W4, separate interior Q/K projections remain W2, and the other
 interior projections use W3. `inspect_linear_module_policy()` reports the
 effective `weight_bits` for every module. 1.5 and 1.75 bits are protected in the same way. Set
-`lowbit_interior_protection=False` to retain the legacy uniform-W2 interior.
+`lowbit_interior_protection=False` to retain the legacy uniform-W2 interior. Widths above 2 bits have
+no protection, so a model at 2.5 bits can be less accurate than the protected one at 2 bits.
 The policies of the paper models keep a W2 interior unless
 `lowbit_interior_protection=True`; their boundary blocks use W4 as well. The
 uniform W2 of the paper is `recipe("w2a4", paper=True, target_policy="auto",
