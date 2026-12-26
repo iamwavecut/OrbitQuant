@@ -3,7 +3,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # Before project(), which would choose Debug for MSVC.
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type")
 endif()
-project(orbitquant_stq VERSION 2.2.0 LANGUAGES CXX)
+project(orbitquant_stq VERSION 2.3.0 LANGUAGES CXX)
 
 option(ORBITQUANT_STQ_CUDA "Build the CUDA library (target orbitquant::stq_cuda)" OFF)
 option(ORBITQUANT_STQ_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
