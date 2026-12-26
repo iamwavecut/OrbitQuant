@@ -80,6 +80,14 @@ def test_github_actions_pypi_publish_workflow_uses_trusted_publishing():
     assert 'scripts/check_release_files.py "${{ inputs.version }}" dist' in text
 
 
+def test_pypi_gets_the_pure_wheel_after_the_platform_wheels():
+    text = Path(".github/workflows/publish-pypi.yml").read_text(encoding="utf-8")
+    platforms, pure = text.split("\n  platform-wheels:\n")[1].split("\n  pure-wheel:\n")
+    assert 'pattern: "distribution-{linux,macos,windows}-*"' in platforms
+    assert "needs: [check, platform-wheels]" in pure
+    assert "pattern: distribution-pure" in pure
+
+
 def test_a_release_continues_only_with_the_files_it_began_with(tmp_path):
     path = Path("scripts/check_release_files.py")
     spec = importlib.util.spec_from_file_location("check_release_files", path)

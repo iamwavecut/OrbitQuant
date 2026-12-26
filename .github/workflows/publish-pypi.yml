@@ -10,17 +10,15 @@ on:
         required: true
 
 jobs:
-  publish:
-    name: Publish distributions
+  check:
+    name: Check distributions
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/p/orbitquant
     permissions:
       actions: read
       contents: read
-      id-token: write
+    outputs:
+      run: ${{ steps.ci.outputs.run }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -72,8 +70,56 @@ jobs:
           test "${#files[@]}" -eq 6
           python3 scripts/check_release_files.py "${{ inputs.version }}" dist
 
+  # PyPI offers every file as soon as it has it. The pure wheel fits every platform and has no
+  # native libraries: pip must not see it before the platform wheels.
+  platform-wheels:
+    name: Publish platform wheels
+    needs: check
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/orbitquant
+    permissions:
+      actions: read
+      id-token: write
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v8
+        with:
+          run-id: ${{ needs.check.outputs.run }}
+          github-token: ${{ github.token }}
+          pattern: "distribution-{linux,macos,windows}-*"
+          merge-multiple: true
+          path: dist
+
       - name: Publish package distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          # PyPI takes the files one by one: a repeated run adds the ones that are missing.
+          # A repeated run adds the files that are missing.
+          skip-existing: true
+
+  pure-wheel:
+    name: Publish pure wheel and source
+    needs: [check, platform-wheels]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/orbitquant
+    permissions:
+      actions: read
+      id-token: write
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v8
+        with:
+          run-id: ${{ needs.check.outputs.run }}
+          github-token: ${{ github.token }}
+          pattern: distribution-pure
+          merge-multiple: true
+          path: dist
+
+      - name: Publish package distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # A repeated run adds the files that are missing.
           skip-existing: true
