@@ -50,8 +50,8 @@ const uint32_t *packed_words(OrbitQuantTensor const &packed, int64_t outputs, in
   return reinterpret_cast<const uint32_t *>(packed.data_ptr());
 }
 
-// Calls `function` with the weight width as a constant. packed_words also accepts 5 bits, which
-// have no kernels here.
+// Calls `function` with the weight width as a constant. packed_words accepts every width of
+// orbitquant_stq; the others have no kernels here.
 template <typename Function>
 void dispatch_bits(int64_t bits, Function &&function) {
   switch (bits) {

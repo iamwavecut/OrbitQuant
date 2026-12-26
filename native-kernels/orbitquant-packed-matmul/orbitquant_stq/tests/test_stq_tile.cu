@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "orbitquant/stq.h"
+#include "stq_rows.h"
 
 using namespace orbitquant::stq;
 
@@ -30,14 +31,21 @@ __global__ void decode_kernel(const std::uint32_t* tiles, uint2* codes) {
       window.codes(tiles + blockIdx.x * std::size_t(format(kBits).tile_words()));
 }
 
-template <int kBits>
-void test_width() {
+__global__ void decode_any_kernel(cuda::AnyWidth width, const std::uint32_t* tiles, uint2* codes) {
+  const cuda::AnyWindow window(threadIdx.x, width);
+  codes[blockIdx.x * 32 + threadIdx.x] =
+      window.codes(tiles + blockIdx.x * std::size_t(width.tile_words));
+}
+
+// Launches the decoder `launch` for random tiles and compares its codes with those of the CPU.
+template <class Launch>
+void test_codes(int bits, const char* name, const Launch& launch) {
   // So many random windows leave out one in 10^13 of the 2^16.
   constexpr int tiles = 16384;
-  std::mt19937 rng(kBits);
-  std::vector<std::uint8_t> packed(packed_bytes(kTile, std::int64_t(tiles) * kTile, kBits));
+  std::mt19937 rng(bits);
+  std::vector<std::uint8_t> packed(packed_bytes(kTile, std::int64_t(tiles) * kTile, bits));
   for (auto& byte : packed) byte = std::uint8_t(rng());
-  constexpr Format f = format(kBits);
+  const Format f = format(bits);
   std::vector<std::uint32_t> words(packed.size() / 4);
   std::memcpy(words.data(), packed.data(), packed.size());
 
@@ -48,34 +56,39 @@ void test_width() {
   require(cudaMalloc(&device_codes, codes.size() * sizeof(uint2)) == cudaSuccess,
           "no memory for the codes");
   cudaMemcpy(device_packed, packed.data(), packed.size(), cudaMemcpyHostToDevice);
-  for (const bool warp : {false, true}) {
-    // No code is -128.
-    cudaMemset(device_codes, 0x80, codes.size() * sizeof(uint2));
-    if (warp) {
-      decode_kernel<kBits, cuda::WarpWindow><<<tiles, 32>>>(device_packed, device_codes);
-    } else {
-      decode_kernel<kBits, cuda::LaneWindow><<<tiles, 32>>>(device_packed, device_codes);
-    }
-    require(cudaGetLastError() == cudaSuccess, "the kernel did not start");
-    require(cudaMemcpy(codes.data(), device_codes, codes.size() * sizeof(uint2),
-                       cudaMemcpyDeviceToHost) == cudaSuccess,
-            "the kernel failed");
-    std::size_t wrong = 0;
-    for (std::size_t k = 0; k < codes.size() * 8; ++k) {
-      const int slot = int(k % 256);
-      const uint2 pair = codes[k / 8];
-      const auto code = static_cast<signed char>((k % 8 < 4 ? pair.x : pair.y) >> 8 * (k % 4));
-      const std::uint32_t window =
-          read_window(&words[k / 256 * f.tile_words()], f, slot / f.values_per_window);
-      wrong += code != std::nearbyint(decode_window(f, window, slot % f.values_per_window) *
-                                      int8_factor(kBits));
-    }
-    std::printf("%g bits, %s: %zu wrong codes of %zu\n", format(kBits).rate() / 16.0,
-                warp ? "WarpWindow" : "LaneWindow", wrong, codes.size() * 8);
-    require(wrong == 0, "the lanes decode other codes");
+  // No code is -128.
+  cudaMemset(device_codes, 0x80, codes.size() * sizeof(uint2));
+  launch(tiles, device_packed, device_codes);
+  require(cudaGetLastError() == cudaSuccess, "the kernel did not start");
+  require(cudaMemcpy(codes.data(), device_codes, codes.size() * sizeof(uint2),
+                     cudaMemcpyDeviceToHost) == cudaSuccess,
+          "the kernel failed");
+  const std::vector<float>& book = codebook(bits);
+  std::size_t wrong = 0;
+  for (std::size_t k = 0; k < codes.size() * 8; ++k) {
+    const int slot = int(k % 256);
+    const uint2 pair = codes[k / 8];
+    const auto code = static_cast<signed char>((k % 8 < 4 ? pair.x : pair.y) >> 8 * (k % 4));
+    const std::uint32_t window =
+        read_window(&words[k / 256 * f.tile_words()], f, slot / f.values_per_window);
+    const float value = book[window * f.values_per_window + slot % f.values_per_window];
+    wrong += code != std::nearbyint(value * int8_factor(bits));
   }
+  std::printf("%g bits, %s: %zu wrong codes of %zu\n", f.rate() / 16.0, name, wrong,
+              codes.size() * 8);
+  require(wrong == 0, "the lanes decode other codes");
   cudaFree(device_packed);
   cudaFree(device_codes);
+}
+
+template <int kBits>
+void test_own_code() {
+  test_codes(kBits, "LaneWindow", [](int tiles, const std::uint32_t* packed, uint2* codes) {
+    decode_kernel<kBits, cuda::LaneWindow><<<tiles, 32>>>(packed, codes);
+  });
+  test_codes(kBits, "WarpWindow", [](int tiles, const std::uint32_t* packed, uint2* codes) {
+    decode_kernel<kBits, cuda::WarpWindow><<<tiles, 32>>>(packed, codes);
+  });
 }
 
 }  // namespace
@@ -86,12 +99,18 @@ int main() {
     std::puts("no CUDA device, skipped");
     return 0;
   }
-  test_width<2>();
-  test_width<3>();
-  test_width<4>();
-  test_width<5>();
-  test_width<24>();
-  test_width<28>();
-  test_width<40>();
+  test_own_code<2>();
+  test_own_code<3>();
+  test_own_code<4>();
+  test_own_code<5>();
+  test_own_code<24>();
+  test_own_code<28>();
+  test_own_code<40>();
+  for (const ExpectedWidth& width : kExpectedWidths) {
+    const int bits = width.bits();
+    test_codes(bits, "AnyWindow", [bits](int tiles, const std::uint32_t* packed, uint2* codes) {
+      decode_any_kernel<<<tiles, 32>>>(cuda::AnyWidth(bits), packed, codes);
+    });
+  }
   std::puts("ok");
 }

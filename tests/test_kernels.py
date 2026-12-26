@@ -610,6 +610,7 @@ def triton_without_compiler(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "triton.language", triton.language)
     (tmp_path / "include").mkdir()
     (tmp_path / "include" / "Python.h").touch()
+    dispatch_module.sysconfig.get_config_vars()  # reads the real paths once, before the patches
     monkeypatch.setattr(dispatch_module.sys, "platform", "linux")
     monkeypatch.setattr(dispatch_module.shutil, "which", lambda name: None)
     monkeypatch.setattr(
