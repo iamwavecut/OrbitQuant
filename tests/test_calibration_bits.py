@@ -190,7 +190,7 @@ def test_a_width_for_an_unknown_projection_is_an_error():
     with pytest.raises(ValueError, match="does not quantize"):
         quantize_model(_Net(), OrbitQuantConfig(target_policy="universal", module_bits={"x": 2}))
     with pytest.raises(ValueError, match="module_bits"):
-        OrbitQuantConfig(module_bits={"first": 5})
+        OrbitQuantConfig(module_bits={"first": 9})
 
 
 def test_a_fractional_width_needs_whole_tiles_before_the_work():

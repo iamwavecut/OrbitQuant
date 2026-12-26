@@ -6,8 +6,8 @@ installation requirements.
 
 ## Runtime Contract
 
-`runtime_mode="auto_fused"` is the default. STQ weights are the default at 2 to 4 bits; projections
-with a dimension that is not divisible by 16, other widths and artifacts without a
+`runtime_mode="auto_fused"` is the default. STQ weights are the default below 8 bits; projections
+with a dimension that is not divisible by 16, 8-bit weights and artifacts without a
 `weight_quantizer` field have Lloyd-Max weights.
 
 | Device | STQ weights | Lloyd-Max weights |
@@ -16,8 +16,7 @@ with a dimension that is not divisible by 16, other widths and artifacts without
 | MPS | Metal decode of the tiles to a transient dense weight, then a dense product | Metal shader on the packed codes |
 | CPU | Native decode of the tiles for a band of outputs, then a dense product in FP32, or in BF16 on processors with BF16 instructions; then the next band. Up to 8 rows: a native product with the tiles | Native product with the packed codes |
 
-Conditions for the INT8 path of STQ weights: 2, 3 or 4 weight bits, an NVIDIA GPU, the CUDA library
-or Triton, BF16, FP16 or FP32 input, and absmax INT8 or up to 6-bit Lloyd-Max activations. The CUDA library rotates a row
+Conditions for the INT8 path of STQ weights: an NVIDIA GPU, the CUDA library or Triton, BF16, FP16 or FP32 input, and absmax INT8 or up to 6-bit Lloyd-Max activations. The CUDA library rotates a row
 of any width whose RPBH block fits into the shared memory of a CUDA block, `4 * block + 1344` bytes:
 blocks of up to 16384 values on GeForce cards since Ampere and 8192 on older ones. Rows that do not
 fit as a whole (`4 * inputs + 1344` bytes) are rotated in parts. Without the library Triton rotates
@@ -29,7 +28,7 @@ library for every row count.
 
 | Missing part | STQ weights | Lloyd-Max weights |
 | --- | --- | --- |
-| Tensor cores for INT8 and BF16 (compute capability below 8.0), more than 8 rows | `matmul_stq`; on Volta (7.0) a transient dense weight for more than 256 rows of FP16 inputs with codebook activations, and below 7.0 for all | Transient dense weight up to `ORBITQUANT_TRANSIENT_DEQUANT_MAX_MB` (512) of BF16 weight, packed kernels above and without Triton |
+| Tensor cores for INT8 and BF16 (compute capability below 8.0), more than 8 rows | `matmul_stq`; on Volta (7.0) a transient dense weight for more than 256 rows (128 at other widths than 2, 3 and 4 bits) of FP16 inputs with codebook activations, and below 7.0 for all | Transient dense weight up to `ORBITQUANT_TRANSIENT_DEQUANT_MAX_MB` (512) of BF16 weight, packed kernels above and without Triton |
 | Triton | `matmul_stq` for every row count; INT4 AdaLN layers keep a dense BF16 weight | Packed BF16 kernels of the CUDA library instead of the INT8 GEMM; INT4 AdaLN layers keep a dense BF16 weight |
 | CUDA library | Triton decode and GEMM for every row count, below 8.0 a transient dense weight | Transient dense weight up to the same limit, the generic Triton GEMM above, an error without Triton |
 | CPU library | Dense weight kept in memory | Dense weight kept in memory |

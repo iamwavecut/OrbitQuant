@@ -228,8 +228,11 @@ def _projection(name, rows, bits, weight_quantizer, dim=1024):
     return OrbitQuantLinear.from_linear(linear, config=config, module_name=name).cuda()
 
 
-@pytest.mark.parametrize("weight_quantizer", ["lloyd_max", "stq"])
-def test_mixed_width_group_is_one_gemm_matching_its_projections(weight_quantizer):
+@pytest.mark.parametrize(
+    ("weight_quantizer", "low", "high"),
+    [("lloyd_max", 2, 3), ("stq", 2, 3), ("lloyd_max", 3, 6), ("stq", 2.25, 6)],
+)
+def test_mixed_width_group_is_one_gemm_matching_its_projections(weight_quantizer, low, high):
     _require_cuda()
     from orbitquant.fused.groups import PackedGroup, RowSource
     from orbitquant.fused.runtime import FusedRuntime
@@ -237,13 +240,13 @@ def test_mixed_width_group_is_one_gemm_matching_its_projections(weight_quantizer
     torch.manual_seed(6)
     root = torch.nn.Module()
     root.q, root.k, root.v = (
-        _projection("q", 256, 2, weight_quantizer),
-        _projection("k", 128, 2, weight_quantizer),
-        _projection("v", 128, 3, weight_quantizer),
+        _projection("q", 256, low, weight_quantizer),
+        _projection("k", 128, low, weight_quantizer),
+        _projection("v", 128, high, weight_quantizer),
     )
     sources = [RowSource("q"), RowSource("k"), RowSource("v")]
     group = PackedGroup.from_sources(root, sources).cuda()
-    assert group.segments == ((384, 2), (128, 3))
+    assert group.segments == ((384, low), (128, high))
     runtime = FusedRuntime(
         rotation_seed=0, block_size="paper", codebook_version=2, activation_eps=1e-10
     )
@@ -260,7 +263,7 @@ def test_mixed_width_group_is_one_gemm_matching_its_projections(weight_quantizer
         activation_bits=4,
         codebook_version=2,
         device="meta",
-        weight_quantizer=PackedGroup.source_quantizer([root.q, root.k, root.v], sources),
+        stq_widths=PackedGroup.source_stq_widths([root.q, root.k, root.v], sources),
     )
     skeleton.load_state_dict(group.state_dict(), assign=True)
     skeleton.cuda()

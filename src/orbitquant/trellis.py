@@ -13,8 +13,8 @@ from functools import cache
 
 import torch
 
+from orbitquant.codebooks.lloyd_max import LLOYD_MAX_BITS
 from orbitquant.codebooks.stq import (
-    STQ_INT8_BITS,
     TILE,
     TILE_VALUES,
     STQCodebook,
@@ -36,13 +36,15 @@ logger = logging.getLogger("orbitquant")
 
 # Weights on each side of the closing point that the first pass looks at.
 _CLOSING_VALUES = 64
+# The widths with a search in Triton and in Metal.
+_SHADER_SEARCH_BITS = (2, 3, 4)
 _TILES_PER_CHUNK = {"cpu": 16, "mps": 64, "cuda": 64}
 
 
 def uses_stq(config, weight_bits: int | float, out_features: int, in_features: int) -> bool:
     """Whether a projection stores STQ tiles; every other one keeps Lloyd-Max indices."""
-    stq = config.weight_quantizer == "stq" and supports_stq(weight_bits, out_features, in_features)
-    if not stq and weight_bits != int(weight_bits):
+    stq = config.stores_stq(weight_bits) and supports_stq(weight_bits, out_features, in_features)
+    if not stq and weight_bits not in LLOYD_MAX_BITS:
         raise ValueError(
             f"{weight_bits}-bit weights are STQ tiles, which need dimensions divisible by {TILE}, "
             f"got {out_features}x{in_features}"
@@ -84,13 +86,13 @@ def _viterbi(targets, table, energy, codebook, steps, closing=None):
 def search_stq_windows(slots: torch.Tensor, codebook: STQCodebook) -> torch.Tensor:
     """``[tiles, 256]`` unit-variance weights in stream order -> ``[tiles, windows]``."""
     device = slots.device
-    whole = codebook.bits in STQ_INT8_BITS
-    if whole and device.type == "cuda" and _triton_search_available():
+    shader = codebook.bits in _SHADER_SEARCH_BITS
+    if shader and device.type == "cuda" and _triton_search_available():
         from orbitquant.kernels.triton_stq import search_stq_windows_with_triton
 
         with current_gpu(device):
             return search_stq_windows_with_triton(slots, codebook, _CLOSING_VALUES)
-    if whole and device.type == "mps" and mps_metal_available():
+    if shader and device.type == "mps" and mps_metal_available():
         from orbitquant.kernels.mps_stq import search_stq_windows_with_mps
 
         return search_stq_windows_with_mps(slots, codebook, _CLOSING_VALUES)
@@ -121,14 +123,14 @@ def _triton_search_available() -> bool:
 
 def stq_encoder(device: torch.device, bits: int | float = 4) -> str:
     """The implementation that :func:`encode_stq` uses on ``device``. All find the same tiles."""
-    whole = bits in STQ_INT8_BITS
+    shader = bits in _SHADER_SEARCH_BITS
     if device.type == "cuda" and cuda_stq_available(device):
         return "nvrtc_cuda"
-    if whole and device.type == "cuda" and _triton_search_available():
+    if shader and device.type == "cuda" and _triton_search_available():
         return "triton_rocm" if getattr(torch.version, "hip", None) else "triton_cuda"
-    if whole and device.type == "mps" and mps_metal_available():
+    if shader and device.type == "mps" and mps_metal_available():
         return "metal"
-    if (device.type == "cpu" or not whole) and native_stq_available():
+    if (device.type == "cpu" or not shader) and native_stq_available():
         return "native_cpu"
     return "torch_reference"
 

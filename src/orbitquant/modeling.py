@@ -8,6 +8,7 @@ from typing import Any
 import torch
 
 from orbitquant.adaln import RTNInt4Linear
+from orbitquant.codebooks.lloyd_max import LLOYD_MAX_BITS
 from orbitquant.codebooks.stq import TILE, supports_stq
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.kernels import available_backends
@@ -89,13 +90,13 @@ def classify_linear_modules_for_quantization(
         decisions[name] = dataclasses.replace(decisions[name], weight_bits=bits)
     for name, decision in decisions.items():
         bits = decision.weight_bits or config.weight_bits
-        if decision.action != "orbitquant" or bits == int(bits):
+        if decision.action != "orbitquant" or bits in LLOYD_MAX_BITS:
             continue
         spec = linear_module_spec(model.get_submodule(name))
         if not supports_stq(bits, spec.out_features, spec.in_features):
             raise ValueError(
                 f"{name} has {spec.in_features} inputs and {spec.out_features} outputs, weights of "
-                f"{bits} bits need multiples of {TILE}: give it 2, 3 or 4 bits in module_bits"
+                f"{bits} bits need multiples of {TILE}: give it 2, 3, 4, 6 or 8 bits in module_bits"
             )
     return decisions
 

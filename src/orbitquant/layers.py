@@ -16,7 +16,6 @@ from orbitquant.codebooks import get_codebook
 from orbitquant.codebooks.int8_surrogate import fit_int8_centroid_surrogate
 from orbitquant.codebooks.lloyd_max import codebook_retained_energy
 from orbitquant.codebooks.stq import (
-    STQ_INT8_BITS,
     TILE,
     decode_stq,
     get_stq_codebook,
@@ -574,7 +573,8 @@ class OrbitQuantLinear(nn.Module):
             error_msgs = args[-1]
             error_msgs.append(
                 f"{prefix[:-1]} has {self.weight_quantizer} weights, the state dict {stored} "
-                f"weights: build the model with OrbitQuantConfig(weight_quantizer={stored!r})"
+                "weights: build the model with the OrbitQuantConfig that the state dict was saved "
+                f"with, or with weight_quantizer={stored!r} if it is not known"
             )
         super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)
         self._bias_cache = None
@@ -1633,8 +1633,6 @@ class OrbitQuantLinear(nn.Module):
         """What keeps this input from the INT8 product of STQ weights, or None."""
         if not x.is_cuda or _torch_uses_hip():
             return "it needs an NVIDIA GPU"
-        if self.weight_bits not in STQ_INT8_BITS:
-            return f"it does not take {self.weight_bits}-bit weights"
         if x.dtype not in _STQ_DECODE_DTYPES:
             return f"it does not take {x.dtype} inputs"
         # The INT8 surrogate exists for up to 6-bit activation codebooks.
@@ -1681,7 +1679,8 @@ class OrbitQuantLinear(nn.Module):
         rows = _rows(x)
         nvidia = x.is_cuda and not _torch_uses_hip()
         absmax = self.activation_quantizer == "absmax_int8"
-        if nvidia and dense_stq_product_is_faster(rows, x.dtype, absmax, x.device):
+        bits = self.weight_bits
+        if nvidia and dense_stq_product_is_faster(rows, x.dtype, absmax, x.device, bits):
             return "dequant_transient"
         # The Triton GEMM is ahead for many rows, and it alone reads the persistent INT8 weight.
         prefer_triton = mode != native and (rows > STQ_NATIVE_ROWS or self.w4a4_int8_weight_cache)

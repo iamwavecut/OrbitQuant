@@ -9,7 +9,6 @@ import torch
 from orbitquant.codebooks.stq import (
     HASH,
     INT8_FACTOR,
-    STQ_INT8_BITS,
     STQCodebook,
     get_stq_codebook,
 )
@@ -38,7 +37,9 @@ def _decode_stq_kernel(
     in_features,
     columns,
     factor,
-    BITS: tl.constexpr,
+    RATE: tl.constexpr,
+    VALUES: tl.constexpr,
+    TURN: tl.constexpr,
     MULTIPLIER: tl.constexpr,
     MASK: tl.constexpr,
     ROTATED_MASK: tl.constexpr,
@@ -51,9 +52,9 @@ def _decode_stq_kernel(
     i = inputs & 15
     slot = 32 * (r & 7) + 8 * ((i & 7) >> 1) + 4 * (r >> 3) + 2 * (i >> 3) + (i & 1)
     # Stream position of the 16-bit window the slot reads, wrapping around the tile.
-    WORDS: tl.constexpr = 8 * BITS
-    VALUES: tl.constexpr = 2 if BITS == 2 else 1
-    start = (slot // VALUES + 1) * BITS * VALUES - 16
+    # RATE is the bits of 16 weights.
+    WORDS: tl.constexpr = RATE // 2
+    start = (slot // VALUES + 1) * RATE * VALUES // 16 - 16
     start = tl.where(start < 0, start + 32 * WORDS, start)
     first = start >> 5
     second = tl.where(first + 1 == WORDS, 0, first + 1)
@@ -63,9 +64,9 @@ def _decode_stq_kernel(
     low = tl.load(words_ptr + base + second, mask=mask, other=0).to(tl.uint32)
     pair = (high << offset) | ((low >> 1) >> (31 - offset))
     window = pair >> 16
-    if BITS == 2:
+    if VALUES == 2:
         product = window * MULTIPLIER
-        rotated = (product << 3) | (product >> 29)
+        rotated = (product << TURN) | (product >> (32 - TURN))
         product = tl.where((i & 1) == 0, product & MASK, rotated & ROTATED_MASK)
     else:
         product = ((window & 0x7FFF) * MULTIPLIER) & MASK
@@ -78,29 +79,29 @@ def _decode_stq_kernel(
 def decode_stq_to_int8_with_triton(
     packed: torch.Tensor,
     *,
-    bits: int,
+    bits: int | float,
     out_features: int,
     in_features: int,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Packed STQ tiles -> INT8 codes ``[out, in]`` (``STQCodebook.int8_scale`` apart from
     unit-variance weights)."""
-    if bits not in STQ_INT8_BITS:
-        raise ValueError(f"INT8 products take STQ weights of {STQ_INT8_BITS} bits, got {bits}")
     if out is None:
         out = torch.empty((out_features, in_features), device=packed.device, dtype=torch.int8)
     flat = packed.reshape(-1)
     if flat.storage_offset() % 4:
         flat = flat.clone()
     block = 256
-    multiplier, masks, _ = HASH[bits]
+    multiplier, masks, turn = HASH[bits]
     _decode_stq_kernel[(out_features, triton.cdiv(in_features, block))](
         flat.view(torch.int32),
         out,
         in_features,
         in_features // 16,
         INT8_FACTOR[bits],
-        BITS=int(bits),
+        RATE=int(16 * bits),
+        VALUES=len(masks),
+        TURN=turn,
         MULTIPLIER=multiplier,
         MASK=masks[0],
         ROTATED_MASK=masks[-1],

@@ -19,11 +19,12 @@ namespace {
 constexpr int kThreads = 256;
 
 // Each thread writes four consecutive inputs of one output.
-template <int kBits, typename T>
-__global__ void orbitquant_stq_decode_kernel(
-    T *__restrict__ out, const uint32_t *__restrict__ packed, const float *__restrict__ row_scales,
-    float unit_scale, int64_t outputs, int64_t columns) {
-  constexpr stq::Format f = stq::format(kBits);
+template <typename T>
+__device__ __forceinline__ void decode_group(const stq::Format f, const stq::Codebook codebook,
+                                             T *__restrict__ out,
+                                             const uint32_t *__restrict__ packed,
+                                             const float *__restrict__ row_scales,
+                                             float unit_scale, int64_t outputs, int64_t columns) {
   constexpr int kGroups = stq::kTile / 4;
   const int64_t at = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t output = at / (columns * kGroups), group = at % (columns * kGroups);
@@ -34,9 +35,26 @@ __global__ void orbitquant_stq_decode_kernel(
   for (int i = 0; i < 4; ++i) {
     const int slot = stq::weight_slot(int(output % stq::kTile), int(group % kGroups) * 4 + i);
     const uint32_t window = stq::read_window(tile, f, slot / f.values_per_window);
-    const float value = stq::decode_window(f, window, slot % f.values_per_window);
+    const float value = stq::decode_window(codebook, window, slot % f.values_per_window);
     out[at * 4 + i] = static_cast<T>(value * unit_scale * row_scales[output]);
   }
+}
+
+template <int kBits, typename T>
+__global__ void orbitquant_stq_decode_kernel(
+    T *__restrict__ out, const uint32_t *__restrict__ packed, const float *__restrict__ row_scales,
+    float unit_scale, int64_t outputs, int64_t columns) {
+  constexpr stq::Format f = stq::format(kBits);
+  constexpr stq::Codebook c = stq::codebook_constants(kBits);
+  decode_group(f, c, out, packed, row_scales, unit_scale, outputs, columns);
+}
+
+// The widths without a kernel of their own.
+template <typename T>
+__global__ void orbitquant_stq_decode_any_kernel(
+    stq::Format f, stq::Codebook c, T *__restrict__ out, const uint32_t *__restrict__ packed,
+    const float *__restrict__ row_scales, float unit_scale, int64_t outputs, int64_t columns) {
+  decode_group(f, c, out, packed, row_scales, unit_scale, outputs, columns);
 }
 
 const uint32_t *packed_words(OrbitQuantTensor const &packed, int64_t outputs, int64_t inputs,
@@ -48,21 +66,6 @@ const uint32_t *packed_words(OrbitQuantTensor const &packed, int64_t outputs, in
   STD_TORCH_CHECK(reinterpret_cast<uintptr_t>(packed.data_ptr()) % 4 == 0,
                   "packed must be 4-byte aligned");
   return reinterpret_cast<const uint32_t *>(packed.data_ptr());
-}
-
-// Calls `function` with the weight width as a constant. packed_words accepts every width of
-// orbitquant_stq; the others have no kernels here.
-template <typename Function>
-void dispatch_bits(int64_t bits, Function &&function) {
-  switch (bits) {
-    case 2: return function(std::integral_constant<int, 2>{});
-    case 3: return function(std::integral_constant<int, 3>{});
-    case 4: return function(std::integral_constant<int, 4>{});
-    case 24: return function(std::integral_constant<int, 24>{});
-    case 28: return function(std::integral_constant<int, 28>{});
-    case 40: return function(std::integral_constant<int, 40>{});
-    default: STD_TORCH_CHECK(false, "no STQ kernels for this weight width");
-  }
 }
 
 std::optional<stq::ValueType> value_type(OrbitQuantTensor const &tensor) {
@@ -102,14 +105,28 @@ stq::cuda::RotationTables rotation_tables(OrbitQuantTensor const &x,
           block};
 }
 
-template <int kBits, typename T>
+template <typename T>
 void launch_decode(OrbitQuantTensor &out, const uint32_t *packed,
-                   OrbitQuantTensor const &row_scales) {
+                   OrbitQuantTensor const &row_scales, int bits) {
   const auto blocks = unsigned((out.numel() / 4 + kThreads - 1) / kThreads);
   const auto stream = orbitquant::cuda::current_stream();
-  orbitquant_stq_decode_kernel<kBits, T><<<blocks, kThreads, 0, stream>>>(
-      out.mutable_data_ptr<T>(), packed, row_scales.mutable_data_ptr<float>(),
-      float(stq::unit_scale(kBits)), out.size(0), out.size(1) / stq::kTile);
+  const auto launch = [&](auto *kernel, auto... leading) {
+    kernel<<<blocks, kThreads, 0, stream>>>(
+        leading..., out.mutable_data_ptr<T>(), packed, row_scales.mutable_data_ptr<float>(),
+        float(stq::unit_scale(bits)), out.size(0), out.size(1) / stq::kTile);
+  };
+  const stq::Format f = stq::format(bits);
+  switch (f.bits) {
+    case 2: return launch(orbitquant_stq_decode_kernel<2, T>);
+    case 3: return launch(orbitquant_stq_decode_kernel<3, T>);
+    case 4: return launch(orbitquant_stq_decode_kernel<4, T>);
+    case 5: return launch(orbitquant_stq_decode_kernel<5, T>);
+    case 24: return launch(orbitquant_stq_decode_kernel<24, T>);
+    case 28: return launch(orbitquant_stq_decode_kernel<28, T>);
+    case 40: return launch(orbitquant_stq_decode_kernel<40, T>);
+    default:
+      return launch(orbitquant_stq_decode_any_kernel<T>, f, stq::codebook_constants(bits));
+  }
 }
 
 }  // namespace
@@ -121,7 +138,6 @@ void matmul_stq(OrbitQuantTensor &out, OrbitQuantTensor const &x, OrbitQuantTens
   STD_TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.scalar_type() == ScalarType::Char &&
                       x.dim() == 2 && is_aligned(x, 4),
                   "x must be a contiguous, 4-byte aligned CUDA INT8 matrix");
-  STD_TORCH_CHECK(bits >= 2 && bits <= 4, "products take weights of 2, 3 or 4 bits");
   const int64_t rows = x.size(0);
   const auto on_device = [&](OrbitQuantTensor const &tensor) {
     return tensor.device() == x.device() && tensor.is_contiguous();
@@ -220,19 +236,19 @@ void stq_decode(OrbitQuantTensor &out, OrbitQuantTensor const &packed,
   STD_TORCH_CHECK(packed.device() == out.device(), "packed must be on the device of out");
   const uint32_t *words = packed_words(packed, out.size(0), out.size(1), int(bits));
   const orbitquant::cuda::DeviceGuard guard(out);
-  dispatch_bits(bits, [&](auto width) {
-    constexpr int kBits = decltype(width)::value;
-    switch (out.scalar_type()) {
-      case ScalarType::Float:
-        return launch_decode<kBits, float>(out, words, row_scales);
-      case ScalarType::Half:
-        return launch_decode<kBits, c10::Half>(out, words, row_scales);
-      case ScalarType::BFloat16:
-        return launch_decode<kBits, c10::BFloat16>(out, words, row_scales);
-      default:
-        STD_TORCH_CHECK(false, "out must be float32, float16 or bfloat16");
-    }
-  });
+  switch (out.scalar_type()) {
+    case ScalarType::Float:
+      launch_decode<float>(out, words, row_scales, int(bits));
+      break;
+    case ScalarType::Half:
+      launch_decode<c10::Half>(out, words, row_scales, int(bits));
+      break;
+    case ScalarType::BFloat16:
+      launch_decode<c10::BFloat16>(out, words, row_scales, int(bits));
+      break;
+    default:
+      STD_TORCH_CHECK(false, "out must be float32, float16 or bfloat16");
+  }
   STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

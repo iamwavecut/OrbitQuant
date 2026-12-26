@@ -160,7 +160,7 @@ def _empty_group(block, spec, group_kind: str, config, device, activation_bits=N
             codebook_version=config.codebook_version,
             bias=bias,
             device=device,
-            weight_quantizer=PackedGroup.source_quantizer(layers, spec.sources),
+            stq_widths=PackedGroup.source_stq_widths(layers, spec.sources),
         )
     rows = 0
     for source, layer in zip(spec.sources, layers, strict=True):

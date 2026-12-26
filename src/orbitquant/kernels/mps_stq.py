@@ -126,21 +126,22 @@ _TILES_PER_CHUNK = 256
 _DECODE_TYPES = {torch.float32: "float", torch.float16: "half", torch.bfloat16: "bfloat"}
 
 
-def _source() -> str:
-    lines = [_SOURCE]
-    for bits, (multiplier, masks, turn) in HASH.items():
-        rate = int(16 * bits)
-        lines.append(f"#define HASH_{rate} {multiplier}u, {masks[0]}u, {masks[-1]}u, {turn}u")
-        lines += [
-            f"ORBITQUANT_STQ_DECODE(orbitquant_stq_decode_{name}_{rate}, {rate}, {name})"
-            for name in _DECODE_TYPES.values()
-        ]
-    return "\n".join(lines) + "\n"
+@cache
+def _shader():
+    return torch.mps.compile_shader(_SOURCE)
 
 
 @cache
-def _shader():
-    return torch.mps.compile_shader(_source())
+def _decoder(bits: int | float, name: str):
+    """The decoder of one width. All of them in one library would take seconds to compile."""
+    multiplier, masks, turn = HASH[bits]
+    rate = int(16 * bits)
+    lines = [
+        _SOURCE,
+        f"#define HASH_{rate} {multiplier}u, {masks[0]}u, {masks[-1]}u, {turn}u",
+        f"ORBITQUANT_STQ_DECODE(orbitquant_stq_decode, {rate}, {name})",
+    ]
+    return torch.mps.compile_shader("\n".join(lines) + "\n").orbitquant_stq_decode
 
 
 @cache
@@ -205,7 +206,7 @@ def decode_stq_with_mps(
 ) -> torch.Tensor:
     """Packed tiles -> ``[out, in]`` weights, each row times its scale."""
     output = torch.empty((out_features, in_features), device="mps", dtype=dtype)
-    getattr(_shader(), f"orbitquant_stq_decode_{_DECODE_TYPES[dtype]}_{int(16 * bits)}")(
+    _decoder(bits, _DECODE_TYPES[dtype])(
         packed.reshape(-1).contiguous(),
         row_scales.to(device="mps", dtype=torch.float32).contiguous(),
         output,
