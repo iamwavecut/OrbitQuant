@@ -326,6 +326,17 @@ def test_model_card_names_the_formats_and_a_release_that_reads_them(
     assert codebook in section if codebook else "odebook" not in section
 
 
+@pytest.mark.parametrize("widths", [{"weight_bits": 6}, {"module_bits": {"p": 2.25}}])
+def test_model_card_asks_for_a_release_that_has_the_width(widths):
+    manifest = replace(
+        _manifest_for_model("black-forest-labs/FLUX.1-schnell"),
+        weight_quantizer="stq",
+        orbitquant_version="0.99.0",
+        **widths,
+    )
+    assert 'pip install "orbitquant[hf]>=0.99.0"' in render_model_card(manifest)
+
+
 def test_model_card_links_to_headings_that_exist():
     card = render_model_card(_manifest_for_model("black-forest-labs/FLUX.1-schnell"))
     anchors = re.findall(r"blob/main/(docs/[\w./-]+)#([\w-]+)", card)

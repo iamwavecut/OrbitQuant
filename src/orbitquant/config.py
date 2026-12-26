@@ -318,9 +318,12 @@ class OrbitQuantConfig(QuantizationConfigMixin):
             del values["module_bits"]  # OrbitQuant 0.22 and older reject the key
         values["artifact_format_version"] = 1
         if self.weight_quantizer == "stq":
-            six = 6 in {self.weight_bits, *self.module_bits.values()}
-            values["artifact_format_version"] = 3 if six and self.stores_stq(6) else 2
+            tiles = self._may_have_6_bits() and self.stores_stq(6)
+            values["artifact_format_version"] = 3 if tiles else 2
         return values
+
+    def _may_have_6_bits(self) -> bool:
+        return 6 in {self.weight_bits, self.lowbit_protected_bits, *self.module_bits.values()}
 
     def stores_stq(self, bits: int | float) -> bool:
         """Whether weights of this width are STQ tiles where the projection allows them."""
@@ -343,7 +346,10 @@ class OrbitQuantConfig(QuantizationConfigMixin):
         values = dict(data)
         values.pop("_class_name", None)
         values.pop("_diffusers_version", None)
-        version = int(values.setdefault("artifact_format_version", 1))
+        # Every artifact with STQ weights states its version. A dict that names a weight quantizer
+        # without one comes from a user.
+        latest = ARTIFACT_FORMAT_VERSION if "weight_quantizer" in values else 1
+        version = int(values.setdefault("artifact_format_version", latest))
         unknown = sorted(values.keys() - {option.name for option in fields(cls)})
         if version > ARTIFACT_FORMAT_VERSION or unknown:
             detail = f"format {version}" + (f", unknown options {unknown}" if unknown else "")
@@ -365,4 +371,9 @@ class OrbitQuantConfig(QuantizationConfigMixin):
         values.setdefault("rotation_rounds", 1)
         values.setdefault("activation_quantizer", "lloyd_max")
         values.setdefault("weight_quantizer", "lloyd_max")
-        return cls(**values)
+        config = cls(**values)
+        if not config._may_have_6_bits():
+            # The versions differ only in 6-bit weights. A later change of this configuration to
+            # 6 bits is for a new model.
+            config.artifact_format_version = ARTIFACT_FORMAT_VERSION
+        return config

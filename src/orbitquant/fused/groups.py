@@ -173,6 +173,13 @@ class PackedGroup(nn.Module):
             )
         self.register_buffer("scale_factor", factor, persistent=False)
 
+    def __setstate__(self, state) -> None:
+        super().__setstate__(state)
+        if "stq_widths" not in state:  # pickled by OrbitQuant 0.24 or older
+            stq = state.get("weight_quantizer") == "stq"
+            widths = {bits for _, bits in self.segments if stq and bits in (2, 3, 4)}
+            self.stq_widths = frozenset(widths)
+
     def stores_stq(self, bits: int | float) -> bool:
         """Whether the segments of this weight width hold STQ tiles."""
         return bits in self.stq_widths

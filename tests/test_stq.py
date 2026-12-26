@@ -1,6 +1,7 @@
 import contextlib
 import copy
 import hashlib
+import json
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -534,6 +535,44 @@ def test_calibrated_fractional_widths_survive_a_saved_artifact(device, tmp_path)
     assert _relative_error(dense, weight.detach().cpu()) < 0.2
 
 
+@pytest.mark.parametrize(("version", "quantizer"), [(2, "lloyd_max"), (3, "stq")])
+@pytest.mark.parametrize("widths", [{"module_bits": {"1": 6}}, {"lowbit_protected_bits": 6}])
+def test_six_bit_weights_keep_the_format_of_their_artifact(version, quantizer, widths, tmp_path):
+    torch.manual_seed(0)
+    source = nn.Sequential(nn.Linear(64, 64), nn.Linear(64, 32))
+    protected = "lowbit_protected_bits" in widths
+    options = OrbitQuantConfig(
+        weight_bits=4,
+        activation_bits=8,
+        target_policy="universal",
+        lowbit_boundary_protection=1 if protected else 0,
+        **widths,
+    ).to_dict()
+    assert options["artifact_format_version"] == 3
+    # Version 2 gives the artifact that OrbitQuant 0.24 wrote with these options.
+    config = OrbitQuantConfig.from_dict(options | {"artifact_format_version": version})
+    model = copy.deepcopy(source)
+    summary = quantize_model(model, config)
+    assert (model[1].weight_bits, model[1].weight_quantizer) == (6, quantizer)
+    save_orbitquant_artifact(
+        model,
+        tmp_path,
+        config=config,
+        source_model_id="example/model",
+        source_revision="abc123",
+        source_license="apache-2.0",
+        summary=summary,
+    )
+    saved = json.loads((tmp_path / "quantization_config.json").read_text(encoding="utf-8"))
+    assert saved["artifact_format_version"] == version
+    loaded = copy.deepcopy(source)
+    load_orbitquant_artifact(loaded, tmp_path)
+    assert loaded[1].weight_quantizer == quantizer
+    x = torch.randn(4, 64)
+    assert torch.equal(loaded(x), model(x))
+    assert _relative_error(loaded(x), source(x)) < 0.05
+
+
 @pytest.mark.parametrize("bits", [2, 4])
 def test_calibration_lowers_the_output_error_and_loads(bits):
     torch.manual_seed(1)
@@ -718,6 +757,26 @@ def test_fused_groups_take_the_format_their_layers_hold():
     assert not widths("rows") and not widths("columns")
     with pytest.raises(ValueError, match="16-row tiles"):
         widths("tiles", "rows")
+    root["rows"] = _packed_layer(64, 40, 6, weight_quantizer="lloyd_max")
+    assert widths("tiles", "rows") == {4}
+    # A row of 80 weights of 1.125 bits has 11.25 bytes.
+    root["narrow"] = _packed_layer(80, 32, 1.125)
+    with pytest.raises(ValueError, match="no whole number of bytes"):
+        PackedGroup.source_segments([root["narrow"]], [RowSource("narrow")])
+
+
+def test_a_fused_group_pickled_by_an_older_release_keeps_its_formats():
+    from orbitquant.fused.groups import PackedGroup, RowSource
+
+    root = nn.ModuleDict({"p": _packed_layer(64, 32)})
+    group = PackedGroup.from_sources(root, [RowSource("p")], activation_bits=8)
+    state = group.__dict__.copy()
+    del state["stq_widths"]
+    old = PackedGroup.__new__(PackedGroup)
+    old.__setstate__(state | {"weight_quantizer": "stq"})
+    assert old.stores_stq(4) and not old.stores_stq(6)
+    old.__setstate__(state | {"weight_quantizer": "lloyd_max"})
+    assert not old.stores_stq(4)
 
 
 @pytest.mark.skipif(not _cuda_triton_available(), reason="CUDA with Triton required")

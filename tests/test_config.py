@@ -40,7 +40,14 @@ def test_other_widths_have_no_stq_weights():
     assert OrbitQuantConfig(weight_bits=8, weight_quantizer="stq").weight_quantizer == "lloyd_max"
 
 
-@pytest.mark.parametrize("widths", [{"weight_bits": 6}, {"module_bits": {"p": 6}}])
+@pytest.mark.parametrize(
+    "widths",
+    [
+        {"weight_bits": 6},
+        {"module_bits": {"p": 6}},
+        {"weight_bits": 2, "lowbit_protected_bits": 6},
+    ],
+)
 def test_six_bits_are_stq_tiles_from_format_3_on(widths):
     # OrbitQuant 0.24 and older wrote Lloyd-Max codes of 6 bits next to STQ tiles.
     config = OrbitQuantConfig(**widths)
@@ -51,6 +58,14 @@ def test_six_bits_are_stq_tiles_from_format_3_on(widths):
     old = OrbitQuantConfig.from_dict(written | {"artifact_format_version": 2})
     assert old.stores_stq(4) and not old.stores_stq(6)
     assert old.to_dict()["artifact_format_version"] == 2
+    assert not replace(old, activation_bits=8).stores_stq(6)
+
+
+def test_a_configuration_without_an_old_artifact_takes_six_bits_as_stq():
+    assert OrbitQuantConfig.from_dict({"weight_bits": 6, "weight_quantizer": "stq"}).stores_stq(6)
+    # The options of a model of 4 bits, used again for a new model.
+    loaded = OrbitQuantConfig.from_dict(OrbitQuantConfig(weight_bits=4).to_dict())
+    assert replace(loaded, module_bits={"p": 6}).stores_stq(6)
 
 
 NEWER = ARTIFACT_FORMAT_VERSION + 1

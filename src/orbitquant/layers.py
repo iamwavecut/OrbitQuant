@@ -573,7 +573,8 @@ class OrbitQuantLinear(nn.Module):
             error_msgs = args[-1]
             error_msgs.append(
                 f"{prefix[:-1]} has {self.weight_quantizer} weights, the state dict {stored} "
-                f"weights: build the model with OrbitQuantConfig(weight_quantizer={stored!r})"
+                "weights: build the model with the OrbitQuantConfig that the state dict was saved "
+                f"with, or with weight_quantizer={stored!r} if it is not known"
             )
         super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)
         self._bias_cache = None
