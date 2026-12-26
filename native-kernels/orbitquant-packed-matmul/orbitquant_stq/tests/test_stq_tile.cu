@@ -49,11 +49,14 @@ void test_width() {
           "no memory for the codes");
   cudaMemcpy(device_packed, packed.data(), packed.size(), cudaMemcpyHostToDevice);
   for (const bool warp : {false, true}) {
+    // No code is -128.
+    cudaMemset(device_codes, 0x80, codes.size() * sizeof(uint2));
     if (warp) {
       decode_kernel<kBits, cuda::WarpWindow><<<tiles, 32>>>(device_packed, device_codes);
     } else {
       decode_kernel<kBits, cuda::LaneWindow><<<tiles, 32>>>(device_packed, device_codes);
     }
+    require(cudaGetLastError() == cudaSuccess, "the kernel did not start");
     require(cudaMemcpy(codes.data(), device_codes, codes.size() * sizeof(uint2),
                        cudaMemcpyDeviceToHost) == cudaSuccess,
             "the kernel failed");
