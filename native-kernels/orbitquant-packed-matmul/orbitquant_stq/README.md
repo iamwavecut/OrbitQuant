@@ -40,7 +40,7 @@ FetchContent_Declare(orbitquant_stq
 FetchContent_MakeAvailable(orbitquant_stq)
 ```
 
-Or install it and use `find_package(orbitquant_stq 1.2 REQUIRED)`:
+Or install it and use `find_package(orbitquant_stq 2.0 REQUIRED)`:
 
 ```bash
 cmake -S . -B build -DORBITQUANT_STQ_CUDA=ON
