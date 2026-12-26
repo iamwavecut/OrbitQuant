@@ -552,7 +552,7 @@ def test_six_bit_weights_keep_the_format_of_their_artifact(version, quantizer, w
     # Version 2 gives the artifact that OrbitQuant 0.24 wrote with these options.
     config = OrbitQuantConfig.from_dict(options | {"artifact_format_version": version})
     model = copy.deepcopy(source)
-    summary = quantize_model(model, config)
+    summary = quantize_model(model, config, quantization_device=None)
     assert (model[1].weight_bits, model[1].weight_quantizer) == (6, quantizer)
     save_orbitquant_artifact(
         model,
@@ -1073,10 +1073,11 @@ def test_native_cuda_forward_matches_the_dense_reference(bits, inputs, options):
 
 @pytest.mark.skipif(not _native_cuda_product_available(), reason="native CUDA library required")
 def test_the_cuda_operations_reject_a_width_that_is_none():
+    rejected = (ValueError, RuntimeError)  # PyTorch 2.16 gives every native error as RuntimeError.
     packed = torch.zeros(64 * 64 * 9 // 8, dtype=torch.uint8, device="cuda")
     scales = torch.ones(64, device="cuda")
-    with pytest.raises(ValueError, match="STQ widths are 1 to 8 bits"):
+    with pytest.raises(rejected, match="STQ widths are 1 to 8 bits"):
         stq_decode(packed, scales, 64, 64, bits=9)
     x = torch.zeros(2, 64, dtype=torch.int8, device="cuda")
-    with pytest.raises(ValueError, match="STQ widths are 1 to 8 bits"):
+    with pytest.raises(rejected, match="STQ widths are 1 to 8 bits"):
         matmul_stq(x, scales[:2], packed, scales, bits=9, scale=1)
