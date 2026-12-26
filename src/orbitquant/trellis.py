@@ -114,7 +114,7 @@ def search_stq_windows(slots: torch.Tensor, codebook: STQCodebook) -> torch.Tens
 def _triton_search_available() -> bool:
     try:
         from orbitquant.kernels import triton_stq  # noqa: F401
-    except ImportError:
+    except (ImportError, RuntimeError):
         return False
     return True
 

@@ -9,6 +9,7 @@ from orbitquant.artifacts import (
     validate_orbitquant_artifact,
 )
 from orbitquant.config import OrbitQuantConfig
+from orbitquant.kernels import available_backends
 from orbitquant.kernels.native_packed_matmul import has_low_precision_tensor_cores
 from orbitquant.layers import OrbitQuantLinear
 from orbitquant.modeling import quantize_linear_modules
@@ -164,13 +165,7 @@ def test_absmax_artifact_records_and_restores_the_activation_quantizer(tmp_path)
 
 
 def _cuda_triton_available():
-    if not torch.cuda.is_available() or torch.version.hip is not None:
-        return False
-    try:
-        import triton  # noqa: F401
-    except ImportError:
-        return False
-    return True
+    return available_backends()["triton_cuda"]
 
 
 def _triton_product_available():

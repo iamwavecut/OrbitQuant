@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 import functools
+import logging
+import os
+import shutil
+import sys
+import sysconfig
 from contextlib import nullcontext
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
@@ -10,6 +16,8 @@ import torch.nn.functional as F
 from orbitquant.codebooks import LloydMaxCodebook
 from orbitquant.functional import quantize_activations
 from orbitquant.rotations import RPBHRotation
+
+logger = logging.getLogger("orbitquant")
 
 BackendAvailability = dict[str, bool]
 BackendCapabilities = dict[str, dict[str, object]]
@@ -74,13 +82,44 @@ def _xpu_available() -> bool:
     return bool(xpu is not None and xpu.is_available())
 
 
+@functools.cache
+def triton_build_obstacle() -> str | None:
+    """What keeps the installed Triton from building kernels, or None. It compiles a launcher for
+    every kernel with the C compiler of the host, unless its cache has one from an earlier run."""
+    from triton import knobs
+
+    if sys.platform != "linux" or _xpu_available():
+        return None
+    if knobs.build.impl is not None or os.environ.get("TRITON_CACHE_MANAGER"):
+        return None
+    if any(Path(knobs.cache.dir).glob(f"*/*{sysconfig.get_config_var('EXT_SUFFIX')}")):
+        return None
+    advice = "Install gcc and the Python headers (gcc and python3-dev on Debian and Ubuntu)"
+    if not (os.environ.get("CC") or shutil.which("gcc") or shutil.which("clang")):
+        return f"Triton cannot build its kernels: this host has no C compiler. {advice}"
+    # Debian's own scheme names a directory that has no headers. Triton replaces it too.
+    scheme = sysconfig.get_default_scheme().replace("posix_local", "posix_prefix")
+    header = Path(sysconfig.get_paths(scheme)["include"]) / "Python.h"
+    if not (header.is_file() or os.environ.get("CPATH") or os.environ.get("C_INCLUDE_PATH")):
+        return f"Triton cannot build its kernels: {header} does not exist. {advice}"
+    return None
+
+
 def _triton_available() -> bool:
     try:
         import triton  # noqa: F401
         import triton.language as tl  # noqa: F401
+
+        obstacle = triton_build_obstacle()
     except Exception:
         return False
-    return True
+    if obstacle is not None and torch.cuda.is_available():
+        logger.warning(
+            "%s. OrbitQuant runs without Triton: some layers are slower, and fused transformer "
+            "blocks are not available.",
+            obstacle,
+        )
+    return obstacle is None
 
 
 def _mps_metal_available() -> bool:

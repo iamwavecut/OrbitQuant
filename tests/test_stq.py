@@ -67,7 +67,7 @@ def _cuda_triton_available() -> bool:
         return False
     try:
         from orbitquant.kernels import triton_stq  # noqa: F401
-    except ImportError:
+    except (ImportError, RuntimeError):
         return False
     return True
 
@@ -912,6 +912,8 @@ def test_slow_fallbacks_are_announced_once(monkeypatch, caplog):
     trellis._warn_reference_search.cache_clear()
     layers._warn_dense_cpu_weights.cache_clear()
     layers._warn_reference_stq_decoder.cache_clear()
+    layers.available_backends()  # warns on a host without a C compiler
+    caplog.clear()
     assert stq_encoder(torch.device("cpu")) == "torch_reference"
     linear = nn.Linear(16, 16)
     for _ in range(2):
