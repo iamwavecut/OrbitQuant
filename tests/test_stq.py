@@ -808,6 +808,29 @@ def test_older_gpus_take_the_faster_product(
         layer._resolve_stq_runtime(x)
 
 
+def test_small_inputs_do_not_wait_for_answers_that_cannot_change(monkeypatch):
+    """The Python code around the kernels takes most of a decoding step of a language model."""
+
+    def asked(device=None):
+        raise AssertionError("a small input takes the native product on every GPU")
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", asked)
+    monkeypatch.setattr(native_packed_matmul, "native_cuda_operation_available", lambda name: True)
+    device = torch.device("cuda")
+    for rows in (1, native_packed_matmul.STQ_DIRECT_ROWS):
+        assert native_packed_matmul.native_stq_product_available(rows, device)
+        assert not native_packed_matmul.dense_stq_product_is_faster(
+            rows, torch.bfloat16, True, device
+        )
+
+
+def test_status_fields_are_plain_attributes():
+    layer = _quantized(nn.Linear(64, 32))
+    assert {name for name in vars(layer) if name.startswith("last_")} == layers._STATUS_FIELDS
+    layer(torch.randn(2, 64))
+    assert copy.deepcopy(layer).last_forward_device_type == "cpu"
+
+
 def test_slow_fallbacks_are_announced_once(monkeypatch, caplog):
     for module in (layers, trellis):
         monkeypatch.setattr(module, "native_stq_available", lambda device_type="cpu": False)

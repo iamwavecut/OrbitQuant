@@ -29,7 +29,9 @@ class NativeActivationQuantizer:
         self.rotation = self._tables(rotation, device)
         self.pre_rotation = None if pre_rotation is None else self._tables(pre_rotation, device)
         self.eps = float(eps)
-        self.boundaries = self.codes = None
+        # Empty tables, made once: a new tensor in every call would cost microseconds.
+        self.codes = torch.empty(0, device=device, dtype=torch.int8)
+        self.boundaries = torch.empty(0, device=device, dtype=torch.float32)
         self.scale = 1.0
         if codebook is not None:
             codes, self.scale = fit_int8_centroid_surrogate(codebook.centroids)

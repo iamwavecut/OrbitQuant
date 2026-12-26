@@ -116,9 +116,16 @@ def matmul_stq_rows_cpu(
     return out
 
 
+def _flat(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor`` as one contiguous row. The checks are faster than a ``reshape`` without effect."""
+    if tensor.dim() == 1 and tensor.is_contiguous():
+        return tensor
+    return tensor.contiguous().reshape(-1)
+
+
 def _aligned_tiles(packed: torch.Tensor, alignment: int) -> torch.Tensor:
     """Tiles at an address where the CUDA kernels can read ``alignment`` bytes at once."""
-    flat = packed.reshape(-1).contiguous()
+    flat = _flat(packed)
     return flat.clone() if flat.data_ptr() % alignment else flat
 
 
@@ -607,14 +614,17 @@ def matmul_stq(
     (rows, inputs), outputs = x_int8.shape, row_scales.numel()
     out = torch.empty((rows, outputs), device=x_int8.device, dtype=output_dtype)
     # The activations in the order in which the kernels read them: blocks of 8 rows and 64 inputs.
-    block = (-(-rows // 8) * 8, -(-inputs // 64) * 64) if rows > 1 else (0, 0)
-    workspace = torch.empty(block, device=x_int8.device, dtype=torch.int8)
+    # One row needs none, and a new tensor, even an empty one, would cost the call microseconds.
+    workspace = x_int8
+    if rows > 1:
+        block = (-(-rows // 8) * 8, -(-inputs // 64) * 64)
+        workspace = torch.empty(block, device=x_int8.device, dtype=torch.int8)
     _ops("cuda").matmul_stq(
         out,
         x_int8.contiguous(),
-        x_scales.to(torch.float32).contiguous().reshape(-1),
+        _flat(x_scales.to(torch.float32)),
         _aligned_tiles(packed, 16),
-        row_scales.contiguous().reshape(-1),
+        _flat(row_scales),
         out if bias is None else bias.to(output_dtype).contiguous(),
         bias is not None,
         workspace,
