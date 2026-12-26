@@ -1,3 +1,6 @@
+import sys
+from types import ModuleType, SimpleNamespace
+
 import pytest
 import torch
 
@@ -593,6 +596,54 @@ def test_triton_availability_requires_importable_triton_modules(monkeypatch):
 
     assert dispatch_module._triton_available() is False
     assert available_backends()["triton_cuda"] is False
+
+
+@pytest.fixture
+def triton_without_compiler(monkeypatch, tmp_path):
+    """Triton on a Linux host with Python headers, no C compiler and an empty Triton cache."""
+    triton = ModuleType("triton")
+    triton.language = ModuleType("triton.language")
+    triton.knobs = SimpleNamespace(
+        build=SimpleNamespace(impl=None), cache=SimpleNamespace(dir=str(tmp_path / "cache"))
+    )
+    monkeypatch.setitem(sys.modules, "triton", triton)
+    monkeypatch.setitem(sys.modules, "triton.language", triton.language)
+    (tmp_path / "include").mkdir()
+    (tmp_path / "include" / "Python.h").touch()
+    monkeypatch.setattr(dispatch_module.sys, "platform", "linux")
+    monkeypatch.setattr(dispatch_module.shutil, "which", lambda name: None)
+    monkeypatch.setattr(
+        dispatch_module.sysconfig, "get_paths", lambda scheme: {"include": tmp_path / "include"}
+    )
+    for name in ("CC", "CPATH", "C_INCLUDE_PATH", "TRITON_CACHE_MANAGER"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    dispatch_module.triton_build_obstacle.cache_clear()
+    yield tmp_path
+    dispatch_module.triton_build_obstacle.cache_clear()
+
+
+def test_triton_without_a_compiler_counts_as_missing(triton_without_compiler, caplog):
+    assert dispatch_module._triton_available() is False
+    assert "this host has no C compiler" in caplog.text
+    assert "gcc and python3-dev" in caplog.text
+    assert available_backends()["triton_cuda"] is False
+
+
+def test_triton_with_a_compiler_needs_the_python_headers(triton_without_compiler, monkeypatch):
+    monkeypatch.setenv("CC", "cc")
+    assert dispatch_module._triton_available() is True
+    dispatch_module.triton_build_obstacle.cache_clear()
+    (triton_without_compiler / "include" / "Python.h").unlink()
+    assert "Python.h does not exist" in dispatch_module.triton_build_obstacle()
+
+
+def test_triton_with_built_launchers_needs_no_compiler(triton_without_compiler):
+    suffix = dispatch_module.sysconfig.get_config_var("EXT_SUFFIX")
+    launcher = triton_without_compiler / "cache" / "key" / f"kernel{suffix}"
+    launcher.parent.mkdir(parents=True)
+    launcher.touch()
+    assert dispatch_module._triton_available() is True
 
 
 def test_mps_shader_source_declares_fused_activation_and_dequant_kernels():

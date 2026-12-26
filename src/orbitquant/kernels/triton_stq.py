@@ -5,11 +5,12 @@ from __future__ import annotations
 from functools import cache
 
 import torch
-import triton
-import triton.language as tl
 
 from orbitquant.codebooks.stq import HASH, INT8_FACTOR, STQCodebook, get_stq_codebook
 from orbitquant.kernels.cuda_stq import search_batch
+from orbitquant.kernels.triton_cuda import _load_triton
+
+triton, tl = _load_triton()
 
 try:
     from triton.language.extra import libdevice

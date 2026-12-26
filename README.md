@@ -219,8 +219,11 @@ pip install "orbitquant[hf]"
 
 PyTorch's Linux wheels supply the matching Triton build used by the CUDA
 fallback. Do not install or upgrade Triton independently: doing so can force a
-different PyTorch/CUDA stack. The legacy `kernels` extra remains accepted for
-command compatibility, so this is also valid:
+different PyTorch/CUDA stack. Triton compiles a launcher for each kernel with the
+C compiler of the host, so install gcc and the Python headers (`gcc` and `python3-dev`
+on Debian and Ubuntu). Without them OrbitQuant says so and runs without Triton: some
+layers are slower, and fused transformer blocks are not available. The legacy `kernels`
+extra remains accepted for command compatibility, so this is also valid:
 
 ```bash
 pip install "orbitquant[hf,kernels]"

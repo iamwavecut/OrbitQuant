@@ -3,6 +3,7 @@ from __future__ import annotations
 import torch
 
 from orbitquant.codebooks import LloydMaxCodebook
+from orbitquant.kernels.dispatch import triton_build_obstacle
 from orbitquant.rotations import RPBHRotation
 
 _TRITON_DEVICE_TYPES = {"cuda", "xpu"}
@@ -61,6 +62,9 @@ def _load_triton():
     except Exception as exc:  # pragma: no cover - environment dependent
         backend = "triton_xpu" if _xpu_available() else _triton_backend_label()
         raise RuntimeError(f"Triton is required for the {backend} backend") from exc
+    obstacle = triton_build_obstacle()
+    if obstacle is not None:
+        raise RuntimeError(obstacle)
     return triton, tl
 
 
