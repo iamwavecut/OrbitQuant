@@ -17,7 +17,7 @@ from orbitquant.codebooks import LloydMaxCodebook
 from orbitquant.functional import quantize_activations
 from orbitquant.rotations import RPBHRotation
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("orbitquant")
 
 BackendAvailability = dict[str, bool]
 BackendCapabilities = dict[str, dict[str, object]]
