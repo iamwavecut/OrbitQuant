@@ -53,7 +53,7 @@ def _cuda_triton_available() -> bool:
         return False
     try:
         from orbitquant.kernels import triton_stq  # noqa: F401
-    except ImportError:
+    except (ImportError, RuntimeError):
         return False
     return True
 
