@@ -10,7 +10,13 @@ import orbitquant.layers as layers_module
 from orbitquant.codebooks import clear_codebook_cache
 from orbitquant.codebooks.int8_surrogate import fit_int8_centroid_surrogate
 from orbitquant.config import OrbitQuantConfig
+from orbitquant.kernels.native_packed_matmul import has_low_precision_tensor_cores
 from orbitquant.layers import OrbitQuantLinear
+
+
+def _skip_before_ampere():
+    if not has_low_precision_tensor_cores(torch.device("cuda")):
+        pytest.skip("an Ampere GPU is required")
 
 
 def test_orbit_linear_debug_rotation_matches_source_linear():
@@ -1056,6 +1062,7 @@ def test_orbit_linear_auto_fused_native_packed_matmul_matches_reference_without_
 
 
     if torch.cuda.is_available() and native_ops.supports_device("cuda"):
+        _skip_before_ampere()
         device = torch.device("cuda")
         dtype = torch.bfloat16
     elif torch.backends.mps.is_available() and native_ops.supports_device("mps"):
@@ -1111,6 +1118,7 @@ def test_orbit_linear_auto_fused_native_packed_matmul_matches_reference_without_
 def test_orbit_linear_native_w4a4_runtime_uses_fused_packed_path(monkeypatch):
     if not torch.cuda.is_available() or not dispatch_module.available_backends()["triton_cuda"]:
         pytest.skip("CUDA/Triton backend is not available")
+    _skip_before_ampere()
 
     import orbitquant.kernels.native_packed_matmul as native_module
 
@@ -1160,6 +1168,7 @@ def test_orbit_linear_native_w4a4_runtime_uses_fused_packed_path(monkeypatch):
 def test_orbit_linear_cutlass_tn_runtime_uses_native_int8_activation(monkeypatch):
     if not torch.cuda.is_available() or not dispatch_module.available_backends()["triton_cuda"]:
         pytest.skip("CUDA/Triton backend is not available")
+    _skip_before_ampere()
 
     import orbitquant.kernels.native_packed_matmul as native_module
 
@@ -1256,6 +1265,7 @@ def test_int8_centroid_surrogate_supports_low_bit_codebooks():
 def test_orbit_linear_fused_w2a4_layer_forward_matches_dequant():
     if not torch.cuda.is_available() or not dispatch_module.available_backends()["triton_cuda"]:
         pytest.skip("CUDA/Triton backend is not available")
+    _skip_before_ampere()
 
     torch.manual_seed(3)
     source = torch.nn.Linear(256, 64, bias=True, device="cuda", dtype=torch.bfloat16)

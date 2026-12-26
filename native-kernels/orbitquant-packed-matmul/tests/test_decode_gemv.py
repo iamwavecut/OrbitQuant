@@ -38,6 +38,8 @@ from orbitquant.kernels.native_ops import matmul_packed_w4a4_int8, supports_devi
 def test_decode_against_integer_oracle(rows, n, k, dtype, offset, bias_enabled, k_major):
     if not torch.cuda.is_available() or not supports_device("cuda"):
         pytest.skip("CUDA kernel required")
+    if torch.cuda.get_device_capability() < ((8, 0) if rows > 8 or k_major else (7, 5)):
+        pytest.skip("the kernel does not support this GPU")
     torch.manual_seed(42)
     x = torch.randint(0, 256, (rows * k // 2 + offset,), dtype=torch.uint8)[offset:]
     w = torch.randint(0, 256, (n * k // 2 + offset,), dtype=torch.uint8)[offset:]
