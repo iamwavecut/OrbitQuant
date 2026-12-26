@@ -943,6 +943,7 @@ def test_many_rows_take_the_triton_gemm_where_there_is_one(
 @pytest.mark.parametrize(
     ("capability", "dtype", "activations", "rows", "expected"),
     [
+        ((7, 0), torch.float16, "lloyd_max", 128, "native_packed_matmul"),
         ((6, 1), torch.bfloat16, "lloyd_max", 8, "native_packed_matmul"),
         ((6, 1), torch.bfloat16, "lloyd_max", 9, "dequant_transient"),
         ((7, 0), torch.bfloat16, "lloyd_max", 4096, "native_packed_matmul"),
@@ -968,6 +969,10 @@ def test_older_gpus_take_the_faster_product(
         numel=lambda: rows * 64,
     )  # fmt: skip
     assert layer._resolve_stq_runtime(x) == expected
+    if capability == (7, 0) and dtype == torch.float16 and activations == "lloyd_max":
+        layer.weight_bits = 5  # without an FP16 kernel for Volta
+        dense = rows > STQ_VOLTA_FP16_ROWS // 2
+        assert (layer._resolve_stq_runtime(x) == "dequant_transient") == dense
     # Triton does not compile its INT8 product for these GPUs.
     with pytest.raises(RuntimeError, match="compute capability 8.0"):
         layer.runtime_mode = "triton_packed_matmul"
@@ -986,7 +991,7 @@ def test_small_inputs_do_not_wait_for_answers_that_cannot_change(monkeypatch):
     for rows in (1, native_packed_matmul.STQ_DIRECT_ROWS):
         assert native_packed_matmul.native_stq_product_available(rows, device)
         assert not native_packed_matmul.dense_stq_product_is_faster(
-            rows, torch.bfloat16, True, device
+            rows, torch.bfloat16, True, device, 4
         )
 
 
@@ -1029,7 +1034,7 @@ def _native_cuda_product_available() -> bool:
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_the_row_count_changes_no_result(bits, activation_bits, dtype):
     # Every range of rows has its own kernel; the largest batch goes through Triton if there is one.
-    if dense_stq_product_is_faster(800, dtype, activation_bits == 8, torch.device("cuda")):
+    if dense_stq_product_is_faster(800, dtype, activation_bits == 8, torch.device("cuda"), bits):
         pytest.skip("this GPU multiplies many such rows by a dense weight, with other rounding")
     torch.manual_seed(bits)
     linear = nn.Linear(1040, 528).cuda()

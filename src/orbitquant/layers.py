@@ -1679,7 +1679,8 @@ class OrbitQuantLinear(nn.Module):
         rows = _rows(x)
         nvidia = x.is_cuda and not _torch_uses_hip()
         absmax = self.activation_quantizer == "absmax_int8"
-        if nvidia and dense_stq_product_is_faster(rows, x.dtype, absmax, x.device):
+        bits = self.weight_bits
+        if nvidia and dense_stq_product_is_faster(rows, x.dtype, absmax, x.device, bits):
             return "dequant_transient"
         # The Triton GEMM is ahead for many rows, and it alone reads the persistent INT8 weight.
         prefer_triton = mode != native and (rows > STQ_NATIVE_ROWS or self.w4a4_int8_weight_cache)
