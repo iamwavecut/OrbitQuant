@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import torch
 
+from orbitquant.kernels.provision import _torch_version
 from orbitquant.kernels.triton_cuda import _load_triton
 
 triton, tl = _load_triton()
 from triton.language.extra import libdevice  # noqa: E402
+
+# PyTorch 2.12 and older round the mean and the scale of a BF16 group to BF16.
+_BF16_STATISTICS = _torch_version() < (2, 13)
 
 
 @triton.jit
@@ -199,7 +203,8 @@ def group_norm_silu(x, norm):
         return torch.nn.functional.silu(norm(x))
     parts = triton.cdiv(group_size, 4096)
     partial = torch.empty((groups, parts, 2), device=x.device, dtype=torch.float32)
-    stats = torch.empty((groups, 2), device=x.device, dtype=x.dtype)
+    dtype = x.dtype if _BF16_STATISTICS else torch.float32
+    stats = torch.empty((groups, 2), device=x.device, dtype=dtype)
     y = torch.empty_like(x)
     _group_partials[(groups, parts)](
         x, partial, SIZE=group_size, PARTS=parts, BLOCK=4096, num_warps=4
