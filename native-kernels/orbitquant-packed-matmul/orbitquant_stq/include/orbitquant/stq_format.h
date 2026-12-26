@@ -72,7 +72,8 @@ ORBITQUANT_STQ_HD constexpr Format format(int bits) {
 
 // The widths with code of their own: 2 to 5 bits, and 1.5, 1.75 and 2.5 bits.
 ORBITQUANT_STQ_HD constexpr bool has_own_code(int bits) {
-  return (bits >= 2 && bits <= 5) || bits == 24 || bits == 28 || bits == 40;
+  const int width = format(bits).bits;
+  return (width >= 2 && width <= 5) || width == 24 || width == 28 || width == 40;
 }
 
 // Order of the tiles of a matrix. Output-major [out / 16][in / 16] is what OrbitQuant packages
@@ -197,7 +198,10 @@ ORBITQUANT_STQ_HD constexpr Codebook codebook_constants(int bits) {
 
 // Whether binary16 holds the sum of every window of a width. A decoder of the other widths has to
 // round the sum before it scales it.
-ORBITQUANT_STQ_HD constexpr bool exact_sums(int bits) { return bits == 3 || bits == 4; }
+ORBITQUANT_STQ_HD constexpr bool exact_sums(int bits) {
+  const int width = format(bits).bits;
+  return width == 3 || width == 4;
+}
 
 // A binary16 number below 2^-11, the range the codebook masks leave, in units of 2^-24.
 ORBITQUANT_STQ_HD constexpr int half_units(std::uint32_t half) {

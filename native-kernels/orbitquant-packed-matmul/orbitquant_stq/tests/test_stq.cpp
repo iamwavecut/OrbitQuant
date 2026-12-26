@@ -201,6 +201,17 @@ void test_validation() {
     }
     REQUIRE(thrown);
   }
+  for (const int bits : {-1, 0, 9, 14, 25, 130}) {
+    const std::uint8_t tile[512] = {};
+    std::int16_t values[kTileValues];
+    bool thrown = false;
+    try {
+      decode_tile(tile, bits, values, kTile);
+    } catch (const std::invalid_argument&) {
+      thrown = true;
+    }
+    REQUIRE(thrown);
+  }
   for (const ExpectedWidth& width : kExpectedWidths) {
     REQUIRE(width_of_rate(width.rate) == width.bits());
     REQUIRE(format(width.bits()).bits == width.bits() && format(width.rate).bits == width.bits());

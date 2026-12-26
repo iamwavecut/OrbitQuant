@@ -613,7 +613,7 @@ def triton_without_compiler(monkeypatch, tmp_path):
     monkeypatch.setattr(dispatch_module.sys, "platform", "linux")
     monkeypatch.setattr(dispatch_module.shutil, "which", lambda name: None)
     monkeypatch.setattr(
-        dispatch_module.sysconfig, "get_paths", lambda scheme: {"include": tmp_path / "include"}
+        dispatch_module.sysconfig, "get_paths", lambda *_: {"include": tmp_path / "include"}
     )
     for name in ("CC", "CPATH", "C_INCLUDE_PATH", "TRITON_CACHE_MANAGER"):
         monkeypatch.delenv(name, raising=False)

@@ -1001,7 +1001,7 @@ def test_the_cuda_product_rejects_fractional_widths(width):
 
 @pytest.mark.skipif(not _native_cuda_product_available(), reason="native CUDA library required")
 def test_the_cuda_operations_reject_the_width_of_the_library_alone():
-    # orbitquant_stq has 5 bits; the operations of PyTorch have no kernels for them.
+    # orbitquant_stq has all widths; the operations of PyTorch have kernels for six.
     packed = torch.zeros(64 * 64 * 5 // 8, dtype=torch.uint8, device="cuda")
     scales = torch.ones(64, device="cuda")
     with pytest.raises(RuntimeError, match="weight width"):

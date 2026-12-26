@@ -256,6 +256,7 @@ void encode(const float* weight, std::int64_t stride, std::int64_t outputs, std:
 }
 
 void decode_tile(const std::uint8_t* tile, int bits, std::int16_t* values, std::int64_t stride) {
+  check(kTile, kTile, bits);
   bits = format(bits).bits;
 #if defined(ORBITQUANT_STQ_X86)
   if (has_avx2()) return avx2::decode(tile, bits, values, stride);

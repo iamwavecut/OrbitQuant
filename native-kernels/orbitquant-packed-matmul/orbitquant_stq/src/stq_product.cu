@@ -161,8 +161,10 @@ struct Launcher {
   // 9 to 16 rows of the blocks of interleave_kernel, on tensor cores.
   void run_two_octets(int first, std::int64_t rows) const {
     const int bands = blackwell && at_most(4, 1) ? 1 : full_bands(2, 86);
-    if (kBits == 2 && bands == 2 && !turing) {
-      return run<Octets<2>, 2>(first, rows, 1, at_most(5, 2) ? 16 : 8);
+    if constexpr (kBits == 2) {
+      if (bands == 2 && !turing) {
+        return run<Octets<2>, 2>(first, rows, 1, at_most(5, 2) ? 16 : 8);
+      }
     }
     if (bands == 2 && (blackwell || at_most(2, 2))) {
       return run<Octets<2>>(first, rows, 2, blackwell ? 8 : 16);
@@ -265,10 +267,12 @@ struct Launcher {
   void run_dots(std::int64_t rows) const {
     if (rows <= kOctet / 2 && version < 70) return run_dot_octets<1, kOctet / 2>(rows);
     if (rows <= kOctet) return run_dot_octets<1>(rows);
-    if (version == 61 && !kAny) {
-      if (rows <= 2 * kOctet) return run_dot_octets<2>(rows);
-      if (rows > 8 * kOctet) return run_pascal<16>(rows);
-      if (rows > 4 * kOctet) return run_pascal<8>(rows);
+    if constexpr (!kAny) {
+      if (version == 61) {
+        if (rows <= 2 * kOctet) return run_dot_octets<2>(rows);
+        if (rows > 8 * kOctet) return run_pascal<16>(rows);
+        if (rows > 4 * kOctet) return run_pascal<8>(rows);
+      }
     }
     run_dot_octets<4>(rows);
   }

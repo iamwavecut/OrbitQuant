@@ -287,10 +287,11 @@ struct AnySearch {
 };
 
 // encode_kernel for a width that the kernel gets at its launch. A tile has any_workspace_bytes(f)
-// bytes of `workspace`.
+// bytes of `workspace`. It is a template so that code without a launch of it does not contain it.
+template <typename Word = std::uint32_t>
 __global__ void encode_any_kernel(Format f, Codebook c, const float* weight, std::int64_t stride,
                                   std::int64_t rows, std::int64_t columns, std::int64_t first_tile,
-                                  bool output_major, float inverse_scale, std::uint32_t* packed,
+                                  bool output_major, float inverse_scale, Word* packed,
                                   std::uint8_t* workspace) {
   __shared__ float shared_costs[2][kSharedCosts], targets[kTileValues], reduce_cost[kThreads];
   __shared__ int reduce_window[kThreads];

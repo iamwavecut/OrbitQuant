@@ -227,6 +227,8 @@ ORBITQUANT_STQ_TARGET void viterbi_any(Format f, const AnyValues& table, const f
     for (int at = 0; at < prefixes; at += kLanes) {
       Floats best;
       Ints marks;
+      fill(best, 0.0f);  // branch 0 sets both; some compilers do not see it
+      fill(marks, 0);
       for (int b = 0; b < branches; ++b) {
         const std::size_t i = std::size_t(b) * prefixes + at;
         Floats total, value;
