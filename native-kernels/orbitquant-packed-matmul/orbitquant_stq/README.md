@@ -40,7 +40,7 @@ FetchContent_Declare(orbitquant_stq
 FetchContent_MakeAvailable(orbitquant_stq)
 ```
 
-Or install it and use `find_package(orbitquant_stq 1.2 REQUIRED)`:
+Or install it and use `find_package(orbitquant_stq 2.0 REQUIRED)`:
 
 ```bash
 cmake -S . -B build -DORBITQUANT_STQ_CUDA=ON
@@ -124,9 +124,15 @@ On CUDA:
 Layers that the package lists under `outlier_channels` keep these input channels outside the tiles:
 add the product with their BF16 columns.
 
-The kernels run from compute capability 6.0 on. Products of more than 4 rows are much faster on the
-tensor cores of 8.0 (Ampere) and newer, but only with code for them. nvcc takes an older generation
-by default: put 80 or newer into `CMAKE_CUDA_ARCHITECTURES` of your project.
+The kernels run from compute capability 6.0 on. `cuda::multiply` picks a kernel and the shape of its
+blocks from the rows, the outputs, the bits and the GPU. More than one row takes tensor cores from
+7.5 (Turing) on. More than 32 rows take the FP16 tensor cores of 7.0 (Volta) if that is faster, and
+many rows take another kernel from 8.0 (Ampere) on. All this needs code for these generations in the
+library. nvcc 13 takes 7.5 by default: put 80 or newer into `CMAKE_CUDA_ARCHITECTURES` of your
+project, and 120 for Blackwell.
+
+More than one row needs a workspace of `cuda::product_workspace_bytes(rows, inputs)` bytes, aligned
+to 16 bytes. 2 to 8 rows are multiplied faster from activations aligned to 16 bytes than to 4.
 
 `cuda::rotation_supported` tells whether the Hadamard block of a rotation fits into the shared memory
 of the GPU. The rotation does not depend on the tiles: `cuda::rotate` applies it alone.

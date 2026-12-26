@@ -53,11 +53,11 @@ def _expected(x, x_scales, packed, row_scales, bits, scale, bias, dtype):
     return (scaled if bias is None else scaled + bias.double()).float().to(dtype)
 
 
-# Row counts of every kernel and of their combinations: up to 4 rows without tensor cores, 16, 32
-# and 64 rows, 128 rows, and blocks of 256 rows with a rest.
+# One row, up to 8 rows, and more. The library picks the shape of the blocks from the rows, the
+# outputs and the GPU: narrow and wide weights take different shapes for the same rows.
 @pytest.mark.parametrize("bits", [2, 3, 4])
-@pytest.mark.parametrize("shape", [(16, 16), (48, 112), (1552, 1040), (2048, 1024)])
-@pytest.mark.parametrize("rows", [1, 4, 5, 8, 9, 16, 31, 50, 100, 129, 300, 520, 700])
+@pytest.mark.parametrize("shape", [(16, 16), (48, 112), (1552, 1040), (2048, 1024), (14336, 528)])
+@pytest.mark.parametrize("rows", [1, 2, 5, 8, 9, 16, 31, 50, 100, 129, 256, 300, 520, 700])
 @pytest.mark.parametrize(
     ("dtype", "scale_dtype", "bias_enabled"),
     [
@@ -91,13 +91,27 @@ def test_tiles_at_an_odd_address(rows):
     x = torch.randint(-127, 128, (rows, inputs), dtype=torch.int8, device="cuda")
     ones = torch.ones(max(rows, outputs), device="cuda")
     scales = (ones[:rows], ones[:outputs])
-    if rows <= 8 or torch.cuda.get_device_capability()[0] >= 8:
-        product = matmul_stq(x, scales[0], shifted, scales[1], bits=bits, scale=1e-3)
-        expected = matmul_stq(x, scales[0], packed, scales[1], bits=bits, scale=1e-3)
-        assert torch.equal(product, expected)
+    product = matmul_stq(x, scales[0], shifted, scales[1], bits=bits, scale=1e-3)
+    expected = matmul_stq(x, scales[0], packed, scales[1], bits=bits, scale=1e-3)
+    assert torch.equal(product, expected)
     assert torch.equal(
         stq_decode(shifted, scales[1], outputs, inputs, bits),
         stq_decode(packed, scales[1], outputs, inputs, bits),
+    )
+
+
+# A few rows are read as they are, in words of 16 bytes where the address allows it.
+@pytest.mark.parametrize("rows", [1, 6])
+def test_activations_at_a_multiple_of_four_bytes(rows):
+    outputs, inputs, bits = 64, 336, 4
+    packed = _tiles(outputs, inputs, bits)
+    x = torch.randint(-127, 128, (rows, inputs), dtype=torch.int8, device="cuda")
+    shifted = torch.empty(x.numel() + 4, dtype=torch.int8, device="cuda")[4:].view_as(x).copy_(x)
+    assert x.data_ptr() % 16 == 0 and shifted.data_ptr() % 16 == 4
+    ones = torch.ones(outputs, device="cuda")
+    assert torch.equal(
+        matmul_stq(shifted, ones[:rows], packed, ones, bits=bits, scale=1e-3),
+        matmul_stq(x, ones[:rows], packed, ones, bits=bits, scale=1e-3),
     )
 
 

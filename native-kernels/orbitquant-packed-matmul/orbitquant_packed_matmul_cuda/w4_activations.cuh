@@ -12,6 +12,13 @@ inline constexpr int kLevels = 16;
 inline constexpr int kMaxThreads = 512;
 inline constexpr int kMaxSums = 512;
 inline constexpr int kStaticBytes = 96;  // room for the shared arrays of the kernel
+// How many blocks of kMaxThreads a multiprocessor has to hold: three leave a thread 40 registers.
+// Turing (7.5) runs no more than 1024 threads at once.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+inline constexpr int kBlocksAtOnce = 2;
+#else
+inline constexpr int kBlocksAtOnce = 3;
+#endif
 
 struct Activations {
   const void* x;               // [rows, dim], BF16 or FP16 at any address
@@ -72,7 +79,7 @@ __device__ __forceinline__ float add_sums(const float* sums, int count) {
 // One CUDA block per row, with threads_for threads and dim + sums floats of shared memory. Writes
 // two indices to a byte, the first in the low bits, or INT8 codes.
 template <int kCell, bool kPacked>
-__global__ void __launch_bounds__(kMaxThreads, kCell == 4 ? 2 : stq::cuda::kQuantizeBlocks)
+__global__ void __launch_bounds__(kMaxThreads, kCell == 4 ? 2 : kBlocksAtOnce)
     quantize_kernel(Activations a, void* __restrict__ out, float* __restrict__ norms) {
   constexpr int kValues = kCell << stq::cuda::kCellBits;
   extern __shared__ __align__(16) float shared[];

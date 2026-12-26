@@ -180,24 +180,41 @@ def native_cuda_operation_available(name: str) -> bool:
     return callable(getattr(kernel, name, None))
 
 
-# Up to this many rows the products that need no tensor cores read STQ tiles directly: on the CPU
-# and on GPUs before compute capability 8.0.
+# Up to this many rows the CPU library multiplies by STQ tiles without decoding a band of outputs
+# first. The CUDA library does it for more, see native_stq_product_available.
 STQ_DIRECT_ROWS = 8
 # Up to this many rows the product of the CUDA library, which decodes the tiles once for every 256
 # rows, is faster than decoding the whole weight for the Triton GEMM (RTX 4060 Ti).
 STQ_NATIVE_ROWS = 768
+# Up to this many rows the CUDA library is faster than the dense FP16 product on V100. With absmax
+# INT8 activations it is faster for any number of rows.
+STQ_VOLTA_FP16_ROWS = 256
 
 
 def has_low_precision_tensor_cores(device: torch.device) -> bool:
-    """NVIDIA GPUs multiply INT8 and BF16 on tensor cores from compute capability 8.0 on."""
+    """NVIDIA GPUs multiply both INT8 and BF16 on tensor cores from compute capability 8.0 on."""
     return torch.cuda.get_device_capability(device)[0] >= 8
 
 
 def native_stq_product_available(rows: int, device: torch.device) -> bool:
     """Whether the CUDA library multiplies this many rows of activations by STQ tiles."""
     return native_cuda_operation_available("matmul_stq") and (
-        rows <= STQ_DIRECT_ROWS or has_low_precision_tensor_cores(device)
+        rows <= STQ_DIRECT_ROWS or torch.cuda.get_device_capability(device) >= (7, 0)
     )
+
+
+def dense_stq_product_is_faster(
+    rows: int, dtype: torch.dtype, absmax: bool, device: torch.device
+) -> bool:
+    """Whether PyTorch decodes STQ tiles and multiplies by the dense weight in less time than the
+    CUDA library multiplies by the tiles. Never on GPUs with tensor cores for INT8 (Turing)."""
+    capability = torch.cuda.get_device_capability(device)
+    if rows <= STQ_DIRECT_ROWS or capability >= (7, 5):
+        return False
+    if capability < (7, 0):
+        return True
+    # Volta multiplies only FP16 on tensor cores, and PyTorch multiplies BF16 and FP32 without them.
+    return dtype == torch.float16 and not absmax and rows > STQ_VOLTA_FP16_ROWS
 
 
 def native_rotation_available(dim: int, block: int, device: torch.device) -> bool:

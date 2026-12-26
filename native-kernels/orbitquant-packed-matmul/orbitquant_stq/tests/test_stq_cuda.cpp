@@ -98,12 +98,13 @@ void test_codec(int bits, TileOrder order) {
   }
 }
 
-void test_product(int bits, TileOrder order, int rows) {
-  const int outputs = 80, inputs = 208;
+// `shift` moves the activations from a 16-byte aligned address.
+void test_product(int bits, TileOrder order, int rows, int outputs = 80, int inputs = 208,
+                  int shift = 0) {
   std::mt19937 rng{std::uint32_t(rows)};
   std::vector<std::uint8_t> packed(packed_bytes(outputs, inputs, bits));
   for (auto& byte : packed) byte = std::uint8_t(rng());
-  std::vector<std::int8_t> x(rows * inputs);
+  std::vector<std::int8_t> x(shift + rows * inputs);
   for (auto& code : x) code = std::int8_t(int(rng() % 255) - 127);
   std::vector<float> x_scales(rows), output_scales(outputs), bias(outputs);
   for (auto& value : x_scales) value = float(rng() % 1000 + 1) / 1000;
@@ -118,7 +119,7 @@ void test_product(int bits, TileOrder order, int rows) {
       device_bias(bias), out(rows * outputs);
   cuda::decode_int8(device_packed.data, outputs, inputs, bits, order, codes.data, nullptr);
   cuda::Product product{};
-  product.x = device_x.data;
+  product.x = device_x.data + shift;
   product.x_scales = device_x_scales.data;
   product.packed = device_packed.data;
   product.bits = bits;
@@ -136,7 +137,9 @@ void test_product(int bits, TileOrder order, int rows) {
   for (int r = 0; r < rows; ++r) {
     for (int o = 0; o < outputs; ++o) {
       int sum = 0;
-      for (int i = 0; i < inputs; ++i) sum += x[r * inputs + i] * weight[o * inputs + i];
+      for (int i = 0; i < inputs; ++i) {
+        sum += x[shift + r * inputs + i] * weight[o * inputs + i];
+      }
       const float scaled = float(sum) * x_scales[r] * output_scales[o];
       REQUIRE(actual[r * outputs + o] == std::fma(scaled, scale, bias[o]));
     }
@@ -173,8 +176,8 @@ void test_rotation(std::int64_t dim, std::int64_t block) {
   }
 }
 
-// A row at an aligned address stays in registers, and at another one in shared memory. Both kinds
-// of kernels must write the same bits.
+// Rows at aligned addresses stay in registers, and at others in shared memory. Both kinds of
+// kernels must write the same bits.
 void test_rotation_kernels(std::int64_t dim, std::int64_t block, std::int64_t rows) {
   if (!cuda::rotation_supported(dim, block)) return;
   const std::size_t count = std::size_t(rows * dim);
@@ -196,22 +199,25 @@ void test_rotation_kernels(std::int64_t dim, std::int64_t block, std::int64_t ro
   const Device<float> level_boundaries(boundaries);
   const cuda::RotationTables tables{permutation.data, signs.data, dim, rotation.block};
   const cuda::ActivationTables codebook{level_boundaries.data, level_codes.data, 16, 1e-10f};
-  const auto run = [&](const float* rows_of_x) {
-    const Device<float> out(count), scales(rows), norms(rows);
+  const auto run = [&](const float* rows_of_x, std::size_t shift) {
+    const Device<float> out(count + shift), scales(rows), norms(rows);
     const Device<std::int8_t> codes(count), book_codes(count);
     const auto type = ValueType::kFloat32;
-    cuda::rotate(rows_of_x, type, rows, tables, out.data, nullptr);
+    cuda::rotate(rows_of_x, type, rows, tables, out.data + shift, nullptr);
     cuda::quantize_activations(rows_of_x, type, rows, tables, nullptr, codes.data, scales.data,
                                nullptr);
     cuda::quantize_activations(rows_of_x, type, rows, tables, &codebook, book_codes.data,
                                norms.data, nullptr);
-    return std::make_tuple(out.host(), scales.host(), norms.host(), codes.host(),
-                           book_codes.host());
+    auto rotated = out.host();
+    rotated.erase(rotated.begin(), rotated.begin() + std::ptrdiff_t(shift));
+    return std::make_tuple(rotated, scales.host(), norms.host(), codes.host(), book_codes.host());
   };
   std::vector<float> shifted(1);
   shifted.insert(shifted.end(), x.begin(), x.end());
   const Device<float> device_x(x), device_shifted(shifted);
-  REQUIRE(run(device_x.data) == run(device_shifted.data + 1));
+  const auto expected = run(device_shifted.data + 1, 0);
+  REQUIRE(run(device_x.data, 0) == expected);
+  REQUIRE(run(device_x.data, 1) == expected);
 }
 
 void time_codec(int bits) {
@@ -257,11 +263,39 @@ int main() {
     test_codec(bits, TileOrder::kInputMajor);
     time_codec(bits);
   }
-  for (const int rows : {1, 7, 8, 9, 30, 64, 100, 200, 330}) {
+  // The library picks the shape of the blocks from the rows, the outputs and the GPU.
+  for (const int rows : {1, 7, 8, 9, 30, 64, 100, 200, 330, 600}) {
     for (int bits = 2; bits <= 4; ++bits) {
-      test_product(bits, TileOrder::kOutputMajor, rows);
-      test_product(bits, TileOrder::kInputMajor, rows);
+      for (const int outputs : {80, 1536, 8192}) {
+        test_product(bits, TileOrder::kOutputMajor, rows, outputs);
+        test_product(bits, TileOrder::kInputMajor, rows, outputs);
+      }
+      if (rows < 8) test_product(bits, TileOrder::kOutputMajor, rows, 80, 208, 4);
     }
+  }
+  // With these the cases take every kernel with every shape and size of its blocks that the library
+  // picks on V100, RTX 2080 Ti, 3090, 4060 Ti, 4090, 5090 and PRO 6000.
+  const int more[][2] = {
+      {1, 1920}, {1, 3840}, {1, 4736}, {1, 6784}, {1, 14208}, {1, 16512}, {1, 25600}, {1, 28672},
+      {8, 1920}, {8, 3840}, {8, 4736}, {8, 6784}, {8, 14208}, {8, 16512}, {8, 25600}, {8, 28672},
+      {16, 1920}, {16, 2304}, {16, 5504}, {16, 13184}, {16, 20736}, {16, 21248}, {16, 27648},
+      {16, 30720}, {16, 31744}, {32, 2304}, {32, 3584}, {32, 4736}, {32, 13184}, {32, 16384},
+      {32, 18816}, {100, 656}, {100, 16384}, {100, 25600}, {160, 816}, {160, 21120}, {200, 304},
+      {200, 848}, {512, 336}};
+  for (const auto& [rows, outputs] : more) {
+    for (int bits = 2; bits <= 4; ++bits) {
+      test_product(bits, TileOrder::kOutputMajor, rows, outputs);
+    }
+  }
+  // The kernels for the FP16 tensor cores of Volta pass their sums on after every 4096 inputs.
+  // These rows and outputs take both of them on V100.
+  test_product(4, TileOrder::kOutputMajor, 40, 2640, 4048);
+  test_product(4, TileOrder::kOutputMajor, 40, 2640, 8208);
+  test_product(4, TileOrder::kOutputMajor, 100, 2640, 8208);
+  // Enough random tiles for all windows of the format.
+  for (int bits = 2; bits <= 4; ++bits) {
+    test_product(bits, TileOrder::kOutputMajor, 1, 4096, 1040);
+    test_product(bits, TileOrder::kOutputMajor, 8, 4096, 1040);
   }
   REQUIRE(cuda::rotation_supported(48) && cuda::rotation_supported(48, 16));
   REQUIRE(!cuda::rotation_supported(48, 32) && !cuda::rotation_supported(48, 12));
@@ -281,5 +315,9 @@ int main() {
     test_rotation_kernels(8192, 8192, rows);
     test_rotation_kernels(17408, 1024, rows);
   }
+  // So many rows take other cells, or other stores, than a few.
+  test_rotation_kernels(1536, 512, 570);
+  test_rotation_kernels(2560, 512, 570);
+  test_rotation_kernels(24576, 8192, 260);
   std::puts("ok");
 }

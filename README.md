@@ -560,9 +560,13 @@ Exceptions:
 
 - Without Triton, as on Windows, the product with the tiles also takes more than 768
   rows, and INT4 AdaLN layers keep a dense BF16 weight.
-- NVIDIA GPUs before Ampere have no tensor cores for the INT8 GEMM. More than 8 rows
-  use a dense weight, decoded for each forward. Lloyd-Max layers without Triton or above
-  the limit below use packed kernels that need no tensor cores.
+- Triton does not compile the INT8 GEMM for NVIDIA GPUs before Ampere. There STQ layers
+  take the product with the tiles for every number of rows. On Volta (V100) more than
+  256 rows of FP16 inputs still use a dense weight, decoded for each forward, unless the
+  activations are absmax INT8. GPUs before Volta use it for more than 8 rows.
+- Lloyd-Max layers on GPUs before Ampere also use such a dense weight for more than 8
+  rows. Without Triton or above the limit below they use packed kernels that need no
+  tensor cores.
 - Without the native CPU library, CPU layers keep a dense copy of their weight.
 - Without the native CUDA library, Lloyd-Max layers decode a dense weight for each
   forward up to `ORBITQUANT_TRANSIENT_DEQUANT_MAX_MB` (512) of BF16 weight, and larger

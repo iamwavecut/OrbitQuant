@@ -3,7 +3,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # Before project(), which would choose Debug for MSVC.
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type")
 endif()
-project(orbitquant_stq VERSION 1.2.0 LANGUAGES CXX)
+project(orbitquant_stq VERSION 2.0.0 LANGUAGES CXX)
 
 option(ORBITQUANT_STQ_CUDA "Build the CUDA library (target orbitquant::stq_cuda)" OFF)
 option(ORBITQUANT_STQ_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
@@ -24,8 +24,8 @@ set(targets orbitquant_stq)
 
 if(ORBITQUANT_STQ_CUDA)
   if(PROJECT_IS_TOP_LEVEL AND NOT CMAKE_CUDA_ARCHITECTURES AND "$ENV{CUDAARCHS}" STREQUAL "")
-    # The tensor core kernels need 8.0, and the default of nvcc is older. The driver compiles the PTX
-    # of 8.0 for newer GPUs.
+    # The kernel for many rows needs 8.0, and the default of nvcc is older. The driver compiles the
+    # PTX of 8.0 for newer GPUs.
     set(CMAKE_CUDA_ARCHITECTURES 75-real 80)
   endif()
   enable_language(CUDA)
