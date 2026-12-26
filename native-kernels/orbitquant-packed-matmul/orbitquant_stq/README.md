@@ -81,8 +81,8 @@ whole number:
 | `int8_factor` | 46.545 | 46.545 | 32 |
 
 These widths have the encoders, the decoders and the device functions of `stq_tile.cuh`.
-`cuda::multiply` takes 2, 3, 4 and 5 bits. Compile the library with `ORBITQUANT_STQ_PRODUCT_BITS=4`
-if you do not need 5: the machine code of the products is then a quarter smaller.
+`cuda::multiply` takes 2, 3, 4 and 5 bits. If you do not need 5, set the CMake variable
+`ORBITQUANT_STQ_PRODUCT_BITS` to 4: the machine code of the products is then a quarter smaller.
 
 1. A 16x16 tile is a circular stream of 256 times the width bits in little-endian 32-bit words. Each
    word is read from its most significant bit.

@@ -32,7 +32,7 @@ from orbitquant.gptq import (
 )
 from orbitquant.kernels import cuda_stq, native_packed_matmul
 from orbitquant.kernels.mps import mps_metal_available
-from orbitquant.kernels.native_ops import matmul_stq, stq_width
+from orbitquant.kernels.native_ops import matmul_stq, stq_decode, stq_width
 from orbitquant.kernels.native_packed_matmul import (
     STQ_VOLTA_FP16_ROWS,
     dense_stq_product_is_faster,
@@ -988,3 +988,15 @@ def test_the_cuda_product_rejects_fractional_widths(width):
     scales = torch.ones(64, device="cuda")
     with pytest.raises(RuntimeError, match="2, 3 or 4 bits"):
         matmul_stq(x, scales[:2], packed, scales, bits=width, scale=1)
+
+
+@pytest.mark.skipif(not _native_cuda_product_available(), reason="native CUDA library required")
+def test_the_cuda_operations_reject_the_width_of_the_library_alone():
+    # orbitquant_stq has 5 bits; the operations of PyTorch have no kernels for them.
+    packed = torch.zeros(64 * 64 * 5 // 8, dtype=torch.uint8, device="cuda")
+    scales = torch.ones(64, device="cuda")
+    with pytest.raises(RuntimeError, match="weight width"):
+        stq_decode(packed, scales, 64, 64, bits=5)
+    x = torch.zeros(2, 64, dtype=torch.int8, device="cuda")
+    with pytest.raises(RuntimeError, match="2, 3 or 4 bits"):
+        matmul_stq(x, scales[:2], packed, scales, bits=5, scale=1)
