@@ -330,12 +330,21 @@ __global__ void encode_any_kernel(Format f, Codebook c, const float* weight, std
   }
 }
 
-// Each thread writes four consecutive inputs of one output.
-template <typename Value>
-__device__ __forceinline__ void decode_four(const Format f, const Codebook c,
-                                            const std::uint32_t* packed, std::int64_t rows,
-                                            std::int64_t columns, bool output_major, float factor,
-                                            Value* target) {
+// A width that the kernel gets at its launch, with its codebook.
+struct LaunchFormat : Format {
+  Codebook codebook;
+};
+__device__ __forceinline__ float decode_window(const LaunchFormat& f, std::uint32_t window,
+                                               int index) {
+  return decode_window(f.codebook, window, index);
+}
+
+// Each thread writes four consecutive inputs of one output. `F` is Format, known to the compiler,
+// or LaunchFormat.
+template <class F, typename Value>
+__device__ __forceinline__ void decode_four(const F f, const std::uint32_t* packed,
+                                            std::int64_t rows, std::int64_t columns,
+                                            bool output_major, float factor, Value* target) {
   const std::int64_t groups = columns * (kTile / 4);
   const std::int64_t at = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (at >= rows * kTile * groups) return;
@@ -350,7 +359,7 @@ __device__ __forceinline__ void decode_four(const Format f, const Codebook c,
     if (f.values_per_window == 1 || i % 2 == 0) {
       window = read_window(words, f, slot / f.values_per_window);
     }
-    const float value = decode_window(c, window, slot % f.values_per_window) * factor;
+    const float value = decode_window(f, window, slot % f.values_per_window) * factor;
     if constexpr (sizeof(Value) == 1) {
       values[i] = Value(__float2int_rn(value));
     } else {
@@ -371,16 +380,14 @@ template <int kBits, typename Value>
 __global__ void decode_kernel(const std::uint32_t* packed, std::int64_t rows, std::int64_t columns,
                               bool output_major, float factor, Value* target) {
   constexpr Format f = format(kBits);
-  constexpr Codebook c = codebook_constants(kBits);
-  decode_four(f, c, packed, rows, columns, output_major, factor, target);
+  decode_four(f, packed, rows, columns, output_major, factor, target);
 }
 
-// The same for a width that the kernel gets at its launch.
 template <typename Value>
-__global__ void decode_any_kernel(Format f, Codebook c, const std::uint32_t* packed,
+__global__ void decode_any_kernel(LaunchFormat f, const std::uint32_t* packed,
                                   std::int64_t rows, std::int64_t columns, bool output_major,
                                   float factor, Value* target) {
-  decode_four(f, c, packed, rows, columns, output_major, factor, target);
+  decode_four(f, packed, rows, columns, output_major, factor, target);
 }
 
 }  // namespace orbitquant::stq::cuda

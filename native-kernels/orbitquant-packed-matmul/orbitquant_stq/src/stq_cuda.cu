@@ -37,8 +37,8 @@ void launch_decode(const std::uint8_t* packed, std::int64_t outputs, std::int64_
     case 28: launch(decode_kernel<28, Value>); break;
     case 40: launch(decode_kernel<40, Value>); break;
     default:
-      decode_any_kernel<<<blocks, 256, 0, stream>>>(f, codebook_constants(bits), words, rows,
-                                                    columns, major, factor, target);
+      decode_any_kernel<<<blocks, 256, 0, stream>>>(LaunchFormat{f, codebook_constants(bits)},
+                                                    words, rows, columns, major, factor, target);
   }
   check(cudaGetLastError());
 }

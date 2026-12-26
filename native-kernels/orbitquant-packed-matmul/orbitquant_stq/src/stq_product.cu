@@ -8,8 +8,8 @@
 #include "orbitquant/stq.h"
 #include "orbitquant/stq_product.cuh"
 
-// The widest weights with kernels of their own, 4 or 5 bits. Without those for 5 bits the library is
-// smaller, and 5 bits take the kernels for any width.
+// The widest weights with kernels of their own, 4 or 5 bits. Without those for 5 bits the library
+// is smaller, and 5 bits take the kernels for any width.
 #ifndef ORBITQUANT_STQ_PRODUCT_BITS
 #define ORBITQUANT_STQ_PRODUCT_BITS 5
 #endif

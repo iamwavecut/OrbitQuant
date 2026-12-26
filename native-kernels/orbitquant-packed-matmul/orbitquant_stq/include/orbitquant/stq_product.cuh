@@ -356,7 +356,8 @@ __global__ void __launch_bounds__(Inputs::threads(kBands), Inputs::kBlocks)
   }
   int sums[kBands][kSums] = {};
   for (int g = part; g < groups; g += parts) {
-    typename Own::Words words[kBands][kGroupTiles];
+    // The words of the tiles, and then in their place the codes.
+    typename Own::Words codes[kBands][kGroupTiles];
     std::int64_t at = 0;
 #pragma unroll
     for (int i = 0; i < kGroupTiles; ++i) {
@@ -368,15 +369,21 @@ __global__ void __launch_bounds__(Inputs::threads(kBands), Inputs::kBlocks)
         at = (column < last ? column : last) * tiles.column_words;
       }
 #pragma unroll
-      for (int b = 0; b < kBands; ++b) words[b][i] = window.words(bands[b] + at);
+      for (int b = 0; b < kBands; ++b) codes[b][i] = window.words(bands[b] + at);
     }
     inputs.load(g);
 #pragma unroll
     for (int b = 0; b < kBands; ++b) {
-      uint2 codes[kGroupTiles];
+      if constexpr (kBits == kAnyWidth) {
+        uint2 band_codes[kGroupTiles];
 #pragma unroll
-      for (int i = 0; i < kGroupTiles; ++i) codes[i] = window.codes(words[b][i]);
-      inputs.multiply(sums[b], codes);
+        for (int i = 0; i < kGroupTiles; ++i) band_codes[i] = window.codes(codes[b][i]);
+        inputs.multiply(sums[b], band_codes);
+      } else {
+#pragma unroll
+        for (int i = 0; i < kGroupTiles; ++i) codes[b][i] = window.codes(codes[b][i]);
+        inputs.multiply(sums[b], codes[b]);
+      }
     }
   }
 #pragma unroll

@@ -1,6 +1,6 @@
-// What the tests expect of each width, on its own and not from the headers of the library: the rows of
-// sushi's tables (pair1-w16-v1 with two weights per window, spec1-w15 with one) and the squared error
-// of the encoder on N(0, 1) weights.
+// What the tests expect of each width, on its own and not from the headers of the library: the rows
+// of sushi's tables (pair1-w16-v1 with two weights per window, spec1-w15 with one) and the squared
+// error of the encoder on N(0, 1) weights.
 #pragma once
 
 #include <cstdint>

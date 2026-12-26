@@ -302,8 +302,8 @@ struct WarpWindow : LaneWindow<kBits> {
 struct AnyWidth {
   std::uint32_t multiplier, first_mask, second_mask, window_mask;
   int turn, tile_words, lane_bits;
-  // The windows of the slots 2 * i and 2 * i + 1 of a lane lie in the 32 bits that end after its bit
-  // ends[i]. The first of them ends `early[i]` bits before the second one.
+  // The windows of the slots 2 * i and 2 * i + 1 of a lane lie in the 32 bits that end after its
+  // bit ends[i]. The first of them ends `early[i]` bits before the second one.
   int ends[4], early[4];
   unsigned short factor;
   // For code of compute capability 6.1: the two halves of the masks and the factor for binary32.

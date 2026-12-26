@@ -7,7 +7,7 @@ project(orbitquant_stq VERSION 2.5.0 LANGUAGES CXX)
 
 option(ORBITQUANT_STQ_CUDA "Build the CUDA library (target orbitquant::stq_cuda)" OFF)
 set(ORBITQUANT_STQ_PRODUCT_BITS 5 CACHE STRING
-  "Widest weights with CUDA products of their own, 4 or 5 bits: those of 5 bits are a fifth of the code")
+  "Widest weights with CUDA products of their own: 5, or 4 for a smaller library")
 option(ORBITQUANT_STQ_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
 option(ORBITQUANT_STQ_INSTALL "Install the library and its CMake package" ${PROJECT_IS_TOP_LEVEL})
 

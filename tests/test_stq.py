@@ -49,16 +49,25 @@ BITS = (2, 3, 4)
 FRACTIONS = (1.5, 1.75, 2.5)  # widths without INT8 products
 ALL_BITS = (*BITS, *FRACTIONS)
 # Multiplier and masks per width, from the tables of https://github.com/beamivalice/sushi
-# (src/trellis_spec.zig at a1ffcba): pair1-w16-v1 at n = 24, 28, 32 and 40, spec1-w15 at n = 48,
-# 64 and 80. A pair1 row also has the rotation of the hash.
+# (src/trellis_spec.zig at a1ffcba): pair1-w16-v1 from 1.5 to less than 3 bits, spec1-w15 for the
+# others. A pair1 row also has the rotation of the hash. Widths outside ALL_BITS are only in
+# orbitquant_stq.
 SUSHI_ROWS = {
+    1: (0x84D1CF89, 0x8FE08947),
     1.5: (0x58F41BF3, 0x8ED78C13, 0x8EEE8C03, 3),
     1.75: (0x7AA2BE15, 0x8ED78C13, 0x8ECE8C03, 3),
     2: (0x3B22BE15, 0x8ED78C13, 0x8ECE8C03, 3),
+    2.25: (0x46C63E17, 0x8F9A8E6E, 0x8E258FFE, 19),
     2.5: (0x46C63E17, 0x8F9A8E6E, 0x8E258FFE, 19),
+    2.875: (0xF75D60FF, 0x8E6E8F9A, 0x8E258FFE, 19),
     3: (0x84181FB5, 0x8FE08F80),
+    3.5: (0x84081F73, 0x8FE08F80),
     4: (0x3FED4CEF, 0x8FF08FF0),
-    5: (0x8000387B, 0x8FE08FF7),  # only in orbitquant_stq
+    4.5: (0x80081B7B, 0x8FF48FC0),
+    5: (0x8000387B, 0x8FE08FF7),
+    6: (0xD0003751, 0x8FF98FFF),
+    7: (0xC00031F1, 0x8FFE8FFA),
+    8: (0x80003811, 0x8FFC8FFC),
 }
 FORMAT_TEXT = Path("native-kernels/orbitquant-packed-matmul/orbitquant_stq/README.md")
 
@@ -89,12 +98,12 @@ def _reference_tile(tile_bytes: bytes, bits: int) -> np.ndarray:
     for lane in range(32):
         for j in range(8):
             slot = 8 * lane + j
-            end = int(((slot | 1 if bits < 3 else slot) + 1) * bits)
+            multiplier, *masks = SUSHI_ROWS[bits]
+            end = int(((slot | 1 if len(masks) > 1 else slot) + 1) * bits)
             window = 0
             for at in range(end - 16, end):
                 window = window << 1 | stream[at % len(stream)]
-            multiplier, *masks = SUSHI_ROWS[bits]
-            if bits < 3:
+            if len(masks) > 1:
                 product, turn = window * multiplier & 0xFFFFFFFF, masks[2]
                 rotated = (product << turn | product >> (32 - turn)) & 0xFFFFFFFF
                 value = _half_pair(rotated & masks[1] if slot % 2 else product & masks[0])

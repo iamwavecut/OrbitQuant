@@ -46,8 +46,8 @@ struct Format {
   ORBITQUANT_STQ_HD constexpr int end(int step) const {
     return (step + 1) * rate() * values_per_window / 16;
   }
-  // Bits that a step adds to the stream. They differ by one between steps if the bits per window are
-  // no whole number: at 1.75 bits even steps add 3 and odd ones 4.
+  // Bits that a step adds to the stream. They differ by one between steps if the bits per window
+  // are no whole number: at 1.75 bits even steps add 3 and odd ones 4.
   ORBITQUANT_STQ_HD constexpr int fresh_bits(int step = 0) const {
     return end(step) - end(step - 1);
   }
