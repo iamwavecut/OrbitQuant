@@ -72,6 +72,12 @@ def _cuda_device() -> str:
     return "cuda"
 
 
+def _skip_too_wide_a_row(dim: int) -> None:
+    # Turing has 64 KB of shared memory for a block, Volta and Ampere have more.
+    if dim == 16384 and torch.cuda.get_device_capability() == (7, 5):
+        pytest.skip("a row does not fit into the shared memory of this GPU")
+
+
 def _runnable_cpu_isas() -> list[str]:
     machine = platform.machine().lower()
     capability = torch.backends.cpu.get_cpu_capability().upper()
@@ -623,6 +629,8 @@ def test_matmul_packed_w4a4_async_matches_sync_and_float_reference(
     weight_k_major: bool,
 ) -> None:
     device = _cuda_device()
+    if torch.cuda.get_device_capability(device) < (8, 0):
+        pytest.skip("more than 8 rows need compute capability 8.0")
     in_features = 256
     torch.manual_seed(0)
     activation_indices = torch.randint(0, 16, (rows, in_features), device=device, dtype=torch.uint8)
@@ -693,6 +701,7 @@ def test_quantize_activations_packed_w4_matches_torch_reference(
     threads: int,
 ) -> None:
     device = _cuda_device()
+    _skip_too_wide_a_row(dim)
     rows = 2
     x = torch.zeros((rows, dim), device=device, dtype=torch.bfloat16)
     x[0, 3] = 1
@@ -776,6 +785,7 @@ def test_quantize_activations_int8_matches_packed_codes(
     threads: int,
 ) -> None:
     device = _cuda_device()
+    _skip_too_wide_a_row(dim)
     x = torch.randn((2, dim), device=device, dtype=torch.bfloat16)
     permutation = torch.randperm(dim, device=device)
     signs = torch.where(

@@ -127,7 +127,8 @@ def test_wrong_sizes_are_refused():
         matmul_stq(x, ones[:3], packed, ones, bits=4, scale=1.0)
     rotation = RPBHRotation(256)
     tables = _tables(rotation)
-    with pytest.raises(ValueError, match="power of two that divides"):
+    # The type depends on the PyTorch version: 2.16 raises a RuntimeError.
+    with pytest.raises((ValueError, RuntimeError), match="power of two that divides"):
         rpbh_rotate(x.float(), *tables[:2], 48)
     with pytest.raises(RuntimeError, match="one contiguous int32 per input"):
         rpbh_rotate(x.float(), tables[0][:-1], *tables[1:])
