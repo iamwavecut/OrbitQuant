@@ -3,6 +3,7 @@
 import pytest
 import torch
 
+pytest.importorskip("triton")
 diffusers = pytest.importorskip("diffusers")
 if not hasattr(diffusers, "MiniMaxH3ImageTransformer2DModel"):
     pytest.skip("diffusers without MiniMaxH3ImageTransformer2DModel", allow_module_level=True)
