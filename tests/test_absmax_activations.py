@@ -9,6 +9,7 @@ from orbitquant.artifacts import (
     validate_orbitquant_artifact,
 )
 from orbitquant.config import OrbitQuantConfig
+from orbitquant.kernels.native_packed_matmul import has_low_precision_tensor_cores
 from orbitquant.layers import OrbitQuantLinear
 from orbitquant.modeling import quantize_linear_modules
 
@@ -172,7 +173,11 @@ def _cuda_triton_available():
     return True
 
 
-@pytest.mark.skipif(not _cuda_triton_available(), reason="CUDA with Triton required")
+def _triton_product_available():
+    return _cuda_triton_available() and has_low_precision_tensor_cores(torch.device("cuda"))
+
+
+@pytest.mark.skipif(not _triton_product_available(), reason="Triton and an Ampere GPU required")
 @pytest.mark.parametrize("weight_bits", [2, 4])
 @pytest.mark.parametrize("rows", [7, 4096])
 def test_cuda_absmax_int8_gemm_matches_the_reference(weight_bits, rows):
@@ -198,7 +203,7 @@ def test_cuda_absmax_int8_gemm_matches_the_reference(weight_bits, rows):
     assert float(error) < 2e-3
 
 
-@pytest.mark.skipif(not _cuda_triton_available(), reason="CUDA with Triton required")
+@pytest.mark.skipif(not _triton_product_available(), reason="Triton and an Ampere GPU required")
 @pytest.mark.parametrize("in_features", [3840, 9536])
 def test_cuda_absmax_int8_layer_applies_the_pre_rotation_once(in_features):
     torch.manual_seed(1)
