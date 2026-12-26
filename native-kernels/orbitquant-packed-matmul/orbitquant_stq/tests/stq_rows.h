@@ -1,0 +1,75 @@
+// What the tests expect of each width, on its own and not from the headers of the library: the rows of
+// sushi's tables (pair1-w16-v1 with two weights per window, spec1-w15 with one) and the squared error
+// of the encoder on N(0, 1) weights.
+#pragma once
+
+#include <cstdint>
+
+struct ExpectedWidth {
+  int rate, values;  // bits per 16 weights, weights per window
+  std::uint32_t multiplier, first, second;  // the masks of the two weights
+  int turn;
+  double error;
+
+  int bits() const { return rate % 16 == 0 ? rate / 16 : rate; }
+};
+
+constexpr ExpectedWidth kExpectedWidths[] = {
+    {16, 1, 0x84D1CF89u, 0x8FE08947u, 0x00000000u, 0, 0.268},
+    {18, 1, 0x84C1CF49u, 0x8FE48A47u, 0x00000000u, 0, 0.226},
+    {20, 1, 0x84D1CFE9u, 0x8FE08A47u, 0x00000000u, 0, 0.191},
+    {22, 1, 0x84D1CFC9u, 0x8FF08B67u, 0x00000000u, 0, 0.161},
+    {24, 2, 0x58F41BF3u, 0x8ED78C13u, 0x8EEE8C03u, 3, 0.136},
+    {26, 2, 0x58F41BF3u, 0x8ED78C13u, 0x8EEE8C03u, 3, 0.115},
+    {28, 2, 0x7AA2BE15u, 0x8ED78C13u, 0x8ECE8C03u, 3, 0.097},
+    {30, 2, 0x7B229E11u, 0x8ED78C13u, 0x8ECE8C03u, 3, 0.0818},
+    {32, 2, 0x3B22BE15u, 0x8ED78C13u, 0x8ECE8C03u, 3, 0.0691},
+    {34, 2, 0x46C63E17u, 0x8F9A8E6Eu, 0x8E258FFEu, 19, 0.0584},
+    {36, 2, 0x46C63E17u, 0x8F9A8E6Eu, 0x8E258FFEu, 19, 0.0493},
+    {38, 2, 0x46C63E17u, 0x8E6E8F9Au, 0x8E258FFEu, 19, 0.0417},
+    {40, 2, 0x46C63E17u, 0x8F9A8E6Eu, 0x8E258FFEu, 19, 0.0352},
+    {42, 2, 0xF75D60FFu, 0x8E6E8F9Au, 0x8E258FFEu, 19, 0.0297},
+    {44, 2, 0xF75D60FFu, 0x8E6E8F9Au, 0x8E258FFEu, 19, 0.0251},
+    {46, 2, 0xF75D60FFu, 0x8E6E8F9Au, 0x8E258FFEu, 19, 0.0213},
+    {48, 1, 0x84181FB5u, 0x8FE08F80u, 0x00000000u, 0, 0.0176},
+    {50, 1, 0x84081F75u, 0x8FFA8F72u, 0x00000000u, 0, 0.0149},
+    {52, 1, 0x84081F75u, 0x8FD68FD0u, 0x00000000u, 0, 0.0126},
+    {54, 1, 0x84241F27u, 0x8FFC8FC0u, 0x00000000u, 0, 0.0106},
+    {56, 1, 0x84081F73u, 0x8FE08F80u, 0x00000000u, 0, 0.00896},
+    {58, 1, 0x84081F75u, 0x8FBE8FF0u, 0x00000000u, 0, 0.00759},
+    {60, 1, 0x3FED4CEFu, 0x8FE08FE0u, 0x00000000u, 0, 0.00639},
+    {62, 1, 0x3FED4CEFu, 0x8FC18FF2u, 0x00000000u, 0, 0.00541},
+    {64, 1, 0x3FED4CEFu, 0x8FF08FF0u, 0x00000000u, 0, 0.00456},
+    {66, 1, 0x3FED4CEFu, 0x8FE28FF0u, 0x00000000u, 0, 0.00386},
+    {68, 1, 0x3FED4CEFu, 0x8FE08FE0u, 0x00000000u, 0, 0.00327},
+    {70, 1, 0x80081B7Bu, 0x8FF08FC8u, 0x00000000u, 0, 0.00276},
+    {72, 1, 0x80081B7Bu, 0x8FF48FC0u, 0x00000000u, 0, 0.00234},
+    {74, 1, 0x400036CBu, 0x8F448FFFu, 0x00000000u, 0, 0.00197},
+    {76, 1, 0x400036CBu, 0x8FE48FFFu, 0x00000000u, 0, 0.00166},
+    {78, 1, 0x400036CBu, 0x8F448FF9u, 0x00000000u, 0, 0.0014},
+    {80, 1, 0x8000387Bu, 0x8FE08FF7u, 0x00000000u, 0, 0.00119},
+    {82, 1, 0x8000387Bu, 0x8FC08FEEu, 0x00000000u, 0, 0.00101},
+    {84, 1, 0x80003779u, 0x8FE88FFEu, 0x00000000u, 0, 0.000852},
+    {86, 1, 0x80003779u, 0x8FC88FFCu, 0x00000000u, 0, 0.000722},
+    {88, 1, 0x80003779u, 0x8FCA8FFCu, 0x00000000u, 0, 0.000611},
+    {90, 1, 0x80003779u, 0x8FCC8FFEu, 0x00000000u, 0, 0.000518},
+    {92, 1, 0x80003879u, 0x8FFC8FEFu, 0x00000000u, 0, 0.00044},
+    {94, 1, 0x50003851u, 0x8FF98FFFu, 0x00000000u, 0, 0.000372},
+    {96, 1, 0xD0003751u, 0x8FF98FFFu, 0x00000000u, 0, 0.000314},
+    {98, 1, 0x50003851u, 0x8FF98FF6u, 0x00000000u, 0, 0.000267},
+    {100, 1, 0xD0003931u, 0x8FF98FFFu, 0x00000000u, 0, 0.000227},
+    {102, 1, 0xD0003931u, 0x8FF98FFAu, 0x00000000u, 0, 0.000193},
+    {104, 1, 0xD0003931u, 0x8FF48FFAu, 0x00000000u, 0, 0.000165},
+    {106, 1, 0x300031B1u, 0x8FFB8FFCu, 0x00000000u, 0, 0.000139},
+    {108, 1, 0x300031B1u, 0x8FFA8FFEu, 0x00000000u, 0, 0.000118},
+    {110, 1, 0x300031B1u, 0x8FFB8FFCu, 0x00000000u, 0, 9.96e-05},
+    {112, 1, 0xC00031F1u, 0x8FFE8FFAu, 0x00000000u, 0, 8.59e-05},
+    {114, 1, 0x400031F1u, 0x8FFE8FFEu, 0x00000000u, 0, 7.34e-05},
+    {116, 1, 0x400031F1u, 0x8FFE8FFEu, 0x00000000u, 0, 6.2e-05},
+    {118, 1, 0x40003931u, 0x8FFC8FFCu, 0x00000000u, 0, 5.27e-05},
+    {120, 1, 0x40003931u, 0x8FFC8FFCu, 0x00000000u, 0, 4.7e-05},
+    {122, 1, 0x40003931u, 0x8FF88FFEu, 0x00000000u, 0, 3.88e-05},
+    {124, 1, 0x40003931u, 0x8FF88FFCu, 0x00000000u, 0, 3.42e-05},
+    {126, 1, 0x80003811u, 0x8FFC8FFCu, 0x00000000u, 0, 2.76e-05},
+    {128, 1, 0x80003811u, 0x8FFC8FFCu, 0x00000000u, 0, 2.42e-05},
+};
