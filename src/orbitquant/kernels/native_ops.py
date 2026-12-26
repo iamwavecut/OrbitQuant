@@ -84,7 +84,7 @@ def stq_width(bits: int | float) -> int:
 def stq_encode_cpu(weight: torch.Tensor, bits: int | float) -> torch.Tensor:
     """Unit-variance float32 ``[out, in]`` weights -> packed STQ tiles."""
     if bits not in STQ_BITS or weight.ndim != 2 or any(size % 16 for size in weight.shape):
-        raise ValueError(f"STQ takes {STQ_BITS} bits and dimensions divisible by 16")
+        raise ValueError(f"no STQ tiles of {bits} bits and {tuple(weight.shape)} weights")
     packed = torch.empty(packed_bytes(weight.numel(), bits), dtype=torch.uint8, device="cpu")
     _ops("cpu").stq_encode_cpu(packed, weight.contiguous(), stq_width(bits))
     return packed
@@ -609,7 +609,7 @@ def matmul_stq(
     packed: torch.Tensor,
     row_scales: torch.Tensor,
     *,
-    bits: int,
+    bits: int | float,
     scale: float,
     bias: torch.Tensor | None = None,
     output_dtype: torch.dtype = torch.bfloat16,
@@ -637,7 +637,7 @@ def matmul_stq(
         bias is not None,
         workspace,
         scale,
-        bits,
+        stq_width(bits),
     )
     return out
 

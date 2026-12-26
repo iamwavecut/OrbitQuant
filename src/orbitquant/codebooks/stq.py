@@ -1,10 +1,11 @@
 """STQ (Sushi Trellis Quant) weight codes: 16x16 tiles of trellis-coded weights.
 
 A tile is a circular bit stream of ``256 * bits`` bits. A 16-bit window slides over it and every
-window position decodes to one weight (SPEC1, 3 and 4 bits) or two (PAIR1, up to 2.5 bits) through a
-multiplicative hash and a binary16 addition, so neighbouring weights share bits and the encoder
-(``orbitquant.trellis``) searches the best path instead of rounding each weight. The codebooks,
-the bit order and the slot order inside a tile are those of https://github.com/beamivalice/sushi.
+window position decodes to two weights (PAIR1, from 1.5 to less than 3 bits) or one (SPEC1, the
+other widths) through a multiplicative hash and a binary16 addition, so neighbouring weights share
+bits and the encoder (``orbitquant.trellis``) searches the best path instead of rounding each
+weight. The codebooks, the bit order and the slot order inside a tile are those of
+https://github.com/beamivalice/sushi.
 
 OrbitQuant stores tiles in ``[out / 16, in / 16]`` order. Sixteen output rows are therefore one
 contiguous run of ``16 * in * bits / 8`` bytes, the size of the same rows in the Lloyd-Max
@@ -22,29 +23,79 @@ import torch
 
 TILE = 16
 TILE_VALUES = TILE * TILE
-STQ_BITS = (1.5, 1.75, 2, 2.5, 3, 4)
-# The widths with INT8 products. A weight of another one is decoded for a dense product.
-STQ_INT8_BITS = (2, 3, 4)
-
 # Constants of the packed format, per weight width; orbitquant_stq (C++) holds the same ones.
-# HASH is the multiplier of a window, the masks of its values and the rotation of the hash for the
-# second one: the rows of sushi's tables pair1-w16-v1 (up to 2.5 bits) and spec1-w15 (3 and 4 bits),
-# which have one row per width.
-# UNIT_SCALE turns codebook units into weights of unit variance with the lowest squared error on
-# Gaussian weights, GAUSSIAN_NMSE is that error. INT8_FACTOR turns codebook units into INT8 codes.
-HASH = {
-    1.5: (0x58F41BF3, (0x8ED78C13, 0x8EEE8C03), 3),
-    1.75: (0x7AA2BE15, (0x8ED78C13, 0x8ECE8C03), 3),
-    2: (0x3B22BE15, (0x8ED78C13, 0x8ECE8C03), 3),
-    2.5: (0x46C63E17, (0x8F9A8E6E, 0x8E258FFE), 19),
-    3: (0x84181FB5, (0x8FE08F80,), 0),
-    4: (0x3FED4CEF, (0x8FF08FF0,), 0),
+# The first three are the multiplier of a window, the masks of its values and the rotation of the
+# hash for the second one: the rows of sushi's tables pair1-w16-v1 (from 1.5 to less than 3 bits)
+# and spec1-w15 (the other widths). Then the factor that turns codebook units into weights of unit
+# variance with the lowest squared error on Gaussian weights, the factor that turns codebook units
+# into INT8 codes, and the squared error on Gaussian weights.
+_WIDTHS = {
+    1: (0x84D1CF89, (0x8FE08947,), 0, 0.895, 48.53125, 0.268),
+    1.125: (0x84C1CF49, (0x8FE48A47,), 0, 0.905, 46.21875, 0.226),
+    1.25: (0x84D1CFE9, (0x8FE08A47,), 0, 0.93, 46.28125, 0.191),
+    1.375: (0x84D1CFC9, (0x8FF08B67,), 0, 0.93, 43.78125, 0.161),
+    1.5: (0x58F41BF3, (0x8ED78C13, 0x8EEE8C03), 3, 0.985, 46.545, 0.136),
+    1.625: (0x58F41BF3, (0x8ED78C13, 0x8EEE8C03), 3, 0.985, 46.59375, 0.115),
+    1.75: (0x7AA2BE15, (0x8ED78C13, 0x8ECE8C03), 3, 1.0, 46.545, 0.0969),
+    1.875: (0x7B229E11, (0x8ED78C13, 0x8ECE8C03), 3, 1.01, 46.71875, 0.0818),
+    2: (0x3B22BE15, (0x8ED78C13, 0x8ECE8C03), 3, 1.0325839, 46.545, 0.069),
+    2.125: (0x46C63E17, (0x8F9A8E6E, 0x8E258FFE), 19, 0.895, 36.0625, 0.0583),
+    2.25: (0x46C63E17, (0x8F9A8E6E, 0x8E258FFE), 19, 0.89, 36.0625, 0.0493),
+    2.375: (0x46C63E17, (0x8E6E8F9A, 0x8E258FFE), 19, 0.89, 36.0625, 0.0416),
+    2.5: (0x46C63E17, (0x8F9A8E6E, 0x8E258FFE), 19, 0.925, 32.0, 0.0352),
+    2.625: (0xF75D60FF, (0x8E6E8F9A, 0x8E258FFE), 19, 0.91, 36.0625, 0.0297),
+    2.75: (0xF75D60FF, (0x8E6E8F9A, 0x8E258FFE), 19, 0.915, 36.0625, 0.0251),
+    2.875: (0xF75D60FF, (0x8E6E8F9A, 0x8E258FFE), 19, 0.925, 36.0625, 0.0213),
+    3: (0x84181FB5, (0x8FE08F80,), 0, 0.867, 32.0, 0.0176),
+    3.125: (0x84081F75, (0x8FFA8F72,), 0, 0.875, 33.0625, 0.0149),
+    3.25: (0x84081F75, (0x8FD68FD0,), 0, 0.865, 32.5625, 0.0126),
+    3.375: (0x84241F27, (0x8FFC8FC0,), 0, 0.87, 32.40625, 0.0106),
+    3.5: (0x84081F73, (0x8FE08F80,), 0, 0.885, 33.15625, 0.00897),
+    3.625: (0x84081F75, (0x8FBE8FF0,), 0, 0.89, 32.5, 0.00758),
+    3.75: (0x3FED4CEF, (0x8FE08FE0,), 0, 0.89, 32.375, 0.00639),
+    3.875: (0x3FED4CEF, (0x8FC18FF2,), 0, 0.885, 32.5, 0.0054),
+    4: (0x3FED4CEF, (0x8FF08FF0,), 0, 0.8897471, 32.0, 0.00455),
+    4.125: (0x3FED4CEF, (0x8FE28FF0,), 0, 0.895, 32.25, 0.00385),
+    4.25: (0x3FED4CEF, (0x8FE08FE0,), 0, 0.915, 32.375, 0.00326),
+    4.375: (0x80081B7B, (0x8FF08FC8,), 0, 0.91, 32.4375, 0.00276),
+    4.5: (0x80081B7B, (0x8FF48FC0,), 0, 0.935, 32.46875, 0.00234),
+    4.625: (0x400036CB, (0x8F448FFF,), 0, 0.995, 33.46875, 0.00197),
+    4.75: (0x400036CB, (0x8FE48FFF,), 0, 1.0, 32.28125, 0.00166),
+    4.875: (0x400036CB, (0x8F448FF9,), 0, 1.025, 33.46875, 0.0014),
+    5: (0x8000387B, (0x8FE08FF7,), 0, 1.02, 32.0, 0.00118),
+    5.125: (0x8000387B, (0x8FC08FEE,), 0, 0.98, 32.5, 0.001),
+    5.25: (0x80003779, (0x8FE88FFE,), 0, 0.985, 32.09375, 0.000848),
+    5.375: (0x80003779, (0x8FC88FFC,), 0, 0.995, 32.375, 0.000718),
+    5.5: (0x80003779, (0x8FCA8FFC,), 0, 1.03, 32.375, 0.000608),
+    5.625: (0x80003779, (0x8FCC8FFE,), 0, 1.0, 32.375, 0.000515),
+    5.75: (0x80003879, (0x8FFC8FEF,), 0, 1.005, 32.28125, 0.000436),
+    5.875: (0x50003851, (0x8FF98FFF,), 0, 1.005, 32.125, 0.000368),
+    6: (0xD0003751, (0x8FF98FFF,), 0, 1.005, 32.0, 0.000311),
+    6.125: (0x50003851, (0x8FF98FF6,), 0, 1.045, 32.125, 0.000264),
+    6.25: (0xD0003931, (0x8FF98FFF,), 0, 1.025, 32.25, 0.000224),
+    6.375: (0xD0003931, (0x8FF98FFA,), 0, 1.045, 32.28125, 0.00019),
+    6.5: (0xD0003931, (0x8FF48FFA,), 0, 1.025, 32.34375, 0.000162),
+    6.625: (0x300031B1, (0x8FFB8FFC,), 0, 1.045, 32.0625, 0.000137),
+    6.75: (0x300031B1, (0x8FFA8FFE,), 0, 1.045, 32.09375, 0.000116),
+    6.875: (0x300031B1, (0x8FFB8FFC,), 0, 1.105, 32.0625, 9.84e-05),
+    7: (0xC00031F1, (0x8FFE8FFA,), 0, 1.045, 31.96875, 8.35e-05),
+    7.125: (0x400031F1, (0x8FFE8FFE,), 0, 1.045, 31.9375, 7.11e-05),
+    7.25: (0x400031F1, (0x8FFE8FFE,), 0, 1.065, 31.9375, 6.02e-05),
+    7.375: (0x40003931, (0x8FFC8FFC,), 0, 1.085, 32.28125, 5.13e-05),
+    7.5: (0x40003931, (0x8FFC8FFC,), 0, 1.045, 32.28125, 4.49e-05),
+    7.625: (0x40003931, (0x8FF88FFE,), 0, 1.085, 32.25, 3.73e-05),
+    7.75: (0x40003931, (0x8FF88FFC,), 0, 1.065, 32.28125, 3.24e-05),
+    7.875: (0x80003811, (0x8FFC8FFC,), 0, 1.105, 32.1875, 2.68e-05),
 }
-UNIT_SCALE = {1.5: 0.985, 1.75: 1.0, 2: 1.0325839, 2.5: 0.925, 3: 0.867, 4: 0.8897471}
-GAUSSIAN_NMSE = {1.5: 0.1363, 1.75: 0.0969, 2: 0.0690, 2.5: 0.0352, 3: 0.0176, 4: 0.0046}
+# Every multiple of 1/8 bit from 1 to less than 8. The format also has 8 bits, but the INT8 products
+# round a weight to one of 255 values, and rounding it once is more accurate than twice.
+STQ_BITS = tuple(_WIDTHS)
+HASH = {bits: row[:3] for bits, row in _WIDTHS.items()}
+UNIT_SCALE = {bits: row[3] for bits, row in _WIDTHS.items()}
+INT8_FACTOR = {bits: row[4] for bits, row in _WIDTHS.items()}
+GAUSSIAN_NMSE = {bits: row[5] for bits, row in _WIDTHS.items()}
 # Weights that the portable decoder expands at once.
 _DECODE_VALUES = 1 << 22
-INT8_FACTOR = {1.5: 46.545, 1.75: 46.545, 2: 46.545, 2.5: 32.0, 3: 32.0, 4: 32.0}
 
 
 @dataclass(frozen=True)
@@ -61,7 +112,8 @@ class STQCodebook:
 
     @property
     def fresh_bits(self) -> int:
-        """Bits a window adds to the stream. At 1.75 bits windows add 3 and 4 in turn: this is 3."""
+        """Bits the first window adds to the stream. Others add one more if the bits of a window
+        are no whole number: at 1.75 bits windows add 3 and 4 in turn."""
         return self.ends[0]
 
     @property
@@ -103,7 +155,7 @@ def _half_sum(products: np.ndarray) -> np.ndarray:
 @cache
 def get_stq_codebook(bits: int | float) -> STQCodebook:
     if bits not in STQ_BITS:
-        raise ValueError(f"STQ weights support {STQ_BITS} bits, got {bits}")
+        raise ValueError(f"STQ weights have a multiple of 1/8 bit from 1 to 7.875 bits, got {bits}")
     multiplier, masks, turn = HASH[bits]
     window_bits = 14 + len(masks)
     products = np.arange(1 << window_bits, dtype=np.uint32) * np.uint32(multiplier)
@@ -199,7 +251,6 @@ def stq_row_fit(weight: torch.Tensor, decoded: torch.Tensor) -> torch.Tensor:
 
 __all__ = [
     "STQ_BITS",
-    "STQ_INT8_BITS",
     "STQCodebook",
     "TILE",
     "decode_stq",

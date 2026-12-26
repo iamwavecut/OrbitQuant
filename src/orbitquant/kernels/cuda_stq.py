@@ -14,15 +14,35 @@ from functools import cache
 
 import torch
 
-from orbitquant.codebooks.stq import TILE, UNIT_SCALE, STQCodebook, packed_bytes
+from orbitquant.codebooks.stq import HASH, TILE, UNIT_SCALE, STQCodebook, packed_bytes
 from orbitquant.kernels.native_ops import stq_width
 from orbitquant.kernels.provision import kernel_source_root
 
 logger = logging.getLogger(__name__)
 
 _THREADS = 512
-# More tiles than a GPU searches at once; each needs up to 1 MiB for its back pointers.
+# The widths (``stq_width``) with a search of their own, which is faster than the one for any width.
+_OWN_SEARCH = (2, 3, 4, 5, 24, 28, 40)
+# Costs of the search for any width that fit into the shared memory: kSharedCosts of the library.
+_SHARED_COSTS = 4096
+# More tiles than a GPU searches at once; each needs up to 4 MiB for its back pointers.
 _MAX_TILES = 1024
+
+
+class _Format(ctypes.Structure):
+    _fields_ = [
+        ("bits", ctypes.c_int),
+        ("window_bits", ctypes.c_int),
+        ("values_per_window", ctypes.c_int),
+    ]
+
+
+class _Codebook(ctypes.Structure):
+    _fields_ = [
+        ("multiplier", ctypes.c_uint32),
+        ("masks", ctypes.c_uint32 * 2),
+        ("turn", ctypes.c_int),
+    ]
 
 
 def _load(names: tuple[str, ...]) -> ctypes.CDLL:
@@ -47,6 +67,12 @@ def _nvrtc() -> ctypes.CDLL:
     return _load((f"libnvrtc.so.{major}", f"libnvrtc.so.{major}.2", "libnvrtc.so"))
 
 
+def _search_width(bits: int | float) -> int | None:
+    """What :func:`_compile` takes for this width: None is the search for any width."""
+    width = stq_width(bits)
+    return width if width in _OWN_SEARCH else None
+
+
 def _check(status: int, what: str) -> None:
     if status:
         raise RuntimeError(f"STQ CUDA search: {what} failed with code {status}")
@@ -64,11 +90,12 @@ def _source() -> str:
 
 
 @cache
-def _compile(width: int, architecture: str) -> tuple[bytes, bytes]:
-    """Cubin and mangled name of the encoder of one ``stq_width``."""
+def _compile(width: int | None, architecture: str) -> tuple[bytes, bytes]:
+    """Cubin and mangled name of the encoder of one ``stq_width``, or of the one for any width."""
     nvrtc = _nvrtc()
     program = ctypes.c_void_p()
-    expression = f"orbitquant::stq::cuda::encode_kernel<{width}>".encode()
+    kernel = "encode_any_kernel<>" if width is None else f"encode_kernel<{width}>"
+    expression = f"orbitquant::stq::cuda::{kernel}".encode()
     _check(
         nvrtc.nvrtcCreateProgram(
             ctypes.byref(program), _source().encode(), b"orbitquant_stq.cu", 0, None, None
@@ -99,7 +126,7 @@ def _compile(width: int, architecture: str) -> tuple[bytes, bytes]:
 
 
 @cache
-def _kernel(width: int, device: int) -> ctypes.c_void_p:
+def _kernel(width: int | None, device: int) -> ctypes.c_void_p:
     major, minor = torch.cuda.get_device_capability(device)
     binary, name = _compile(width, f"sm_{major}{minor}")
     module, function = ctypes.c_void_p(), ctypes.c_void_p()
@@ -142,18 +169,29 @@ def encode_stq_with_cuda(weight: torch.Tensor, codebook: STQCodebook) -> torch.T
     outputs, inputs = weight.shape
     rows, columns = outputs // TILE, inputs // TILE
     tiles, bits, device = rows * columns, codebook.bits, weight.device
-    steps = codebook.windows_per_tile
-    tile_bytes = steps << (codebook.window_bits - codebook.fresh_bits)
+    prefixes = 1 << (codebook.window_bits - codebook.fresh_bits)
+    own_search = _search_width(bits) is not None
+    tile_bytes = codebook.windows_per_tile * prefixes
+    if not own_search and prefixes > _SHARED_COSTS:
+        tile_bytes += 8 * prefixes
     batch = min(tiles, search_batch(device, tile_bytes))
     with torch.cuda.device(device):
-        kernel = _kernel(stq_width(bits), device.index)
+        kernel = _kernel(_search_width(bits), device.index)
+        leading = ()
+        if not own_search:
+            multiplier, masks, turn = HASH[bits]
+            leading = (
+                _Format(stq_width(bits), codebook.window_bits, codebook.values_per_window),
+                _Codebook(multiplier, (masks[0], masks[-1]), turn),
+            )
         packed = torch.empty(
             packed_bytes(outputs * inputs, bits), dtype=torch.uint8, device=device
         )
-        choices = torch.empty(batch * tile_bytes, dtype=torch.uint8, device=device)
+        workspace = torch.empty(batch * tile_bytes, dtype=torch.uint8, device=device)
         stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
         for first in range(0, tiles, batch):
             values = (
+                *leading,
                 ctypes.c_void_p(weight.data_ptr()),
                 ctypes.c_int64(inputs),
                 ctypes.c_int64(rows),
@@ -162,7 +200,7 @@ def encode_stq_with_cuda(weight: torch.Tensor, codebook: STQCodebook) -> torch.T
                 ctypes.c_bool(True),
                 ctypes.c_float(1.0 / UNIT_SCALE[bits]),
                 ctypes.c_void_p(packed.data_ptr()),
-                ctypes.c_void_p(choices.data_ptr()),
+                ctypes.c_void_p(workspace.data_ptr()),
             )
             arguments = (ctypes.c_void_p * len(values))(*(ctypes.addressof(v) for v in values))
             blocks = min(batch, tiles - first)

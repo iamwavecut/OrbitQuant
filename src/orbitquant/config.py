@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
+from orbitquant.codebooks.lloyd_max import LLOYD_MAX_BITS
 from orbitquant.codebooks.stq import STQ_BITS, weight_width
 
 try:
@@ -18,8 +19,9 @@ except Exception:
             """Fallback used when Hugging Face quantization mixins are unavailable."""
 
 
-_SUPPORTED_BITS = {2, 3, 4, 6, 8}
+_SUPPORTED_BITS = set(LLOYD_MAX_BITS)
 _SUPPORTED_WEIGHT_BITS = _SUPPORTED_BITS.union(STQ_BITS)
+_STQ_RANGE = "a multiple of 1/8 bit from 1 to less than 8"
 _SUPPORTED_RUNTIME_MODES = {
     "auto_fused",
     "dequant_bf16",
@@ -59,8 +61,9 @@ _SUPPORTED_ACTIVATION_QUANTIZERS = {"lloyd_max", "absmax_int8"}
 _SUPPORTED_WEIGHT_QUANTIZERS = {"lloyd_max", "stq"}
 _SUPPORTED_ADALN_SCALES = {"absmax", "mse"}
 _MAX_OUTLIER_CHANNELS = 64
-# Formats that this version reads: 1 has Lloyd-Max weights, 2 (from 0.20 on) has STQ weights.
-ARTIFACT_FORMAT_VERSION = 2
+# Formats that this version reads: 1 has Lloyd-Max weights, 2 (from 0.20 on) has STQ weights. In 3
+# the 6-bit weights of a package with STQ are STQ tiles too, not Lloyd-Max codes.
+ARTIFACT_FORMAT_VERSION = 3
 
 
 class _QuantMethodName(str):
@@ -107,10 +110,11 @@ class OrbitQuantConfig(QuantizationConfigMixin):
     # "lloyd_max" is the paper's weight codebook: every weight rounds to the nearest
     # centroid. "stq" codes 16x16 tiles of the same rotated weights as trellis paths
     # (orbitquant.codebooks.stq): the packed size is the same and the squared weight error
-    # is 1.7 to 2.1 times lower at 2 to 4 bits, but quantization runs a trellis search. "auto"
-    # (default) resolves to "stq" when weight_bits is 2, 3 or 4 and to "lloyd_max" above.
-    # Projections of other widths or with a dimension not divisible by 16 keep Lloyd-Max
-    # codes. Loaded artifacts without the field are read as "lloyd_max".
+    # is 1.7 to 2.1 times lower at 2 to 4 bits, but quantization runs a trellis search. STQ takes
+    # every multiple of 1/8 bit from 1 to less than 8 bits. "auto" (default) resolves to
+    # "lloyd_max" if all weights have 8 bits and to "stq" otherwise. Projections of 8 bits or with
+    # a dimension not divisible by 16 keep Lloyd-Max codes. Loaded artifacts without the field
+    # are read as "lloyd_max".
     weight_quantizer: str = "auto"
     weight_pack_dtype: str = "uint8"
     target_policy: str = "auto"
@@ -148,8 +152,9 @@ class OrbitQuantConfig(QuantizationConfigMixin):
     # Opt-in, calibration-derived: weight bits per exact module name, in place of weight_bits and
     # of the low-bit protection. orbitquant.calibration.plan_bits makes them for one size limit.
     module_bits: dict[str, int | float] = field(default_factory=dict)
-    # Set by ``to_dict`` from the weight format. A reader refuses a version above its own.
-    artifact_format_version: int = 1
+    # ``to_dict`` writes the lowest version that describes the weights. A reader refuses a version
+    # above its own.
+    artifact_format_version: int = field(default=ARTIFACT_FORMAT_VERSION, compare=False)
     runtime_mode: str = "auto_fused"
     activation_kernel_backend: str = "auto"
     packed_matmul_block_m: int = 64
@@ -182,7 +187,7 @@ class OrbitQuantConfig(QuantizationConfigMixin):
 
     def __post_init__(self) -> None:
         if self.weight_bits not in _SUPPORTED_WEIGHT_BITS:
-            raise ValueError(f"weight_bits must be one of {sorted(_SUPPORTED_WEIGHT_BITS)}")
+            raise ValueError(f"weight_bits must be 8 or {_STQ_RANGE}, got {self.weight_bits}")
         self.weight_bits = weight_width(self.weight_bits)
         if self.activation_bits not in _SUPPORTED_BITS:
             raise ValueError(f"activation_bits must be one of {sorted(_SUPPORTED_BITS)}")
@@ -217,7 +222,8 @@ class OrbitQuantConfig(QuantizationConfigMixin):
         self.module_bits = {str(k): weight_width(v) for k, v in self.module_bits.items()}
         widths = {self.weight_bits, *self.module_bits.values()}
         if not _SUPPORTED_WEIGHT_BITS.issuperset(widths):
-            raise ValueError(f"module_bits must be widths of {sorted(_SUPPORTED_WEIGHT_BITS)}")
+            wrong = sorted(widths - _SUPPORTED_WEIGHT_BITS)
+            raise ValueError(f"module_bits must be 8 or {_STQ_RANGE}, got {wrong}")
         if self.weight_quantizer == "auto":
             self.weight_quantizer = "lloyd_max" if widths.isdisjoint(STQ_BITS) else "stq"
         if self.weight_quantizer not in _SUPPORTED_WEIGHT_QUANTIZERS:
@@ -229,7 +235,8 @@ class OrbitQuantConfig(QuantizationConfigMixin):
             # the width before.
             self.weight_quantizer = "lloyd_max"
         if self.weight_quantizer != "stq" and not _SUPPORTED_BITS.issuperset(widths):
-            raise ValueError("widths of 1.5, 1.75 and 2.5 bits need weight_quantizer='stq'")
+            wrong = sorted(widths - _SUPPORTED_BITS)
+            raise ValueError(f"widths of {wrong} bits need weight_quantizer='stq'")
         if self.weight_pack_dtype.lower() not in _SUPPORTED_WEIGHT_PACK_DTYPES:
             raise ValueError("weight_pack_dtype must be 'uint8'")
         if self.adaln_policy not in _SUPPORTED_ADALN_POLICIES:
@@ -309,8 +316,20 @@ class OrbitQuantConfig(QuantizationConfigMixin):
             del values["weight_quantizer"]
         if not self.module_bits:
             del values["module_bits"]  # OrbitQuant 0.22 and older reject the key
-        values["artifact_format_version"] = 2 if self.weight_quantizer == "stq" else 1
+        values["artifact_format_version"] = 1
+        if self.weight_quantizer == "stq":
+            tiles = self._may_have_6_bits() and self.stores_stq(6)
+            values["artifact_format_version"] = 3 if tiles else 2
         return values
+
+    def _may_have_6_bits(self) -> bool:
+        return 6 in {self.weight_bits, self.lowbit_protected_bits, *self.module_bits.values()}
+
+    def stores_stq(self, bits: int | float) -> bool:
+        """Whether weights of this width are STQ tiles where the projection allows them."""
+        if self.weight_quantizer != "stq" or bits not in STQ_BITS:
+            return False
+        return bits != 6 or self.artifact_format_version >= 3
 
     def to_diff_dict(self) -> dict[str, Any]:
         return self.to_dict()
@@ -327,7 +346,10 @@ class OrbitQuantConfig(QuantizationConfigMixin):
         values = dict(data)
         values.pop("_class_name", None)
         values.pop("_diffusers_version", None)
-        version = int(values.get("artifact_format_version", 1))
+        # Every artifact with STQ weights states its version. A dict that names a weight quantizer
+        # without one comes from a user.
+        latest = ARTIFACT_FORMAT_VERSION if "weight_quantizer" in values else 1
+        version = int(values.setdefault("artifact_format_version", latest))
         unknown = sorted(values.keys() - {option.name for option in fields(cls)})
         if version > ARTIFACT_FORMAT_VERSION or unknown:
             detail = f"format {version}" + (f", unknown options {unknown}" if unknown else "")
@@ -349,4 +371,9 @@ class OrbitQuantConfig(QuantizationConfigMixin):
         values.setdefault("rotation_rounds", 1)
         values.setdefault("activation_quantizer", "lloyd_max")
         values.setdefault("weight_quantizer", "lloyd_max")
-        return cls(**values)
+        config = cls(**values)
+        if not config._may_have_6_bits():
+            # The versions differ only in 6-bit weights. A later change of this configuration to
+            # 6 bits is for a new model.
+            config.artifact_format_version = ARTIFACT_FORMAT_VERSION
+        return config

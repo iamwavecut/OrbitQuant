@@ -188,7 +188,8 @@ STQ_DIRECT_ROWS = 8
 # rows, is faster than decoding the whole weight for the Triton GEMM (RTX 4060 Ti).
 STQ_NATIVE_ROWS = 768
 # Up to this many rows the CUDA library is faster than the dense FP16 product on V100. With absmax
-# INT8 activations it is faster for any number of rows.
+# INT8 activations it is faster for any number of rows. Only 2, 3 and 4 bits have FP16 kernels for
+# Volta in the library; half as many rows of the other widths are the limit.
 STQ_VOLTA_FP16_ROWS = 256
 
 
@@ -205,7 +206,7 @@ def native_stq_product_available(rows: int, device: torch.device) -> bool:
 
 
 def dense_stq_product_is_faster(
-    rows: int, dtype: torch.dtype, absmax: bool, device: torch.device
+    rows: int, dtype: torch.dtype, absmax: bool, device: torch.device, bits: int | float
 ) -> bool:
     """Whether PyTorch decodes STQ tiles and multiplies by the dense weight in less time than the
     CUDA library multiplies by the tiles. Never on GPUs with tensor cores for INT8 (Turing)."""
@@ -217,7 +218,8 @@ def dense_stq_product_is_faster(
     if capability < (7, 0):
         return True
     # Volta multiplies only FP16 on tensor cores, and PyTorch multiplies BF16 and FP32 without them.
-    return dtype == torch.float16 and not absmax and rows > STQ_VOLTA_FP16_ROWS
+    limit = STQ_VOLTA_FP16_ROWS if bits in (2, 3, 4) else STQ_VOLTA_FP16_ROWS // 2
+    return dtype == torch.float16 and not absmax and rows > limit
 
 
 def native_rotation_available(dim: int, block: int, device: torch.device) -> bool:
@@ -282,7 +284,7 @@ def matmul_stq_with_native_cuda_kernel(
     packed: torch.Tensor,
     row_scales: torch.Tensor,
     *,
-    bits: int,
+    bits: int | float,
     scale: float,
     bias: torch.Tensor | None = None,
     output_dtype: torch.dtype = torch.bfloat16,

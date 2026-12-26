@@ -117,7 +117,8 @@ if(ORBITQUANT_CUDA)
     orbitquant_stq/src/stq_product.cu)
   target_include_directories(orbitquant_cuda PRIVATE
     torch-ext orbitquant_stq/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  # USE_CUDA opens the CUDA part of the stable headers. matmul_stq takes up to 4 bits.
+  # USE_CUDA opens the CUDA part of the stable headers. Products of 5 bits use the kernel for any
+  # width.
   target_compile_definitions(orbitquant_cuda PRIVATE CUDA_KERNEL USE_CUDA
     ORBITQUANT_STQ_PRODUCT_BITS=4)
   find_library(torch_cuda_library torch_cuda PATHS ${ORBITQUANT_TORCH_DIR}/lib NO_DEFAULT_PATH)

@@ -69,7 +69,9 @@ _MINIMUM_VERSION = {"stq": "0.20.0", "lloyd_max": "0.16.0"}
 
 def _minimum_version(manifest: OrbitQuantManifest) -> str:
     widths = {manifest.weight_bits, *manifest.module_bits.values()}
-    if manifest.planned_module_bits or any(width != int(width) for width in widths):
+    if manifest.weight_quantizer == "stq" and not widths <= {2, 3, 4, 8}:
+        return manifest.orbitquant_version  # other widths came to STQ one release after another
+    if manifest.planned_module_bits:
         return manifest.orbitquant_version  # earlier releases may reject the configuration
     return _MINIMUM_VERSION[manifest.weight_quantizer]
 
