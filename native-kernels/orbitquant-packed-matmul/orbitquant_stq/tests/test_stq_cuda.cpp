@@ -266,7 +266,7 @@ int main() {
     time_codec(bits);
   }
   // The library picks the shape of the blocks from the rows, the outputs and the GPU.
-  for (const int rows : {1, 7, 8, 9, 30, 64, 100, 200, 330, 600}) {
+  for (const int rows : {1, 3, 7, 8, 9, 30, 64, 100, 200, 330, 600}) {
     for (int bits = 2; bits <= 4; ++bits) {
       for (const int outputs : {80, 1536, 8192}) {
         test_product(bits, TileOrder::kOutputMajor, rows, outputs);

@@ -40,7 +40,7 @@ FetchContent_Declare(orbitquant_stq
 FetchContent_MakeAvailable(orbitquant_stq)
 ```
 
-Or install it and use `find_package(orbitquant_stq 2.2 REQUIRED)`:
+Or install it and use `find_package(orbitquant_stq 2.3 REQUIRED)`:
 
 ```bash
 cmake -S . -B build -DORBITQUANT_STQ_CUDA=ON
@@ -149,7 +149,8 @@ add the product with their BF16 columns.
 The kernels run from compute capability 6.0 on. `cuda::multiply` picks a kernel and the shape of its
 blocks from the rows, the outputs, the bits and the GPU. More than one row takes tensor cores from
 7.5 (Turing) on. More than 32 rows take the FP16 tensor cores of 7.0 (Volta) if that is faster, and
-many rows take another kernel from 8.0 (Ampere) on. All this needs code for these generations in the
+many rows take another kernel from 8.0 (Ampere) on. GPUs of 6.1 (GeForce GTX 10, Tesla P40) decode
+without FP16 instructions, which are slow there. All this needs code for these generations in the
 library. nvcc 13 takes 7.5 by default: put 80 or newer into `CMAKE_CUDA_ARCHITECTURES` of your
 project, and 120 for Blackwell.
 
