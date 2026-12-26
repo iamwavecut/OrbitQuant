@@ -3,9 +3,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # Before project(), which would choose Debug for MSVC.
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type")
 endif()
-project(orbitquant_stq VERSION 2.3.0 LANGUAGES CXX)
+project(orbitquant_stq VERSION 2.4.0 LANGUAGES CXX)
 
 option(ORBITQUANT_STQ_CUDA "Build the CUDA library (target orbitquant::stq_cuda)" OFF)
+set(ORBITQUANT_STQ_PRODUCT_BITS 5 CACHE STRING
+  "Widest weights of the CUDA products, 4 or 5 bits: the products of 5 bits are a quarter of the code")
 option(ORBITQUANT_STQ_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
 option(ORBITQUANT_STQ_INSTALL "Install the library and its CMake package" ${PROJECT_IS_TOP_LEVEL})
 
@@ -36,6 +38,8 @@ if(ORBITQUANT_STQ_CUDA)
   set_target_properties(orbitquant_stq_cuda PROPERTIES
     EXPORT_NAME stq_cuda POSITION_INDEPENDENT_CODE ON)
   target_compile_features(orbitquant_stq_cuda PUBLIC cxx_std_17 cuda_std_17)
+  target_compile_definitions(orbitquant_stq_cuda PRIVATE
+    ORBITQUANT_STQ_PRODUCT_BITS=${ORBITQUANT_STQ_PRODUCT_BITS})
   # The runtime of the project's own CUDA code: its choice, or what nvcc links by default.
   set(cuda_runtime "${CMAKE_CUDA_RUNTIME_LIBRARY}")
   if(NOT cuda_runtime)

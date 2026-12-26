@@ -41,7 +41,7 @@ double half_pair(std::uint32_t p) {
   return round_to_half(half_to_double(p & 0xFFFF) + half_to_double(p >> 16)) * 4096.0;
 }
 
-constexpr int kWidths[] = {2, 3, 4, 24, 28, 40};
+constexpr int kWidths[] = {2, 3, 4, 5, 24, 28, 40};
 
 // The rows of sushi's tables: bits per 16 weights, multiplier, turn and masks of the two values.
 struct Pair {
@@ -82,8 +82,10 @@ void reference_tile(const std::uint8_t* bytes, int bits, double (&tile)[16][16])
                     : half_pair((p << pair->turn | p >> (32 - pair->turn)) & pair->second);
       } else if (bits == 3) {
         value = half_pair((window & 0x7FFF) * 0x84181FB5u & 0x8FE08F80u);
-      } else {
+      } else if (bits == 4) {
         value = half_pair((window & 0x7FFF) * 0x3FED4CEFu & 0x8FF08FF0u);
+      } else {
+        value = half_pair((window & 0x7FFF) * 0x8000387Bu & 0x8FE08FF7u);
       }
       const int inputs[4] = {0, 1, 8, 9};
       tile[lane / 4 + 8 * (j / 4)][2 * (lane % 4) + inputs[j % 4]] = value;
@@ -106,6 +108,11 @@ void test_codebook_vectors() {
     if (w < 32768) {
       REQUIRE(decode_window(format(3), w, 0) == half_pair(w * 0x84181FB5u & 0x8FE08F80u));
       REQUIRE(decode_window(format(4), w, 0) == half_pair(w * 0x3FED4CEFu & 0x8FF08FF0u));
+      REQUIRE(decode_window(format(5), w, 0) == half_pair(w * 0x8000387Bu & 0x8FE08FF7u));
+      for (const int bits : {3, 4, 5}) {
+        REQUIRE(std::fabs(std::round(decode_window(format(bits), w, 0) * int8_factor(bits))) <=
+                127.0f);
+      }
     }
   }
 }
@@ -180,10 +187,10 @@ void test_decode_tile(int bits) {
   std::mt19937 rng(11);
   std::vector<bool> seen(std::size_t(1) << f.window_bits);
   for (int tile = 0; tile < 8000; ++tile) {
-    std::uint32_t words[32];
+    std::uint32_t words[40];
     for (auto& word : words) word = rng();
-    std::uint8_t bytes[128];
-    for (int i = 0; i < 128; ++i) bytes[i] = std::uint8_t(words[i / 4] >> (8 * (i % 4)));
+    std::uint8_t bytes[160];
+    for (int i = 0; i < 160; ++i) bytes[i] = std::uint8_t(words[i / 4] >> (8 * (i % 4)));
     std::int16_t values[16 * 20];
     decode_tile(bytes, bits, values, 20);
     for (int slot = 0; slot < kTileValues; ++slot) {
@@ -199,14 +206,14 @@ void test_decode_tile(int bits) {
 void test_encode_survives_nan() {
   std::vector<float> weight(256, 0.5f);
   weight[7] = std::nanf("");
-  std::vector<std::uint8_t> packed(128);
+  std::vector<std::uint8_t> packed(160);
   for (const int bits : kWidths) {
     encode(weight.data(), 16, 16, 16, bits, TileOrder::kOutputMajor, packed.data());
   }
 }
 
 void test_validation() {
-  for (const auto& [outputs, inputs, bits] : {std::tuple{16, 24, 2}, {8, 16, 2}, {16, 16, 5},
+  for (const auto& [outputs, inputs, bits] : {std::tuple{16, 24, 2}, {8, 16, 2}, {16, 16, 6},
                                               {0, 16, 4}, {16, 16, 1}, {16, 16, 32}}) {
     bool thrown = false;
     try {
@@ -295,7 +302,7 @@ int main() {
   test_encode_survives_nan();
   test_rotation_tables();
   test_rotation();
-  const double limits[] = {0.075, 0.020, 0.0053, 0.148, 0.105, 0.0385};
+  const double limits[] = {0.075, 0.020, 0.0053, 0.00137, 0.148, 0.105, 0.0385};
   for (std::size_t i = 0; i < std::size(kWidths); ++i) {
     test_decode(kWidths[i]);
     test_decode_tile(kWidths[i]);

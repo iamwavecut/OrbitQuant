@@ -1,6 +1,6 @@
 # orbitquant_stq
 
-C++17 library for STQ (Sushi Trellis Quant) weight tiles at 1.5 to 4 bits: the codec, the CUDA
+C++17 library for STQ (Sushi Trellis Quant) weight tiles at 1.5 to 5 bits: the codec, the CUDA
 product of INT8 activations and tiles, and the RPBH rotation of OrbitQuant. OrbitQuant uses it in its
 native libraries. Other engines can link it to run OrbitQuant weights or to write STQ tiles of their
 own. The library has no dependency on PyTorch.
@@ -40,7 +40,7 @@ FetchContent_Declare(orbitquant_stq
 FetchContent_MakeAvailable(orbitquant_stq)
 ```
 
-Or install it and use `find_package(orbitquant_stq 2.3 REQUIRED)`:
+Or install it and use `find_package(orbitquant_stq 2.4 REQUIRED)`:
 
 ```bash
 cmake -S . -B build -DORBITQUANT_STQ_CUDA=ON
@@ -54,16 +54,16 @@ cmake --install build --prefix /usr/local
 The codebooks, the bit order and the order of the weights in a tile are those of
 [sushi](https://github.com/beamivalice/sushi).
 
-| Weight width | 2 bits | 3 bits | 4 bits |
-| --- | --- | --- | --- |
-| Row of sushi's codebook tables | `pair1-w16-v1`, n = 32 | `spec1-w15`, n = 48 | `spec1-w15`, n = 64 |
-| Weights per window | 2 | 1 | 1 |
-| Fresh bits per window | 4 | 3 | 4 |
-| Window bits in the hash | 16 | 15 | 15 |
-| Multiplier | `0x3B22BE15` | `0x84181FB5` | `0x3FED4CEF` |
-| Masks | `0x8ED78C13`, `0x8ECE8C03` | `0x8FE08F80` | `0x8FF08FF0` |
-| `unit_scale` | 1.0325839 | 0.867 | 0.8897471 |
-| `int8_factor` | 46.545 | 32 | 32 |
+| Weight width | 2 bits | 3 bits | 4 bits | 5 bits |
+| --- | --- | --- | --- | --- |
+| Row of sushi's codebook tables | `pair1-w16-v1`, n = 32 | `spec1-w15`, n = 48 | `spec1-w15`, n = 64 | `spec1-w15`, n = 80 |
+| Weights per window | 2 | 1 | 1 | 1 |
+| Fresh bits per window | 4 | 3 | 4 | 5 |
+| Window bits in the hash | 16 | 15 | 15 | 15 |
+| Multiplier | `0x3B22BE15` | `0x84181FB5` | `0x3FED4CEF` | `0x8000387B` |
+| Masks | `0x8ED78C13`, `0x8ECE8C03` | `0x8FE08F80` | `0x8FF08FF0` | `0x8FE08FF7` |
+| `unit_scale` | 1.0325839 | 0.867 | 0.8897471 | 1.02 |
+| `int8_factor` | 46.545 | 32 | 32 | 32 |
 
 The functions name a width by its bits per weight, or by its bits per 16 weights if that is not a
 whole number:
@@ -81,7 +81,8 @@ whole number:
 | `int8_factor` | 46.545 | 46.545 | 32 |
 
 These widths have the encoders, the decoders and the device functions of `stq_tile.cuh`.
-`cuda::multiply` takes 2, 3 and 4 bits.
+`cuda::multiply` takes 2, 3, 4 and 5 bits. If you do not need 5, set the CMake variable
+`ORBITQUANT_STQ_PRODUCT_BITS` to 4: the machine code of the products is then a quarter smaller.
 
 1. A 16x16 tile is a circular stream of 256 times the width bits in little-endian 32-bit words. Each
    word is read from its most significant bit.
@@ -92,7 +93,7 @@ These widths have the encoders, the decoders and the device functions of `stq_ti
    `hash & mask`. The sum is rounded to binary16, to nearest and ties to even.
 5. Up to 2.5 bits, step `t` decodes slots `2 * t` and `2 * t + 1` of the tile. The second one takes
    the hash rotated left and the second mask. The rotation is by three bits, and by 19 at 2.5 bits.
-   At 3 and 4 bits, step `t` decodes slot `t`.
+   At 3 to 5 bits, step `t` decodes slot `t`.
 6. Slot `s` is the weight of output `s / 32 + 8 * (s % 8 / 4)` and input
    `2 * (s / 8 % 4) + s % 2 + 8 * (s / 2 % 2)`, in integer arithmetic.
 
@@ -106,6 +107,7 @@ The tile whose byte `k` is `(37 * k + 11) % 256` decodes to:
 | 2.5 bits | 0.53173828125, -0.8115234375, 0.361328125, 1.39453125 | -0.22021484375, 1.1025390625, -0.25341796875, 0.2958984375 |
 | 3 bits | -0.53125, 0.0, -1.109375, -0.78125 | 1.28125, 0.578125, -0.015625, -0.0625 |
 | 4 bits | -0.37890625, -0.54296875, -0.46484375, 0.6796875 | 1.84375, 0.7421875, 0.44921875, 1.49609375 |
+| 5 bits | -0.205810546875, 0.145263671875, 0.9443359375, -1.2060546875 | -0.278076171875, -0.07421875, -0.94140625, -1.0302734375 |
 
 `decode_tile` returns these values times 4096, as integers. `decode` multiplies them by `unit_scale`,
 which gives weights of unit variance.
