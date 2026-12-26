@@ -74,6 +74,7 @@ __device__ __forceinline__ void slot_hashes(std::uint32_t bits, int late,
 // lane / 4 and lane / 4 + 8 for the inputs i, i + 1, i + 8 and i + 9 with i = 2 * (lane % 4).
 template <int kBits>
 struct LaneWindow {
+  static_assert(kBits <= 4, "the lanes decode 2, 3 and 4 bits");
   int first, second, offset;
 
   __device__ __forceinline__ explicit LaneWindow(int lane) {

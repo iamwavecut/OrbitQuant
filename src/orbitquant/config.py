@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
-from orbitquant.codebooks.stq import STQ_BITS
+from orbitquant.codebooks.stq import STQ_BITS, weight_width
 
 try:
     from diffusers.quantizers.quantization_config import QuantizationConfigMixin
@@ -19,6 +19,7 @@ except Exception:
 
 
 _SUPPORTED_BITS = {2, 3, 4, 6, 8}
+_SUPPORTED_WEIGHT_BITS = _SUPPORTED_BITS.union(STQ_BITS)
 _SUPPORTED_RUNTIME_MODES = {
     "auto_fused",
     "dequant_bf16",
@@ -77,7 +78,7 @@ class OrbitQuantConfig(QuantizationConfigMixin):
     packages. The HF adapter wraps this shape when those libraries are present.
     """
 
-    weight_bits: int = 4
+    weight_bits: int | float = 4
     activation_bits: int = 4
     quant_method: str = "orbitquant"
     rotation: str = "rpbh"
@@ -144,6 +145,9 @@ class OrbitQuantConfig(QuantizationConfigMixin):
     # few codebook levels; these columns run as a BF16 side GEMM instead. Find
     # them with orbitquant.outliers.find_outlier_channels.
     outlier_channels: dict[str, list[int]] = field(default_factory=dict)
+    # Opt-in, calibration-derived: weight bits per exact module name, in place of weight_bits and
+    # of the low-bit protection. orbitquant.calibration.plan_bits makes them for one size limit.
+    module_bits: dict[str, int | float] = field(default_factory=dict)
     # Set by ``to_dict`` from the weight format. A reader refuses a version above its own.
     artifact_format_version: int = 1
     runtime_mode: str = "auto_fused"
@@ -167,8 +171,8 @@ class OrbitQuantConfig(QuantizationConfigMixin):
     lowbit_boundary_protection: int | str = "auto"
     lowbit_protected_blocks: int = 4
     lowbit_protected_bits: int = 4
-    # Universal W2 models use a conservative mixed-bit interior by default:
-    # separate Q/K projections stay W2 while V/output/FFN projections use W3.
+    # Universal models at 2 bits or less use a conservative mixed-bit interior by default:
+    # separate Q/K projections keep weight_bits while V/output/FFN projections use W3.
     # Known model policies keep their existing paper-aligned recipes. True
     # forces this policy for any target; False disables it.
     lowbit_interior_protection: bool | str = "auto"
@@ -177,8 +181,9 @@ class OrbitQuantConfig(QuantizationConfigMixin):
     fused_layout: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
-        if self.weight_bits not in _SUPPORTED_BITS:
-            raise ValueError(f"weight_bits must be one of {sorted(_SUPPORTED_BITS)}")
+        if self.weight_bits not in _SUPPORTED_WEIGHT_BITS:
+            raise ValueError(f"weight_bits must be one of {sorted(_SUPPORTED_WEIGHT_BITS)}")
+        self.weight_bits = weight_width(self.weight_bits)
         if self.activation_bits not in _SUPPORTED_BITS:
             raise ValueError(f"activation_bits must be one of {sorted(_SUPPORTED_BITS)}")
         if self.quant_method != "orbitquant":
@@ -209,16 +214,22 @@ class OrbitQuantConfig(QuantizationConfigMixin):
             )
         if self.activation_quantizer == "absmax_int8" and self.activation_bits != 8:
             raise ValueError("activation_quantizer='absmax_int8' requires activation_bits=8")
+        self.module_bits = {str(k): weight_width(v) for k, v in self.module_bits.items()}
+        widths = {self.weight_bits, *self.module_bits.values()}
+        if not _SUPPORTED_WEIGHT_BITS.issuperset(widths):
+            raise ValueError(f"module_bits must be widths of {sorted(_SUPPORTED_WEIGHT_BITS)}")
         if self.weight_quantizer == "auto":
-            self.weight_quantizer = "stq" if self.weight_bits in STQ_BITS else "lloyd_max"
+            self.weight_quantizer = "lloyd_max" if widths.isdisjoint(STQ_BITS) else "stq"
         if self.weight_quantizer not in _SUPPORTED_WEIGHT_QUANTIZERS:
             raise ValueError(
                 f"weight_quantizer must be one of {sorted(_SUPPORTED_WEIGHT_QUANTIZERS)}"
             )
-        if self.weight_bits not in STQ_BITS:
+        if widths.isdisjoint(STQ_BITS):
             # STQ has no other widths. dataclasses.replace() also passes the choice of "auto" for
             # the width before.
             self.weight_quantizer = "lloyd_max"
+        if self.weight_quantizer != "stq" and not _SUPPORTED_BITS.issuperset(widths):
+            raise ValueError("widths of 1.5, 1.75 and 2.5 bits need weight_quantizer='stq'")
         if self.weight_pack_dtype.lower() not in _SUPPORTED_WEIGHT_PACK_DTYPES:
             raise ValueError("weight_pack_dtype must be 'uint8'")
         if self.adaln_policy not in _SUPPORTED_ADALN_POLICIES:
@@ -296,6 +307,8 @@ class OrbitQuantConfig(QuantizationConfigMixin):
         # key. ``from_dict`` reads a missing key as "lloyd_max".
         if self.weight_quantizer == "lloyd_max":
             del values["weight_quantizer"]
+        if not self.module_bits:
+            del values["module_bits"]  # OrbitQuant 0.22 and older reject the key
         values["artifact_format_version"] = 2 if self.weight_quantizer == "stq" else 1
         return values
 

@@ -67,11 +67,18 @@ def _native_suite_for_source_model(source_model_id: str) -> NativeSuite | None:
 _MINIMUM_VERSION = {"stq": "0.20.0", "lloyd_max": "0.16.0"}
 
 
-def _install_snippet(weight_quantizer: str) -> str:
+def _minimum_version(manifest: OrbitQuantManifest) -> str:
+    widths = {manifest.weight_bits, *manifest.module_bits.values()}
+    if manifest.planned_module_bits or any(width != int(width) for width in widths):
+        return manifest.orbitquant_version  # earlier releases may reject the configuration
+    return _MINIMUM_VERSION[manifest.weight_quantizer]
+
+
+def _install_snippet(version: str) -> str:
     return "\n".join(
         [
             "```bash",
-            f"pip install \"orbitquant[hf]>={_MINIMUM_VERSION[weight_quantizer]}\"",
+            f"pip install \"orbitquant[hf]>={version}\"",
             "```",
         ]
     )
@@ -160,7 +167,7 @@ def _usage_snippet(source_model_id: str, bits: str) -> str:
 
 def _config_arguments(manifest: dict[str, Any]) -> str:
     """The OrbitQuantConfig arguments that give a model the formats of the artifact."""
-    bits = {key: int(manifest[key]) for key in ("weight_bits", "activation_bits")}
+    bits = {key: manifest[key] for key in ("weight_bits", "activation_bits")}
     default = OrbitQuantConfig(**bits)
     arguments = [f"{key}={value}" for key, value in bits.items()]
     for key in ("weight_quantizer", "activation_quantizer"):
@@ -503,11 +510,9 @@ def render_model_card(
     module_bit_lines: list[str] = []
     module_bits = data.get("module_bits") or {}
     if module_bits:
-        bit_counts = {int(data["weight_bits"]): len(data["quantized_modules"])}
-        for module_bits_value in module_bits.values():
-            base_bits = int(data["weight_bits"])
-            bit_counts[base_bits] -= 1
-            override_bits = int(module_bits_value)
+        bit_counts = {data["weight_bits"]: len(data["quantized_modules"])}
+        for override_bits in module_bits.values():
+            bit_counts[data["weight_bits"]] -= 1
             bit_counts[override_bits] = bit_counts.get(override_bits, 0) + 1
         widths = ", ".join(
             f"W{width}: {count}"
@@ -520,6 +525,19 @@ def render_model_card(
         if adaln_group_size == 64
         else "- AdaLN group-size note: non-paper-default setting."
     )
+    conversion_lines = [
+        "### Convert the source checkpoint on load",
+        "",
+        "For a safetensors source checkpoint, OrbitQuant can row-stream the "
+        "denoiser into packed weights through the normal Diffusers loader. "
+        "Use sequential offload by replacing the final call with "
+        "`pipe.enable_sequential_cpu_offload()`.",
+        "",
+        _on_the_fly_conversion_snippet(data),
+        "",
+    ]
+    if manifest.planned_module_bits:  # the short configuration would give other widths
+        conversion_lines = []
     comparison_lines = []
     if comparison_assets:
         comparison_lines.extend(
@@ -575,22 +593,14 @@ def render_model_card(
             "",
             "Install OrbitQuant and the Hugging Face runtime dependencies:",
             "",
-            _install_snippet(weight_quantizer),
+            _install_snippet(_minimum_version(manifest)),
             "",
             "Download this model repository as an OrbitQuant artifact, then load "
             "the source Diffusers pipeline with the quantized component patched in:",
             "",
             _usage_snippet(data["source_model_id"], bits),
             "",
-            "### Convert the source checkpoint on load",
-            "",
-            "For a safetensors source checkpoint, OrbitQuant can row-stream the "
-            "denoiser into packed weights through the normal Diffusers loader. "
-            "Use sequential offload by replacing the final call with "
-            "`pipe.enable_sequential_cpu_offload()`.",
-            "",
-            _on_the_fly_conversion_snippet(data),
-            "",
+            *conversion_lines,
             "`runtime_mode=\"auto_fused\"` is the default optimized runtime. The "
             "OrbitQuant wheels for Linux, Windows and Apple Silicon contain the "
             "compiled kernels; on other platforms `orbitquant kernels-install` "

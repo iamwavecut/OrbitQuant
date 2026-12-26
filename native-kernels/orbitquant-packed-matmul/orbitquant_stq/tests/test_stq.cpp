@@ -41,9 +41,26 @@ double half_pair(std::uint32_t p) {
   return round_to_half(half_to_double(p & 0xFFFF) + half_to_double(p >> 16)) * 4096.0;
 }
 
+constexpr int kWidths[] = {2, 3, 4, 24, 28, 40};
+
+// The rows of sushi's tables: bits per 16 weights, multiplier, turn and masks of the two values.
+struct Pair {
+  int width, rate;
+  std::uint32_t multiplier, first, second;
+  int turn;
+};
+constexpr Pair kPairs[] = {{2, 32, 0x3B22BE15u, 0x8ED78C13u, 0x8ECE8C03u, 3},
+                           {24, 24, 0x58F41BF3u, 0x8ED78C13u, 0x8EEE8C03u, 3},
+                           {28, 28, 0x7AA2BE15u, 0x8ED78C13u, 0x8ECE8C03u, 3},
+                           {40, 40, 0x46C63E17u, 0x8F9A8E6Eu, 0x8E258FFEu, 19}};
+
 // Codebook-unit weights [output][input] of one tile.
 void reference_tile(const std::uint8_t* bytes, int bits, double (&tile)[16][16]) {
-  const int total = 256 * bits;
+  const Pair* pair = nullptr;
+  for (const Pair& row : kPairs) {
+    if (row.width == bits) pair = &row;
+  }
+  const int rate = pair != nullptr ? pair->rate : 16 * bits, total = 16 * rate;
   std::vector<int> stream(total);
   for (int at = 0; at < total; ++at) {
     const int bit = 31 - at % 32;
@@ -52,16 +69,17 @@ void reference_tile(const std::uint8_t* bytes, int bits, double (&tile)[16][16])
   for (int lane = 0; lane < 32; ++lane) {
     for (int j = 0; j < 8; ++j) {
       const int slot = 8 * lane + j;
-      const int read = bits == 2 ? slot | 1 : slot;
+      const int end = ((pair != nullptr ? slot | 1 : slot) + 1) * rate / 16;
       std::uint32_t window = 0;
       for (int b = 0; b < 16; ++b) {
-        window = window << 1 | std::uint32_t(stream[((read + 1) * bits - 16 + b + total) % total]);
+        window = window << 1 | std::uint32_t(stream[(end - 16 + b + total) % total]);
       }
       double value;
-      if (bits == 2) {
-        const std::uint32_t p = window * 0x3B22BE15u;
-        value = slot % 2 == 0 ? half_pair(p & 0x8ED78C13u)
-                              : half_pair((p << 3 | p >> 29) & 0x8ECE8C03u);
+      if (pair != nullptr) {
+        const std::uint32_t p = window * pair->multiplier;
+        value = slot % 2 == 0
+                    ? half_pair(p & pair->first)
+                    : half_pair((p << pair->turn | p >> (32 - pair->turn)) & pair->second);
       } else if (bits == 3) {
         value = half_pair((window & 0x7FFF) * 0x84181FB5u & 0x8FE08F80u);
       } else {
@@ -76,9 +94,15 @@ void reference_tile(const std::uint8_t* bytes, int bits, double (&tile)[16][16])
 void test_codebook_vectors() {
   // Every window: FP32 sums must equal the binary16 ones the format defines.
   for (std::uint32_t w = 0; w < 65536; ++w) {
-    const std::uint32_t p = w * 0x3B22BE15u;
-    REQUIRE(decode_window(format(2), w, 0) == half_pair(p & 0x8ED78C13u));
-    REQUIRE(decode_window(format(2), w, 1) == half_pair((p << 3 | p >> 29) & 0x8ECE8C03u));
+    for (const Pair& row : kPairs) {
+      const std::uint32_t p = w * row.multiplier, q = p << row.turn | p >> (32 - row.turn);
+      const float values[] = {decode_window(format(row.width), w, 0),
+                              decode_window(format(row.width), w, 1)};
+      REQUIRE(values[0] == half_pair(p & row.first) && values[1] == half_pair(q & row.second));
+      for (const float value : values) {
+        REQUIRE(std::fabs(std::round(value * int8_factor(row.width))) <= 127.0f);
+      }
+    }
     if (w < 32768) {
       REQUIRE(decode_window(format(3), w, 0) == half_pair(w * 0x84181FB5u & 0x8FE08F80u));
       REQUIRE(decode_window(format(4), w, 0) == half_pair(w * 0x3FED4CEFu & 0x8FF08FF0u));
@@ -108,7 +132,8 @@ void test_decode(int bits) {
   for (int o = 0; o < outputs / 16; ++o) {
     for (int i = 0; i < inputs / 16; ++i) {
       double tile[16][16];
-      reference_tile(packed.data() + std::size_t(o * (inputs / 16) + i) * 32 * bits, bits, tile);
+      const std::size_t bytes = packed.size() / std::size_t(outputs / 16 * (inputs / 16));
+      reference_tile(packed.data() + std::size_t(o * (inputs / 16) + i) * bytes, bits, tile);
       for (int r = 0; r < 256; ++r) {
         const float expected = float(tile[r / 16][r % 16]) * float(unit_scale(bits));
         REQUIRE(major[(16 * o + r / 16) * inputs + 16 * i + r % 16] == expected);
@@ -143,7 +168,8 @@ void test_encode(int bits, double max_nmse) {
       energy += w * w;
     }
   }
-  std::printf("%d bits: error %.5f of the weight energy\n", bits, error / energy);
+  std::printf("%g bits: error %.5f of the weight energy\n", format(bits).rate() / 16.0,
+              error / energy);
   REQUIRE(error / energy < max_nmse);
 }
 
@@ -174,14 +200,14 @@ void test_encode_survives_nan() {
   std::vector<float> weight(256, 0.5f);
   weight[7] = std::nanf("");
   std::vector<std::uint8_t> packed(128);
-  for (int bits = 2; bits <= 4; ++bits) {
+  for (const int bits : kWidths) {
     encode(weight.data(), 16, 16, 16, bits, TileOrder::kOutputMajor, packed.data());
   }
 }
 
 void test_validation() {
   for (const auto& [outputs, inputs, bits] : {std::tuple{16, 24, 2}, {8, 16, 2}, {16, 16, 5},
-                                              {0, 16, 4}, {16, 16, 1}}) {
+                                              {0, 16, 4}, {16, 16, 1}, {16, 16, 32}}) {
     bool thrown = false;
     try {
       packed_bytes(outputs, inputs, bits);
@@ -190,6 +216,8 @@ void test_validation() {
     }
     REQUIRE(thrown);
   }
+  for (const int bits : kWidths) REQUIRE(width_of_rate(format(bits).rate()) == bits);
+  REQUIRE(packed_bytes(16, 32, 28) == 112);
 }
 
 std::uint64_t hash(const Rpbh& rotation) {
@@ -267,11 +295,11 @@ int main() {
   test_encode_survives_nan();
   test_rotation_tables();
   test_rotation();
-  const double limits[] = {0.075, 0.020, 0.0053};
-  for (int bits = 2; bits <= 4; ++bits) {
-    test_decode(bits);
-    test_decode_tile(bits);
-    test_encode(bits, limits[bits - 2]);
+  const double limits[] = {0.075, 0.020, 0.0053, 0.148, 0.105, 0.0385};
+  for (std::size_t i = 0; i < std::size(kWidths); ++i) {
+    test_decode(kWidths[i]);
+    test_decode_tile(kWidths[i]);
+    test_encode(kWidths[i], limits[i]);
   }
   std::puts("ok");
 }

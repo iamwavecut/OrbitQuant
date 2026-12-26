@@ -12,6 +12,7 @@ from typing import Any
 
 import torch
 
+from orbitquant.codebooks.stq import STQ_BITS, packed_bytes
 from orbitquant.kernels import provision
 
 _DEVICE_TYPES = ("cpu", "cuda", "mps")
@@ -74,12 +75,18 @@ def supports_cpu_stq() -> bool:
     return supports_device("cpu")
 
 
-def stq_encode_cpu(weight: torch.Tensor, bits: int) -> torch.Tensor:
+def stq_width(bits: int | float) -> int:
+    """The name of an STQ width in the native kernels: its bits, or those of 16 weights if a weight
+    has a fraction of a bit."""
+    return int(bits) if bits == int(bits) else int(16 * bits)
+
+
+def stq_encode_cpu(weight: torch.Tensor, bits: int | float) -> torch.Tensor:
     """Unit-variance float32 ``[out, in]`` weights -> packed STQ tiles."""
-    if bits not in (2, 3, 4) or weight.ndim != 2 or any(size % 16 for size in weight.shape):
-        raise ValueError("STQ takes 2 to 4 bits and dimensions divisible by 16")
-    packed = torch.empty(weight.numel() * bits // 8, dtype=torch.uint8, device="cpu")
-    _ops("cpu").stq_encode_cpu(packed, weight.contiguous(), bits)
+    if bits not in STQ_BITS or weight.ndim != 2 or any(size % 16 for size in weight.shape):
+        raise ValueError(f"STQ takes {STQ_BITS} bits and dimensions divisible by 16")
+    packed = torch.empty(packed_bytes(weight.numel(), bits), dtype=torch.uint8, device="cpu")
+    _ops("cpu").stq_encode_cpu(packed, weight.contiguous(), stq_width(bits))
     return packed
 
 
@@ -88,12 +95,13 @@ def stq_decode_cpu(
     row_scales: torch.Tensor,
     out_features: int,
     in_features: int,
-    bits: int,
+    bits: int | float,
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """Packed STQ tiles -> ``[out, in]`` weights, each row times its scale."""
     out = torch.empty((out_features, in_features), dtype=dtype, device="cpu")
-    _ops("cpu").stq_decode_cpu(out, packed.reshape(-1).contiguous(), row_scales.contiguous(), bits)
+    tiles = packed.reshape(-1).contiguous()
+    _ops("cpu").stq_decode_cpu(out, tiles, row_scales.contiguous(), stq_width(bits))
     return out
 
 
@@ -102,7 +110,7 @@ def matmul_stq_rows_cpu(
     packed: torch.Tensor,
     row_scales: torch.Tensor,
     out_features: int,
-    bits: int,
+    bits: int | float,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``x [rows, in]`` times :func:`stq_decode_cpu` weights, without storing them: for few rows."""
@@ -111,7 +119,7 @@ def matmul_stq_rows_cpu(
     offsets = row_scales if bias is None else bias.to(torch.float32).contiguous()
     tiles = packed.reshape(-1).contiguous()
     _ops("cpu").matmul_stq_rows_cpu(
-        out, x, tiles, row_scales.contiguous(), offsets, bias is not None, bits
+        out, x, tiles, row_scales.contiguous(), offsets, bias is not None, stq_width(bits)
     )
     return out
 
@@ -134,13 +142,13 @@ def stq_decode(
     row_scales: torch.Tensor,
     out_features: int,
     in_features: int,
-    bits: int,
+    bits: int | float,
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """:func:`stq_decode_cpu` on a CUDA device."""
     out = torch.empty((out_features, in_features), dtype=dtype, device=packed.device)
     scales = row_scales.to(torch.float32).contiguous()
-    _ops("cuda").stq_decode(out, _aligned_tiles(packed, 4), scales, bits)
+    _ops("cuda").stq_decode(out, _aligned_tiles(packed, 4), scales, stq_width(bits))
     return out
 
 

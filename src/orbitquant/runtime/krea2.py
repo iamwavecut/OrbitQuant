@@ -41,7 +41,7 @@ from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from orbitquant.codebooks.int8_surrogate import fit_int8_centroid_surrogate
-from orbitquant.codebooks.stq import get_stq_codebook
+from orbitquant.codebooks.stq import STQ_INT8_BITS, get_stq_codebook
 from orbitquant.int8_head import quantize_int8_rows
 from orbitquant.kernels import triton_activation as act
 from orbitquant.kernels import triton_int8_gemm as gemm
@@ -86,6 +86,8 @@ def _codes_and_alpha(layer: OrbitQuantLinear) -> tuple[torch.Tensor | None, floa
     if layer.activation_codebook is not None:
         _, act_scale = fit_int8_centroid_surrogate(layer.activation_codebook.centroids)
     if layer.weight_quantizer == "stq":
+        if layer.weight_bits not in STQ_INT8_BITS:
+            raise ValueError(f"the fused blocks do not take {layer.weight_bits}-bit weights")
         w_scale = get_stq_codebook(layer.weight_bits).int8_scale * layer.in_features**-0.5
         return None, float(act_scale * w_scale)
     codes, w_scale = fit_int8_centroid_surrogate(layer.weight_codebook.centroids)

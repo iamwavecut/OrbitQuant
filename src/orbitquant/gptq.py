@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
@@ -194,12 +196,17 @@ def stq_round(
     bits: int,
     damp: float = 0.01,
     eps: float = 1e-10,
+    sweeps: int = 0,
 ):
     """Calibrated STQ tiles of ``[G, rows, cols]`` rotated weights against ``[G, cols, cols]``
     Hessians of their rotated inputs.
 
     Returns the packed tiles ``[G, rows / 16, bytes]``, the unscaled decoded weights, the row
-    scales ``[G, rows]`` (BF16-representable float32) and the damping each Hessian needed."""
+    scales ``[G, rows]`` (BF16-representable float32) and the damping each Hessian needed.
+
+    The first pass chooses a block of 16 columns before the errors of the later blocks exist. Each
+    of the ``sweeps`` searches every block again, given the errors of all others, and keeps a new
+    tile where it lowers the output error. A sweep takes about as long as the first pass."""
     with _full_fp32():
         W, H = weight.clone(), hessian.to(torch.float32).clone()
         groups, rows, cols = W.shape
@@ -225,34 +232,86 @@ def stq_round(
                 factor[:, start:stop, start:stop], error, upper=True, left=False
             )
             W[:, :, stop:] -= error @ factor[:, start:stop, stop:]
-        # The scale with the lowest output error for these codes, row by row.
-        response = decoded @ H
-        energy = (response * decoded).sum(2)
-        fit = (response * weight.masked_fill(dead[:, None, :], 0)).sum(2) / energy.clamp_min(eps)
-        scale = torch.where((energy > 0) & (fit > 0), fit, scale)
-        # Row scales are stored in BF16 as norms of the whole row.
-        scale = (scale * cols**0.5).to(torch.bfloat16).to(torch.float32)
-        return torch.cat(packed, dim=2).flatten(2), decoded * cols**-0.5, scale, used_damp
+        W = weight.masked_fill(dead[:, None, :], 0)
+        tiles = torch.cat(packed, dim=2)
+        norm = _fitted_norm(W, H, decoded, scale, eps)
+        for _ in range(sweeps):
+            _search_again(W, H, tiles, decoded, norm[:, :, None] * cols**-0.5, bits)
+            norm = _fitted_norm(W, H, decoded, norm * cols**-0.5, eps)
+        return tiles.flatten(2), decoded * cols**-0.5, norm, used_damp
+
+
+def _fitted_norm(weight, hessian, decoded, scale, eps):
+    """The scale with the lowest output error for these codes, row by row, as it is stored: the BF16
+    norm of the whole row."""
+    response = decoded @ hessian
+    energy = (response * decoded).sum(2)
+    fit = (response * weight).sum(2) / energy.clamp_min(eps)
+    scale = torch.where((energy > 0) & (fit > 0), fit, scale)
+    return (scale * weight.shape[2] ** 0.5).to(torch.bfloat16).to(torch.float32)
+
+
+def _search_again(weight, hessian, tiles, decoded, scale, bits):
+    """One sweep of ``stq_round`` over all blocks of 16 columns, in ``tiles`` and ``decoded``."""
+    groups, rows, cols = weight.shape
+    level = torch.diagonal(hessian, dim1=1, dim2=2).mean(1)[:, None, None] * 1e-4
+    level = level * torch.eye(TILE, device=weight.device)
+    pull = (weight - decoded * scale) @ hessian  # kept up to date with every new tile
+    for start in range(0, cols, TILE):
+        part = slice(start, start + TILE)
+        own, old = hessian[:, part, part], decoded[:, :, part].clone()
+        others = pull[:, :, part] - (weight[:, :, part] - old * scale) @ own
+        # The best values of these columns while all others stay.
+        target = weight[:, :, part] + torch.linalg.solve(own + level, others.mT).mT
+        codes = encode_stq((target / scale).reshape(-1, TILE), bits=bits)
+        new = decode_stq(codes, bits=bits, out_features=groups * rows, in_features=TILE)
+        new = new.reshape(groups, rows, TILE)
+        loss = [
+            ((error @ own) * error).sum(2).reshape(groups, rows // TILE, TILE).sum(2)
+            for error in (target - new * scale, target - old * scale)
+        ]
+        better = loss[0] < loss[1]
+        new = torch.where(better.repeat_interleave(TILE, 1)[:, :, None], new, old)
+        pull -= ((new - old) * scale) @ hessian[:, part, :]
+        decoded[:, :, part] = new
+        block = tiles[:, :, start // TILE]
+        block.copy_(torch.where(better[:, :, None], codes.reshape(block.shape), block))
 
 
 class HessianCollector:
     """Accumulates ``X^T X`` of the rotated input of the first projection of every group while the
-    context is open. Index it by any projection name of a group."""
+    context is open. Index it by any projection name of a group.
 
-    def __init__(self, model: nn.Module, groups: list[list[str]], config: OrbitQuantConfig):
+    ``originals`` holds, by name, the projections of an unrounded copy of the model. Run the copy on
+    every batch before ``model``. ``round_groups`` then fits a projection to what its original gave
+    for the original input: behind rounded projections it also makes up for the part of their error
+    that its own input reveals."""
+
+    def __init__(
+        self,
+        model: nn.Module,
+        groups: list[list[str]],
+        config: OrbitQuantConfig,
+        originals: Mapping[str, nn.Module] | None = None,
+    ):
         self.model = model
         self.groups = [list(group) for group in groups]
         self.config = config
+        self.originals = originals or {}
+        unknown = self.originals.keys() - {name for group in self.groups for name in group}
+        if unknown:
+            raise ValueError(f"originals names projections of no group: {sorted(unknown)}")
         self._hessians: dict[str, torch.Tensor] = {}
+        self._products: dict[str, torch.Tensor] = {}  # X_original^T X
         self._owner: dict[str, str] = {}
         self._handles = []
         self.tokens: dict[str, int] = {}
 
     def __enter__(self) -> HessianCollector:
-        for group in self.groups:
-            head = group[0]
-            module = self.model.get_submodule(head)
-            dim = module.in_features
+        modules = [self.model.get_submodule(group[0]) for group in self.groups]
+        channels = [_group_outlier_channels(self.config, group) for group in self.groups]
+        for group, module, outliers in zip(self.groups, modules, channels, strict=True):
+            head, dim = group[0], module.in_features
             rotation = get_rpbh_rotation(
                 dim=dim, seed=self.config.rotation_seed, block_size=self.config.block_size
             )
@@ -262,12 +321,20 @@ class HessianCollector:
                 block_size=self.config.block_size,
                 rotation_rounds=self.config.rotation_rounds,
             )
-            outliers = _group_outlier_channels(self.config, group)
             device = module.weight.device
             self._hessians[head] = torch.zeros(dim, dim, dtype=torch.float32, device=device)
             self.tokens[head] = 0
             for name in group:
                 self._owner[name] = head
+            expected = None
+            original = next((self.originals[n] for n in group if n in self.originals), None)
+            if original is not None:
+                self._products[head], expected = torch.zeros_like(self._hessians[head]), deque()
+
+                def remember(_module, args, expected=expected):
+                    expected.append(args[0].detach())
+
+                self._handles.append(original.register_forward_pre_hook(remember))
 
             def hook(
                 _module,
@@ -277,16 +344,33 @@ class HessianCollector:
                 rotation=rotation,
                 pre_rotation=pre_rotation,
                 outliers=outliers,
+                expected=expected,
             ):
+                def rotate(x):
+                    if pre_rotation is not None:
+                        x = pre_rotation.apply_to_activations(x)
+                    return rotation.apply_to_activations(x)
+
                 x = args[0].reshape(-1, dim).to(torch.float32)
+                if expected is not None:
+                    if not expected or expected[0].shape != args[0].shape:
+                        raise RuntimeError(
+                            f"{head}: run the original on every batch first. An expert behind a "
+                            "router reads other tokens than its original: round it without one"
+                        )
+                    wanted = expected.popleft().reshape(-1, dim).to(x)
                 if outliers is not None:
                     # The quantized path sees the input with its outlier channels zeroed.
-                    x = x.index_fill(1, torch.tensor(outliers, device=x.device), 0)
-                if pre_rotation is not None:
-                    x = pre_rotation.apply_to_activations(x)
-                x = rotation.apply_to_activations(x)
+                    index = torch.tensor(outliers, device=x.device)
+                    if expected is not None:
+                        # Their columns keep the source weight and act on the present input.
+                        wanted = wanted.index_add(1, index, x.index_select(1, index), alpha=-1)
+                    x = x.index_fill(1, index, 0)
+                x = rotate(x)
                 with _full_fp32():
                     self._hessians[head].addmm_(x.T, x)
+                    if expected is not None:
+                        self._products[head].addmm_(rotate(wanted).T, x)
                 self.tokens[head] += x.shape[0]
 
             self._handles.append(module.register_forward_pre_hook(hook))
@@ -300,9 +384,55 @@ class HessianCollector:
     def __getitem__(self, name: str) -> torch.Tensor:
         return self._hessians[self._owner[name]]
 
+    def fits(self, name: str) -> bool:
+        """Whether the group of ``name`` has an original."""
+        return self._owner[name] in self._products
+
+    def fitted(
+        self, name: str, source: torch.Tensor, weight: torch.Tensor, damp: float
+    ) -> torch.Tensor:
+        """The rotated weight whose output for the present input is closest to that of ``source``
+        for the original input. ``weight`` is ``source`` without its outlier columns, which the
+        result does not have."""
+        hessian = self[name]
+        level = hessian.diagonal().mean() * damp
+        with _full_fp32():
+            wanted = source @ self._products[self._owner[name]] + weight * level
+            damped = hessian + torch.eye(len(hessian), device=hessian.device) * level
+            return torch.linalg.solve(damped, wanted.T).T
+
+    def shrink(self, names: list[str], tokens: int, *, toward: str = "mean") -> None:
+        """Blend the Hessians of these projections with a common one, as if each had read ``tokens``
+        more tokens of it. An expert that the router seldom chose has fewer tokens than input
+        columns, and codes fitted to those alone fail on other tokens.
+
+        ``"mean"`` is the mean over all ``names`` and fits projections with the same kind of input,
+        such as the first layers of the experts of one block. ``"identity"`` is an input without any
+        structure at the level of the projection's own, for inputs that have nothing in common, such
+        as the hidden neurons of different experts."""
+        if toward not in ("mean", "identity"):
+            raise ValueError('toward must be "mean" or "identity"')
+        heads = list(dict.fromkeys(self._owner[name] for name in names))
+        read = sum(self.tokens[head] for head in heads)
+        if not read:
+            return
+        with _full_fp32():
+            mean = sum(self._hessians[head] / read for head in heads)
+            for head in heads:
+                hessian, prior = self._hessians[head], mean
+                if toward == "identity":
+                    own = hessian if self.tokens[head] else mean
+                    level = own.diagonal().mean() / (self.tokens[head] or 1)
+                    prior = torch.eye(len(hessian), device=hessian.device) * level
+                hessian += prior * tokens
+                if head in self._products:
+                    self._products[head] += prior * tokens
+                self.tokens[head] += tokens
+
     def release(self, name: str) -> None:
         """Free the Hessian of ``name``'s group."""
         self._hessians.pop(self._owner[name], None)
+        self._products.pop(self._owner[name], None)
 
 
 def _group_outlier_channels(config: OrbitQuantConfig, group: list[str]) -> list[int] | None:
@@ -339,7 +469,7 @@ def round_groups(
     hessians: HessianCollector,
     config: OrbitQuantConfig,
     *,
-    module_bits: dict[str, int] | None = None,
+    module_bits: dict[str, int | float] | None = None,
     damp: float = 0.01,
     block: int = 128,
     act_order: bool = True,
@@ -347,14 +477,18 @@ def round_groups(
     release: bool = True,
     batch: int = 8,
     memory_budget: int = 6 << 30,
+    sweeps: int = 0,
 ) -> dict[str, RoundedCodes]:
     """GPTQ codes of every projection in ``groups`` from the BF16 weights of ``model``.
 
     ``module_bits`` overrides ``config.weight_bits`` per projection name (one width per group).
+    ``sweeps`` searches STQ tiles again (see ``stq_round``); Lloyd-Max codes take one pass.
     Up to ``batch`` groups of the same shape and width round together in one pass, fewer when
     their float32 work tensors would exceed ``memory_budget`` bytes.
-    With ``sequential`` the BF16 weights are replaced by their rounded values."""
-    module_bits = module_bits or {}
+    With ``sequential`` the BF16 weights are replaced by their rounded values.
+    A collector with ``originals`` changes the target: the errors of ``RoundedCodes`` then refer to
+    the fitted weight."""
+    module_bits = config.module_bits | (module_bits or {})
     prepared = []
     for group in groups:
         modules = [model.get_submodule(name) for name in group]
@@ -401,27 +535,23 @@ def round_groups(
         for first in range(0, len(items), size):
             chunk = items[first : first + size]
             H = torch.stack([hessians[item[0][0]] for item in chunk])
+
+            def rotated(modules, outliers, rotation=rotation, pre_rotation=pre_rotation, H=H):
+                source = torch.cat([m.weight.detach().to(H) for m in modules])
+                source = _quantized_columns(source, outliers)
+                return _to_quantization_basis(rotation, pre_rotation, source)
+
             weight = torch.stack(
-                [
-                    _to_quantization_basis(
-                        rotation,
-                        pre_rotation,
-                        torch.cat(
-                            [
-                                _quantized_columns(
-                                    m.weight.detach().to(device=H.device, dtype=torch.float32),
-                                    _group_outlier_channels(config, item[0]),
-                                )
-                                for m in item[1]
-                            ]
-                        )
-                    )
-                    for item in chunk
-                ]
+                [rotated(item[1], _group_outlier_channels(config, item[0])) for item in chunk]
             )
+            for g, item in enumerate(chunk):
+                if hessians.fits(item[0][0]):
+                    source = rotated(item[1], None)
+                    weight[g] = hessians.fitted(item[0][0], source, weight[g], damp)
+                    del source
             if stq:
                 codes, decoded, scale, used = stq_round(
-                    weight, H, bits=bits, damp=damp, eps=config.activation_eps
+                    weight, H, bits=bits, damp=damp, eps=config.activation_eps, sweeps=sweeps
                 )
             else:
                 codes, scale, used = gptq_round(
@@ -488,7 +618,7 @@ def round_groups(
     return result
 
 
-def _uncalibrated_stq(weight: torch.Tensor, bits: int, eps: float) -> torch.Tensor:
+def _uncalibrated_stq(weight: torch.Tensor, bits: int | float, eps: float) -> torch.Tensor:
     """``weight`` after the STQ search that uses no Hessian."""
     rows, cols = weight.shape
     scale = weight.norm(dim=1, keepdim=True).clamp_min(eps) * cols**-0.5
@@ -534,7 +664,7 @@ def update_state_dict(
                 raise ValueError(f"{name}: pass the artifact config to write STQ codes")
         else:
             rows = rounded.row_norms.numel()
-            cols = rounded.packed.numel() * 8 // rounded.bits // rows
+            cols = int(rounded.packed.numel() * 8 / rounded.bits) // rows
             expected = "stq" if uses_stq(config, rounded.bits, rows, cols) else "lloyd_max"
             if rounded.weight_quantizer != expected:
                 raise ValueError(f"{name}: {expected} artifact, {rounded.weight_quantizer} codes")

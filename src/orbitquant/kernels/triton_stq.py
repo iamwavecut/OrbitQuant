@@ -8,7 +8,13 @@ import torch
 import triton
 import triton.language as tl
 
-from orbitquant.codebooks.stq import HASH, INT8_FACTOR, STQCodebook, get_stq_codebook
+from orbitquant.codebooks.stq import (
+    HASH,
+    INT8_FACTOR,
+    STQ_INT8_BITS,
+    STQCodebook,
+    get_stq_codebook,
+)
 from orbitquant.kernels.cuda_stq import search_batch
 
 try:
@@ -78,13 +84,15 @@ def decode_stq_to_int8_with_triton(
 ) -> torch.Tensor:
     """Packed STQ tiles -> INT8 codes ``[out, in]`` (``STQCodebook.int8_scale`` apart from
     unit-variance weights)."""
+    if bits not in STQ_INT8_BITS:
+        raise ValueError(f"INT8 products take STQ weights of {STQ_INT8_BITS} bits, got {bits}")
     if out is None:
         out = torch.empty((out_features, in_features), device=packed.device, dtype=torch.int8)
     flat = packed.reshape(-1)
     if flat.storage_offset() % 4:
         flat = flat.clone()
     block = 256
-    multiplier, masks = HASH[bits]
+    multiplier, masks, _ = HASH[bits]
     _decode_stq_kernel[(out_features, triton.cdiv(in_features, block))](
         flat.view(torch.int32),
         out,

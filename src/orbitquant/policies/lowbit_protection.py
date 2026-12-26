@@ -53,7 +53,7 @@ def resolve_protected_block_count(config: OrbitQuantConfig) -> int:
 def resolve_interior_protection(
     config: OrbitQuantConfig, *, target_policy: str
 ) -> bool:
-    if config.weight_bits != 2:
+    if config.weight_bits > 2:
         return False
     if config.lowbit_interior_protection == "auto":
         return target_policy == "universal"
@@ -125,7 +125,7 @@ def apply_lowbit_interior_protection(
     *,
     target_policy: str,
 ) -> dict[str, PolicyDecision]:
-    """Use W3 for sensitive interior projections while retaining separate Q/K at W2."""
+    """Use W3 for sensitive interior projections while separate Q/K keep ``config.weight_bits``."""
 
     if not resolve_interior_protection(config, target_policy=target_policy):
         return decisions

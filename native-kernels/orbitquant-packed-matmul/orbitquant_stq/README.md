@@ -1,6 +1,6 @@
 # orbitquant_stq
 
-C++17 library for STQ (Sushi Trellis Quant) weight tiles at 2, 3 and 4 bits: the codec, the CUDA
+C++17 library for STQ (Sushi Trellis Quant) weight tiles at 1.5 to 4 bits: the codec, the CUDA
 product of INT8 activations and tiles, and the RPBH rotation of OrbitQuant. OrbitQuant uses it in its
 native libraries. Other engines can link it to run OrbitQuant weights or to write STQ tiles of their
 own. The library has no dependency on PyTorch.
@@ -40,7 +40,7 @@ FetchContent_Declare(orbitquant_stq
 FetchContent_MakeAvailable(orbitquant_stq)
 ```
 
-Or install it and use `find_package(orbitquant_stq 2.0 REQUIRED)`:
+Or install it and use `find_package(orbitquant_stq 2.1 REQUIRED)`:
 
 ```bash
 cmake -S . -B build -DORBITQUANT_STQ_CUDA=ON
@@ -65,15 +65,33 @@ The codebooks, the bit order and the order of the weights in a tile are those of
 | `unit_scale` | 1.0325839 | 0.867 | 0.8897471 |
 | `int8_factor` | 46.545 | 32 | 32 |
 
-1. A 16x16 tile is a circular stream of `256 * bits` bits in little-endian 32-bit words. Each word
-   is read from its most significant bit.
-2. Step `t` reads the 16 bits that end after bit `(t + 1) * fresh_bits` and keeps the low
+The functions name a width by its bits per weight, or by its bits per 16 weights if that is not a
+whole number:
+
+| Weight width | 1.5 bits | 1.75 bits | 2.5 bits |
+| --- | --- | --- | --- |
+| `bits` in the functions | 24 | 28 | 40 |
+| Row of sushi's codebook tables | `pair1-w16-v1`, n = 24 | `pair1-w16-v1`, n = 28 | `pair1-w16-v1`, n = 40 |
+| Weights per window | 2 | 2 | 2 |
+| Fresh bits per window | 3 | 3 and 4 in turn | 5 |
+| Window bits in the hash | 16 | 16 | 16 |
+| Multiplier | `0x58F41BF3` | `0x7AA2BE15` | `0x46C63E17` |
+| Masks | `0x8ED78C13`, `0x8EEE8C03` | `0x8ED78C13`, `0x8ECE8C03` | `0x8F9A8E6E`, `0x8E258FFE` |
+| `unit_scale` | 0.985 | 1 | 0.925 |
+| `int8_factor` | 46.545 | 46.545 | 32 |
+
+These widths have the encoders and the decoders. `cuda::multiply` takes 2, 3 and 4 bits.
+
+1. A 16x16 tile is a circular stream of 256 times the width bits in little-endian 32-bit words. Each
+   word is read from its most significant bit.
+2. Step `t` reads the 16 bits that end after the fresh bits of steps 0 to `t` and keeps the low
    `window bits`.
 3. `hash = window * multiplier`, modulo 2^32.
 4. The weight is `4096 * (a + b)`. `a` and `b` are the binary16 numbers in the two halves of
    `hash & mask`. The sum is rounded to binary16, to nearest and ties to even.
-5. At 2 bits, step `t` decodes slots `2 * t` and `2 * t + 1` of the tile. The second one takes the
-   hash rotated left by three bits and the second mask. At 3 and 4 bits, step `t` decodes slot `t`.
+5. Up to 2.5 bits, step `t` decodes slots `2 * t` and `2 * t + 1` of the tile. The second one takes
+   the hash rotated left and the second mask. The rotation is by three bits, and by 19 at 2.5 bits.
+   At 3 and 4 bits, step `t` decodes slot `t`.
 6. Slot `s` is the weight of output `s / 32 + 8 * (s % 8 / 4)` and input
    `2 * (s / 8 % 4) + s % 2 + 8 * (s / 2 % 2)`, in integer arithmetic.
 
@@ -81,7 +99,10 @@ The tile whose byte `k` is `(37 * k + 11) % 256` decodes to:
 
 | Weight width | Output 0, inputs 0 to 3 | Output 15, inputs 12 to 15 |
 | --- | --- | --- |
+| 1.5 bits | 0.121337890625, 0.568359375, -1.05078125, -0.525390625 | 2.640625, 0.71875, 0.5625, 1.25 |
+| 1.75 bits | 0.69970703125, 1.630859375, -0.00390625, -0.40625 | 1.025390625, 0.06201171875, -1.6357421875, -0.73583984375 |
 | 2 bits | 0.5947265625, 1.7578125, 0.452880859375, 0.623046875 | -0.8720703125, 0.849609375, -1.0009765625, 1.0390625 |
+| 2.5 bits | 0.53173828125, -0.8115234375, 0.361328125, 1.39453125 | -0.22021484375, 1.1025390625, -0.25341796875, 0.2958984375 |
 | 3 bits | -0.53125, 0.0, -1.109375, -0.78125 | 1.28125, 0.578125, -0.015625, -0.0625 |
 | 4 bits | -0.37890625, -0.54296875, -0.46484375, 0.6796875 | 1.84375, 0.7421875, 0.44921875, 1.49609375 |
 

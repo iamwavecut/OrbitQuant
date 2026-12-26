@@ -103,6 +103,7 @@ def test_output_path_for_suite_includes_quantization_variant(tmp_path):
 
 def test_parse_bit_setting_uses_weight_and_activation_bits():
     assert parse_bit_setting("W4A6") == (4, 6)
+    assert parse_bit_setting("W1.75A8") == (1.75, 8)
 
 
 def test_build_quantization_config_for_suite_rejects_unsupported_native_bit_setting():

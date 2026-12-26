@@ -80,8 +80,9 @@ void test_codec(int bits, TileOrder order) {
   const double host_error = nmse(weight, decoded), device_error = nmse(weight, device_decoded);
   std::size_t same = 0;
   for (std::size_t i = 0; i < packed.size(); ++i) same += packed[i] == encoded[i];
-  std::printf("%d bits: error CPU %.6f CUDA %.6f, %.2f%% equal bytes\n", bits, host_error,
-              device_error, 100.0 * double(same) / double(packed.size()));
+  std::printf("%g bits: error CPU %.6f CUDA %.6f, %.2f%% equal bytes\n",
+              format(bits).rate() / 16.0, host_error, device_error,
+              100.0 * double(same) / double(packed.size()));
   REQUIRE(std::fabs(host_error - device_error) < 1e-3 * host_error);
 
   for (auto& byte : packed) byte = std::uint8_t(rng());
@@ -244,8 +245,9 @@ void time_codec(int bits) {
     }
     REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
     if (warm == 1) {
-      std::printf("%d bits: encode %.1f M weights/s, decode %.1f G weights/s\n", bits,
-                  count / encode_time / 1e6, 100 * count / seconds_since(start) / 1e9);
+      std::printf("%g bits: encode %.1f M weights/s, decode %.1f G weights/s\n",
+                  format(bits).rate() / 16.0, count / encode_time / 1e6,
+                  100 * count / seconds_since(start) / 1e9);
     }
   }
 }
@@ -258,7 +260,7 @@ int main() {
     std::puts("no CUDA device, skipped");
     return 0;
   }
-  for (int bits = 2; bits <= 4; ++bits) {
+  for (const int bits : {2, 3, 4, 24, 28, 40}) {
     test_codec(bits, TileOrder::kOutputMajor);
     test_codec(bits, TileOrder::kInputMajor);
     time_codec(bits);

@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+import orbitquant
 from orbitquant.artifacts import OrbitQuantManifest, render_model_card
 from orbitquant.config import OrbitQuantConfig
 
@@ -113,6 +114,26 @@ def test_model_card_converts_the_source_to_the_formats_of_the_artifact(options, 
     assert call in render_model_card(manifest)
     config = eval(call.strip().rstrip(","), {"OrbitQuantConfig": OrbitQuantConfig})
     assert config == OrbitQuantConfig(**options)
+
+
+@pytest.mark.parametrize(
+    ("options", "snippet"), [({"weight_bits": 1.5}, True), ({"module_bits": {"a": 3}}, False)]
+)
+def test_model_card_of_new_widths_needs_the_release_that_wrote_it(options, snippet):
+    manifest = OrbitQuantManifest.from_config(
+        OrbitQuantConfig(activation_bits=8, **options),
+        source_model_id="example/model",
+        source_revision="abc123",
+        source_license="unknown",
+        quantized_modules=["a", "b"],
+        skipped_modules=[],
+        module_bits=options.get("module_bits"),
+    )
+    assert OrbitQuantManifest.from_dict(manifest.to_dict()) == manifest
+    card = render_model_card(manifest)
+    assert f'pip install "orbitquant[hf]>={orbitquant.__version__}"' in card
+    assert ("OrbitQuantConfig(weight_bits=1.5, activation_bits=8)" in card) == snippet
+    assert ("### Convert the source checkpoint on load" in card) == snippet
 
 
 def test_model_card_reports_mixed_module_weight_widths():
