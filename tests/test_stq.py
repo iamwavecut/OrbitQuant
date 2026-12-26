@@ -23,7 +23,7 @@ from orbitquant.codebooks.stq import (
 )
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.gptq import HessianCollector, load_rounded_codes, round_groups
-from orbitquant.kernels import available_backends, cuda_stq, native_packed_matmul
+from orbitquant.kernels import cuda_stq, native_packed_matmul
 from orbitquant.kernels.mps import mps_metal_available
 from orbitquant.kernels.native_packed_matmul import (
     STQ_VOLTA_FP16_ROWS,
@@ -814,7 +814,7 @@ def test_slow_fallbacks_are_announced_once(monkeypatch, caplog):
     trellis._warn_reference_search.cache_clear()
     layers._warn_dense_cpu_weights.cache_clear()
     layers._warn_reference_stq_decoder.cache_clear()
-    available_backends()  # says that Triton cannot build kernels on a host without a compiler
+    layers.available_backends()  # warns on a host without a C compiler
     caplog.clear()
     assert stq_encoder(torch.device("cpu")) == "torch_reference"
     linear = nn.Linear(16, 16)
