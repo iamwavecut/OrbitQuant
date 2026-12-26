@@ -208,8 +208,10 @@ def dense_stq_product_is_faster(
 ) -> bool:
     """Whether PyTorch decodes STQ tiles and multiplies by the dense weight in less time than the
     CUDA library multiplies by the tiles. Never on GPUs with tensor cores for INT8 (Turing)."""
+    if rows <= STQ_DIRECT_ROWS:
+        return False
     capability = torch.cuda.get_device_capability(device)
-    if rows <= STQ_DIRECT_ROWS or capability >= (7, 5):
+    if capability >= (7, 5):
         return False
     if capability < (7, 0):
         return True

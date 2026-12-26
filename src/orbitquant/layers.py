@@ -51,6 +51,19 @@ from orbitquant.trellis import encode_stq, uses_stq
 
 _PACKED_MATMUL_PROBE_MISSING = object()
 _STQ_DECODE_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+# Plain values that every forward writes. ``nn.Module.__setattr__`` first looks for parameters,
+# buffers and submodules, which takes microseconds per value.
+_STATUS_FIELDS = frozenset(
+    {
+        "last_effective_runtime_mode",
+        "last_activation_kernel_backend",
+        "last_forward_device_type",
+        "last_native_w4a4_enabled",
+        "last_native_w4_activation_enabled",
+        "last_native_int8_activation_enabled",
+        "last_activation_cache_hit",
+    }
+)
 
 # Measured crossover on RTX 4090-class hardware: below this row count the
 # per-forward INT8 weight decode dominates torch._int_mm, so the fused Triton
@@ -568,6 +581,9 @@ class OrbitQuantLinear(nn.Module):
         self._compile_handle = _compile_registry_register(self)
 
     def __setattr__(self, name, value):
+        if name in _STATUS_FIELDS:
+            object.__setattr__(self, name, value)
+            return
         super().__setattr__(name, value)
         if name == "_hf_hook" and accelerate_hook_offloads(self):
             self.clear_dequantized_cache()
@@ -1529,7 +1545,6 @@ class OrbitQuantLinear(nn.Module):
         """INT8 product of the quantized activations and the STQ tiles. The native kernel decodes
         the tiles in registers, the Triton GEMM reads a weight decoded to INT8 for this call. ``x``
         is the unrotated input: the quantizer applies both RPBH rounds."""
-        rows = x.reshape(-1, self.in_features)
         absmax = self.activation_codebook is None
         # One quantizer for every row count: the kernels differ in the last bits of a few norms.
         native = self._quantizes_with_native_library(x.device)
@@ -1543,7 +1558,9 @@ class OrbitQuantLinear(nn.Module):
             self.activation_eps,
         )
         (codes, token_scales), self.last_activation_cache_hit = (
-            _get_or_create_shared_activation_quantization(x, signature, lambda: quantizer(rows))
+            _get_or_create_shared_activation_quantization(
+                x, signature, lambda: quantizer(x.reshape(-1, self.in_features))
+            )
         )
         self.last_activation_kernel_backend = (
             f"{backend}_absmax_int8" if absmax else f"{backend}_int8_surrogate"
