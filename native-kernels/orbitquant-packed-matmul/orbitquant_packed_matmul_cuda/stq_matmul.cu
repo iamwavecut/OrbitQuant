@@ -53,12 +53,13 @@ const uint32_t *packed_words(OrbitQuantTensor const &packed, int64_t outputs, in
 // Calls `function` with the weight width, which packed_words has checked, as a constant.
 template <typename Function>
 void dispatch_bits(int64_t bits, Function &&function) {
-  if (bits == 2) {
-    function(std::integral_constant<int, 2>{});
-  } else if (bits == 3) {
-    function(std::integral_constant<int, 3>{});
-  } else {
-    function(std::integral_constant<int, 4>{});
+  switch (bits) {
+    case 2: return function(std::integral_constant<int, 2>{});
+    case 3: return function(std::integral_constant<int, 3>{});
+    case 4: return function(std::integral_constant<int, 4>{});
+    case 24: return function(std::integral_constant<int, 24>{});
+    case 28: return function(std::integral_constant<int, 28>{});
+    case 40: return function(std::integral_constant<int, 40>{});
   }
 }
 
@@ -118,6 +119,7 @@ void matmul_stq(OrbitQuantTensor &out, OrbitQuantTensor const &x, OrbitQuantTens
   STD_TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.scalar_type() == ScalarType::Char &&
                       x.dim() == 2 && is_aligned(x, 4),
                   "x must be a contiguous, 4-byte aligned CUDA INT8 matrix");
+  STD_TORCH_CHECK(bits >= 2 && bits <= 4, "products take weights of 2, 3 or 4 bits");
   const int64_t rows = x.size(0);
   const auto on_device = [&](OrbitQuantTensor const &tensor) {
     return tensor.device() == x.device() && tensor.is_contiguous();

@@ -26,14 +26,14 @@ def _metadata_config(model: torch.nn.Module, config: OrbitQuantConfig) -> OrbitQ
     return OrbitQuantConfig.from_dict(values)
 
 
-def _module_bits(model: torch.nn.Module, config) -> dict[str, int]:
+def _module_bits(model: torch.nn.Module, config) -> dict[str, int | float]:
     """Per-module weight bit-widths that differ from the config default."""
     from orbitquant.layers import OrbitQuantLinear
 
-    overrides: dict[str, int] = {}
+    overrides: dict[str, int | float] = {}
     for name, module in model.named_modules():
         if isinstance(module, OrbitQuantLinear) and module.weight_bits != config.weight_bits:
-            overrides[name] = int(module.weight_bits)
+            overrides[name] = module.weight_bits
     return overrides
 
 

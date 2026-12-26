@@ -233,3 +233,15 @@ def test_diffusers_manual_quantize_model_persists_quantization_config(tmp_path):
 
     assert saved_config["quantization_config"] == config.to_dict()
     assert isinstance(restored.transformer_blocks[0]["attn"]["to_q"], OrbitQuantLinear)
+
+
+def test_a_diffusers_model_with_planned_widths_loads(tmp_path):
+    register_hf_quantizers()
+    model, name = TinyDiffusersTransformer(), "transformer_blocks.0.attn.to_q"
+    config = OrbitQuantConfig(block_size=8, target_policy="universal", module_bits={name: 2})
+    quantize_model(model, config, quantization_device=None)
+    model.save_pretrained(tmp_path)
+    loaded = TinyDiffusersTransformer.from_pretrained(tmp_path)
+    assert loaded.get_submodule(name).weight_bits == 2
+    for key, tensor in loaded.state_dict().items():
+        assert torch.equal(tensor, model.state_dict()[key].to(tensor.dtype)), key

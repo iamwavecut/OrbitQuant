@@ -283,7 +283,7 @@ class OrbitQuantizer(*_hf_base_classes()):
         if cached is not None and cached[0] is model:
             return cached[1]
         decisions = classify_linear_modules_for_quantization(
-            model, self.quantization_config
+            model, self.quantization_config, loading=self.pre_quantized
         )
         self._classification_cache = (model, decisions)
         return decisions
@@ -606,6 +606,7 @@ class OrbitQuantizer(*_hf_base_classes()):
             or self._transformers_streaming_quantization
             or self._diffusers_streaming_quantization
         ):
+            self._classified_decisions(model)  # while the model still has its linear modules
             prepare_prequantized_linear_modules(
                 model,
                 self.quantization_config,

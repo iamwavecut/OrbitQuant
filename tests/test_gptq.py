@@ -4,12 +4,14 @@ import pytest
 import torch
 
 from orbitquant.codebooks.lloyd_max import get_codebook
+from orbitquant.codebooks.stq import decode_stq
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.gptq import (
     HessianCollector,
     gptq_round,
     load_rounded_codes,
     round_groups,
+    stq_round,
     update_state_dict,
 )
 from orbitquant.layers import OrbitQuantLinear
@@ -204,3 +206,87 @@ def test_damping_grows_until_the_hessian_factorizes():
     codes, scale, damping = gptq_round(weight, hessian, bits=4, return_damping=True)
     assert codes.shape == weight.shape
     assert damping.item() == pytest.approx(1.0)
+
+
+def _stq_error(weight, hessian, tiles, norm, bits):
+    decoded = decode_stq(
+        tiles.reshape(-1, tiles.shape[-1]),
+        bits=bits,
+        out_features=weight.shape[1],
+        in_features=weight.shape[2],
+    )
+    diff = weight[0] - decoded * norm[0, :, None] * weight.shape[2] ** -0.5
+    energy = ((weight[0] @ hessian[0]) * weight[0]).sum()
+    return (((diff @ hessian[0]) * diff).sum() / energy).item()
+
+
+@pytest.mark.parametrize("bits", [2, 4])
+def test_sweeps_lower_the_output_error_of_stq_tiles(bits):
+    x = _calibration(2048)
+    torch.manual_seed(2)
+    weight, hessian = torch.randn(1, 2 * DIM, DIM), (x.T @ x)[None]
+    errors = []
+    for sweeps in (0, 1, 2):
+        tiles, decoded, norm, _ = stq_round(weight, hessian, bits=bits, sweeps=sweeps)
+        errors.append(_stq_error(weight, hessian, tiles, norm, bits))
+        diff = weight - decoded * norm[:, :, None]
+        own = ((diff @ hessian) * diff).sum() / ((weight @ hessian) * weight).sum()
+        assert errors[-1] == pytest.approx(own.item(), rel=1e-3)
+    assert errors[1] < 0.95 * errors[0]
+    assert errors[2] <= errors[1] * 1.001
+
+
+def test_shrinking_helps_an_expert_with_few_tokens():
+    config = replace(_config(), weight_bits=2, lowbit_boundary_protection=0)
+    torch.manual_seed(3)
+    experts = torch.nn.ModuleList(torch.nn.Linear(DIM, DIM, bias=False) for _ in range(4))
+    names = [str(i) for i in range(4)]
+    data = _calibration(4096)
+    fresh, errors = data[2048:], []
+    for tokens in (0, 256):
+        with HessianCollector(experts, [[name] for name in names], config) as hessians:
+            for expert, x in zip(experts, data[:1552].split([512, 512, 512, 16]), strict=True):
+                expert(x)
+        hessians.shrink(names, tokens)
+        assert hessians.tokens["3"] == 16 + tokens
+        rounded = torch.nn.ModuleList([torch.nn.Linear(DIM, DIM, bias=False)])
+        rounded[0].weight.data = experts[3].weight.data.clone()
+        codes = round_groups(experts, [["3"]], hessians, config)
+        quantize_model(rounded, config)
+        load_rounded_codes(rounded, {"0": codes["3"]})
+        error = rounded[0](fresh) - experts[3](fresh)
+        errors.append((error.square().sum() / experts[3](fresh).square().sum()).item())
+    assert errors[1] < errors[0]
+
+
+def test_shrinking_twice_adds_the_tokens_of_both_times():
+    hessians = []
+    for steps in ((64, 64), (128,)):
+        with HessianCollector(_Block(), [["q"]], _config()) as collector:
+            collector.model.q(_calibration(64))
+        for tokens in steps:
+            collector.shrink(["q"], tokens)
+        hessians.append(collector["q"])
+    torch.testing.assert_close(*hessians)
+
+
+def test_shrinking_adds_tokens_of_the_common_input():
+    model = _Block()
+    x = _calibration(64)
+    with HessianCollector(model, [["q"], ["k"], ["o"]], _config()) as hessians:
+        model.q(x)
+        model.k(2 * x[:16])
+    before = {name: hessians[name].clone() for name in ("q", "k")}
+    hessians.shrink(["q", "k", "o"], 80)
+    mean = (before["q"] + before["k"]) / 80
+    torch.testing.assert_close(hessians["q"], before["q"] + 80 * mean, rtol=1e-5, atol=1e-3)
+    # "o" read nothing: only the common part.
+    torch.testing.assert_close(hessians["o"], 80 * mean, rtol=1e-5, atol=1e-3)
+    changed = hessians["k"].clone()
+    hessians.shrink(["k"], 16, toward="identity")
+    # It has read 16 tokens and got 80 above: 16 more are a sixth of its own level.
+    level = changed.diagonal().mean() / 6
+    expected = changed + level * torch.eye(DIM)
+    torch.testing.assert_close(hessians["k"], expected, rtol=1e-5, atol=1e-3)
+    with pytest.raises(ValueError, match="toward"):
+        hessians.shrink(["k"], 1, toward="median")

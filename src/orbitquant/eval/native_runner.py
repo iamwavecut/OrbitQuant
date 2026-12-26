@@ -10,11 +10,12 @@ from typing import Any
 
 import torch
 
+from orbitquant.codebooks.stq import weight_width
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.eval.native_settings import NativeSuite
 from orbitquant.modeling import QuantizationSummary, quantize_linear_modules
 
-_BIT_SETTING_RE = re.compile(r"^W(?P<weight>\d+)A(?P<activation>\d+)$")
+_BIT_SETTING_RE = re.compile(r"^W(?P<weight>\d+(?:\.\d+)?)A(?P<activation>\d+)$")
 _TARGET_POLICY_BY_SUITE = {
     "flux2-native": "flux2",
     "flux1-schnell-native": "flux",
@@ -107,11 +108,11 @@ def build_pipeline_kwargs(
     return kwargs
 
 
-def parse_bit_setting(bit_setting: str) -> tuple[int, int]:
+def parse_bit_setting(bit_setting: str) -> tuple[int | float, int]:
     match = _BIT_SETTING_RE.match(bit_setting)
     if match is None:
         raise ValueError("bit_setting must use the form W<weight_bits>A<activation_bits>")
-    return int(match.group("weight")), int(match.group("activation"))
+    return weight_width(float(match.group("weight"))), int(match.group("activation"))
 
 
 def build_quantization_config_for_suite(

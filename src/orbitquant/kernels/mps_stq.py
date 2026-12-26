@@ -83,12 +83,13 @@ inline float orbitquant_stq_half_sum(uint hash) {
 }
 
 // Weights [out, in] of a tile matrix; thread = (lane, tile). A lane is eight slots of the stream:
-// the inputs 2 * (lane % 4) + {0, 1, 8, 9} of the outputs lane / 4 and lane / 4 + 8.
-template <int BITS, uint MULTIPLIER, uint MASK, uint ROTATED_MASK, typename out_t>
+// the inputs 2 * (lane % 4) + {0, 1, 8, 9} of the outputs lane / 4 and lane / 4 + 8. RATE is the
+// bits of 16 weights.
+template <int RATE, uint MULTIPLIER, uint MASK, uint ROTATED_MASK, uint TURN, typename out_t>
 inline void orbitquant_stq_decode_impl(
     const device uint* words, const device float* row_scales, device out_t* output,
     constant int& in_features, constant float& unit_scale, uint2 at) {
-  constexpr int values = BITS == 2 ? 2 : 1, total = 256 * BITS, count = total / 32;
+  constexpr int values = TURN == 0 ? 1 : 2, total = 16 * RATE, count = total / 32;
   const int lane = int(at.x), tile = int(at.y), columns = in_features / 16;
   const device uint* tile_words = words + tile * count;
   const int column = (tile % columns) * 16 + 2 * (lane % 4);
@@ -98,25 +99,25 @@ inline void orbitquant_stq_decode_impl(
     device out_t* target = output + row * in_features + column;
     for (int k = 0; k < 4; ++k) {
       const int slot = 8 * lane + 4 * half_tile + k;
-      const int start = ((slot / values + 1) * BITS * values - 16 + total) % total;
+      const int start = ((slot / values + 1) * values * RATE / 16 - 16 + total) % total;
       const int first = start >> 5, offset = start & 31;
       const ulong pair = (ulong(tile_words[first]) << 32) | tile_words[(first + 1) % count];
-      const uint window = uint(pair >> (48 - offset)) & (BITS == 2 ? 0xFFFFu : 0x7FFFu);
+      const uint window = uint(pair >> (48 - offset)) & (values == 2 ? 0xFFFFu : 0x7FFFu);
       const uint hash = window * MULTIPLIER;
       const float value = values == 1 || k % 2 == 0
           ? orbitquant_stq_half_sum(hash & MASK)
-          : orbitquant_stq_half_sum(((hash << 3) | (hash >> 29)) & ROTATED_MASK);
+          : orbitquant_stq_half_sum(((hash << TURN) | (hash >> (32 - TURN))) & ROTATED_MASK);
       target[k % 2 + 8 * (k / 2)] = out_t((value * unit_scale) * row_scale);
     }
   }
 }
 
-#define ORBITQUANT_STQ_DECODE(NAME, BITS, OUT)                                                  \
+#define ORBITQUANT_STQ_DECODE(NAME, RATE, OUT)                                                  \
 kernel void NAME(const device uint* words [[buffer(0)]],                                         \
     const device float* row_scales [[buffer(1)]], device OUT* output [[buffer(2)]],              \
     constant int& in_features [[buffer(3)]], constant float& unit_scale [[buffer(4)]],           \
     uint2 at [[thread_position_in_grid]]) {                                                      \
-  orbitquant_stq_decode_impl<BITS, HASH_##BITS, OUT>(words, row_scales, output, in_features,     \
+  orbitquant_stq_decode_impl<RATE, HASH_##RATE, OUT>(words, row_scales, output, in_features,     \
                                                      unit_scale, at);                            \
 }
 """
@@ -127,10 +128,11 @@ _DECODE_TYPES = {torch.float32: "float", torch.float16: "half", torch.bfloat16: 
 
 def _source() -> str:
     lines = [_SOURCE]
-    for bits, (multiplier, masks) in HASH.items():
-        lines.append(f"#define HASH_{bits} {multiplier}u, {masks[0]}u, {masks[-1]}u")
+    for bits, (multiplier, masks, turn) in HASH.items():
+        rate = int(16 * bits)
+        lines.append(f"#define HASH_{rate} {multiplier}u, {masks[0]}u, {masks[-1]}u, {turn}u")
         lines += [
-            f"ORBITQUANT_STQ_DECODE(orbitquant_stq_decode_{name}_w{bits}, {bits}, {name})"
+            f"ORBITQUANT_STQ_DECODE(orbitquant_stq_decode_{name}_{rate}, {rate}, {name})"
             for name in _DECODE_TYPES.values()
         ]
     return "\n".join(lines) + "\n"
@@ -196,14 +198,14 @@ def decode_stq_with_mps(
     packed: torch.Tensor,
     row_scales: torch.Tensor,
     *,
-    bits: int,
+    bits: int | float,
     out_features: int,
     in_features: int,
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """Packed tiles -> ``[out, in]`` weights, each row times its scale."""
     output = torch.empty((out_features, in_features), device="mps", dtype=dtype)
-    getattr(_shader(), f"orbitquant_stq_decode_{_DECODE_TYPES[dtype]}_w{bits}")(
+    getattr(_shader(), f"orbitquant_stq_decode_{_DECODE_TYPES[dtype]}_{int(16 * bits)}")(
         packed.reshape(-1).contiguous(),
         row_scales.to(device="mps", dtype=torch.float32).contiguous(),
         output,

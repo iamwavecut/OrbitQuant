@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from orbitquant.codebooks.stq import weight_width
 from orbitquant.config import OrbitQuantConfig
 
 
@@ -11,7 +12,7 @@ class OrbitQuantManifest:
     source_model_id: str
     source_revision: str
     source_license: str
-    weight_bits: int
+    weight_bits: int | float
     activation_bits: int
     rotation_seed: int
     block_size: int | str
@@ -35,9 +36,11 @@ class OrbitQuantManifest:
     adaln_modules: list[str] = field(default_factory=list)
     skipped_modules: list[str] = field(default_factory=list)
     module_shapes: dict[str, list[int]] = field(default_factory=dict)
-    # Per-module weight bit-width overrides (low-bit protection);
+    # Per-module weight bit-width overrides (low-bit protection or config.module_bits);
     # absent for uniform-precision artifacts, keeping the format unchanged.
-    module_bits: dict[str, int] = field(default_factory=dict)
+    module_bits: dict[str, int | float] = field(default_factory=dict)
+    # Whether config.module_bits gave some of them; absent if not.
+    planned_module_bits: bool = False
     checksums: dict[str, str] = field(default_factory=dict)
     # The release that quantized the weights; absent in artifacts of 0.19 and older.
     orbitquant_version: str = "unknown"
@@ -55,7 +58,7 @@ class OrbitQuantManifest:
         adaln_modules: list[str] | None = None,
         module_shapes: dict[str, list[int]] | None = None,
         checksums: dict[str, str] | None = None,
-        module_bits: dict[str, int] | None = None,
+        module_bits: dict[str, int | float] | None = None,
         quantization_device: str = "unknown",
         weight_quantization_backend: str = "unknown",
         quantization_staging_mode: str = "unknown",
@@ -90,6 +93,7 @@ class OrbitQuantManifest:
             skipped_modules=list(skipped_modules),
             module_shapes={} if module_shapes is None else dict(module_shapes),
             module_bits={} if module_bits is None else dict(module_bits),
+            planned_module_bits=bool(config.module_bits),
             checksums={} if checksums is None else dict(checksums),
             orbitquant_version=__version__,
         )
@@ -141,6 +145,7 @@ class OrbitQuantManifest:
             "skipped_modules": self.skipped_modules,
             "module_shapes": self.module_shapes,
             **({"module_bits": self.module_bits} if self.module_bits else {}),
+            **({"planned_module_bits": True} if self.planned_module_bits else {}),
             "checksums": self.checksums,
         }
 
@@ -150,7 +155,7 @@ class OrbitQuantManifest:
             source_model_id=data["source_model_id"],
             source_revision=data["source_revision"],
             source_license=data["source_license"],
-            weight_bits=int(data["weight_bits"]),
+            weight_bits=weight_width(data["weight_bits"]),
             activation_bits=int(data["activation_bits"]),
             rotation_seed=int(data.get("rotation_seed", 0)),
             block_size=data.get("block_size", "paper"),
@@ -174,9 +179,10 @@ class OrbitQuantManifest:
             skipped_modules=list(data.get("skipped_modules", [])),
             module_shapes=dict(data.get("module_shapes", {})),
             module_bits={
-                str(key): int(value)
+                str(key): weight_width(value)
                 for key, value in (data.get("module_bits") or {}).items()
             },
+            planned_module_bits=bool(data.get("planned_module_bits", False)),
             checksums=dict(data.get("checksums", {})),
             orbitquant_version=data.get("orbitquant_version", "unknown"),
         )

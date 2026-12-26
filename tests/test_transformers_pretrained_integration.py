@@ -11,7 +11,7 @@ from orbitquant.adaln import RTNInt4Linear
 from orbitquant.artifacts import load_orbitquant_artifact
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.layers import OrbitQuantLinear
-from orbitquant.modeling import _auto_quantization_device
+from orbitquant.modeling import _auto_quantization_device, quantize_model
 from orbitquant.quantizer import register_hf_quantizers
 
 transformers = pytest.importorskip("transformers")
@@ -305,3 +305,29 @@ def test_transformers_pretrained_save_pretrained_round_trips_pre_quantized_model
     assert isinstance(restored.proj_out, torch.nn.Linear)
     x = torch.randn(2, 3, 16)
     assert torch.isfinite(restored(x)).all()
+
+
+def test_planned_widths_load_with_and_without_the_head(tmp_path):
+    register_hf_quantizers()
+    sizes = dict(hidden_size=32, intermediate_size=64, num_attention_heads=4, vocab_size=64)
+    config, other = (transformers.LlamaConfig(num_hidden_layers=1, **sizes) for _ in range(2))
+    plan = {"model.layers.0.self_attn.q_proj": 3, "model.layers.0.mlp.up_proj": 2}
+    quantization = OrbitQuantConfig(target_policy="universal", module_bits=plan)
+    model = transformers.LlamaForCausalLM(config).eval()
+    quantize_model(model, quantization, quantization_device=None)
+    model.save_pretrained(tmp_path / "head")
+    base = transformers.LlamaModel.from_pretrained(tmp_path / "head").eval()
+    assert base.layers[0].self_attn.q_proj.weight_bits == 3
+    assert base.layers[0].mlp.up_proj.weight_bits == 2
+    ids = torch.arange(8)[None]
+    with torch.no_grad():
+        assert torch.equal(base(ids).last_hidden_state, model.model(ids).last_hidden_state)
+    base.save_pretrained(tmp_path / "base")
+    again = transformers.LlamaForCausalLM.from_pretrained(tmp_path / "base")
+    assert again.model.layers[0].self_attn.q_proj.weight_bits == 3
+    # A conversion has no saved widths to follow: there a wrong name is an error.
+    transformers.LlamaForCausalLM(other).save_pretrained(tmp_path / "source")
+    with pytest.raises(ValueError, match="does not quantize"):
+        transformers.LlamaModel.from_pretrained(
+            tmp_path / "source", quantization_config=quantization
+        )

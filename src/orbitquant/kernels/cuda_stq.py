@@ -14,7 +14,8 @@ from functools import cache
 
 import torch
 
-from orbitquant.codebooks.stq import TILE, UNIT_SCALE, STQCodebook
+from orbitquant.codebooks.stq import TILE, UNIT_SCALE, STQCodebook, packed_bytes
+from orbitquant.kernels.native_ops import stq_width
 from orbitquant.kernels.provision import kernel_source_root
 
 logger = logging.getLogger(__name__)
@@ -63,11 +64,11 @@ def _source() -> str:
 
 
 @cache
-def _compile(bits: int, architecture: str) -> tuple[bytes, bytes]:
-    """Cubin and mangled name of the encoder."""
+def _compile(width: int, architecture: str) -> tuple[bytes, bytes]:
+    """Cubin and mangled name of the encoder of one ``stq_width``."""
     nvrtc = _nvrtc()
     program = ctypes.c_void_p()
-    expression = f"orbitquant::stq::cuda::encode_kernel<{bits}>".encode()
+    expression = f"orbitquant::stq::cuda::encode_kernel<{width}>".encode()
     _check(
         nvrtc.nvrtcCreateProgram(
             ctypes.byref(program), _source().encode(), b"orbitquant_stq.cu", 0, None, None
@@ -98,9 +99,9 @@ def _compile(bits: int, architecture: str) -> tuple[bytes, bytes]:
 
 
 @cache
-def _kernel(bits: int, device: int) -> ctypes.c_void_p:
+def _kernel(width: int, device: int) -> ctypes.c_void_p:
     major, minor = torch.cuda.get_device_capability(device)
-    binary, name = _compile(bits, f"sm_{major}{minor}")
+    binary, name = _compile(width, f"sm_{major}{minor}")
     module, function = ctypes.c_void_p(), ctypes.c_void_p()
     _check(_driver().cuModuleLoadData(ctypes.byref(module), binary), "cuModuleLoadData")
     _check(
@@ -145,8 +146,10 @@ def encode_stq_with_cuda(weight: torch.Tensor, codebook: STQCodebook) -> torch.T
     tile_bytes = steps << (codebook.window_bits - codebook.fresh_bits)
     batch = min(tiles, search_batch(device, tile_bytes))
     with torch.cuda.device(device):
-        kernel = _kernel(bits, device.index)
-        packed = torch.empty(outputs * inputs * bits // 8, dtype=torch.uint8, device=device)
+        kernel = _kernel(stq_width(bits), device.index)
+        packed = torch.empty(
+            packed_bytes(outputs * inputs, bits), dtype=torch.uint8, device=device
+        )
         choices = torch.empty(batch * tile_bytes, dtype=torch.uint8, device=device)
         stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
         for first in range(0, tiles, batch):

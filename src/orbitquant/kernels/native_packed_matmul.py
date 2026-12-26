@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 
 from orbitquant.codebooks import LloydMaxCodebook
+from orbitquant.codebooks.stq import packed_bytes
 from orbitquant.kernels import native_ops, provision
 
 _DEVICE_TYPES = ("cpu", "cuda", "mps")
@@ -151,7 +152,7 @@ def native_stq_available(device_type: str = "cpu") -> bool:
     return device_type == "cpu" and callable(supports_cpu_stq) and bool(supports_cpu_stq())
 
 
-def encode_stq_with_native_kernel(weight: torch.Tensor, *, bits: int) -> torch.Tensor:
+def encode_stq_with_native_kernel(weight: torch.Tensor, *, bits: int | float) -> torch.Tensor:
     """``orbitquant.trellis.encode_stq`` on the CPU."""
     kernel = load_native_packed_matmul_kernel("cpu")
     return kernel.stq_encode_cpu(weight.to(torch.float32).contiguous(), bits)
@@ -161,7 +162,7 @@ def decode_stq_with_native_kernel(
     packed: torch.Tensor,
     row_scales: torch.Tensor,
     *,
-    bits: int,
+    bits: int | float,
     out_features: int,
     in_features: int,
     dtype: torch.dtype,
@@ -248,7 +249,7 @@ def matmul_stq_with_native_cpu_kernel(
     packed: torch.Tensor,
     row_scales: torch.Tensor,
     *,
-    bits: int,
+    bits: int | float,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``x [..., in]`` times the weights of ``decode_stq_with_native_kernel``."""
@@ -263,12 +264,12 @@ def matmul_stq_with_native_cpu_kernel(
     dtype = x.dtype if x.dtype == torch.bfloat16 and _cpu_multiplies_bf16() else torch.float32
     rows = rows.to(dtype)
     output = torch.empty((len(rows), out_features), dtype=x.dtype, device="cpu")
-    flat, row_bytes = packed.reshape(-1), in_features * bits // 8
-    band = 16 * max(16, torch.get_num_threads())
-    for first in range(0, out_features, band):
+    flat, band = packed.reshape(-1), 16 * max(16, torch.get_num_threads())
+    band_bytes = packed_bytes(band * in_features, bits)
+    for index, first in enumerate(range(0, out_features, band)):
         outputs = slice(first, first + band)
         scales = row_scales[outputs]
-        tiles = flat[first * row_bytes : (first + band) * row_bytes]
+        tiles = flat[index * band_bytes : (index + 1) * band_bytes]
         weight = kernel.stq_decode_cpu(tiles, scales, len(scales), in_features, bits, dtype)
         offsets = None if bias is None else bias[outputs].to(dtype)
         output[:, outputs] = F.linear(rows, weight, offsets).to(x.dtype)

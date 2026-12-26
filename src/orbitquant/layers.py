@@ -15,7 +15,13 @@ from torch.nn import functional as F
 from orbitquant.codebooks import get_codebook
 from orbitquant.codebooks.int8_surrogate import fit_int8_centroid_surrogate
 from orbitquant.codebooks.lloyd_max import codebook_retained_energy
-from orbitquant.codebooks.stq import TILE, decode_stq, get_stq_codebook, stq_row_fit
+from orbitquant.codebooks.stq import (
+    STQ_INT8_BITS,
+    TILE,
+    decode_stq,
+    get_stq_codebook,
+    stq_row_fit,
+)
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.kernels import (
     available_backends,
@@ -246,8 +252,8 @@ def _torch_uses_hip() -> bool:
     return bool(getattr(torch.version, "hip", None))
 
 
-def _packed_length(value_count: int, bits: int) -> int:
-    return (value_count * bits + 7) // 8
+def _packed_length(value_count: int, bits: int | float) -> int:
+    return (int(value_count * bits) + 7) // 8
 
 
 def _first_available_device(*tensors: torch.Tensor | None) -> torch.device | None:
@@ -390,7 +396,7 @@ def _quantize_weight_bounded(
     for row_start, row_end in iter_aligned_row_tiles(
         out_features,
         in_features,
-        bits,
+        8 if stq else bits,  # any 16 rows of tiles end on a byte
         row_tile_size,
     ):
         tile = tile_to_device(weight[row_start:row_end], work_device)
@@ -1627,6 +1633,8 @@ class OrbitQuantLinear(nn.Module):
         """What keeps this input from the INT8 product of STQ weights, or None."""
         if not x.is_cuda or _torch_uses_hip():
             return "it needs an NVIDIA GPU"
+        if self.weight_bits not in STQ_INT8_BITS:
+            return f"it does not take {self.weight_bits}-bit weights"
         if x.dtype not in _STQ_DECODE_DTYPES:
             return f"it does not take {x.dtype} inputs"
         # The INT8 surrogate exists for up to 6-bit activation codebooks.

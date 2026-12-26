@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from orbitquant.artifacts.manifest import OrbitQuantManifest
@@ -140,6 +141,14 @@ def test_lowbit_interior_protection_can_be_forced_or_disabled():
     assert forced_decisions["layers.2.attention.to_q"].weight_bits is None
     assert forced_decisions["layers.2.attention.to_v"].weight_bits == 3
     assert all(decision.weight_bits is None for decision in disabled_decisions.values())
+
+
+@pytest.mark.parametrize("bits", [1.5, 1.75, 2])
+def test_lowbit_interior_protection_covers_all_widths_up_to_two_bits(bits):
+    config = OrbitQuantConfig(weight_bits=bits, activation_bits=8, lowbit_boundary_protection=0)
+    names = ["layers.2.attention.to_q", "layers.2.attention.to_v"]
+    decisions = apply_lowbit_protection(_decisions(names), config, target_policy="universal")
+    assert [decisions[name].weight_bits for name in names] == [None, 3]
 
 
 def test_lowbit_interior_protection_is_inert_above_w2():

@@ -15,7 +15,7 @@ The implementation is clean-room and Apache-2.0 licensed.
 - Built-in support for `torch.nn.Linear` and Hugging Face `Conv1D` projections.
 - Public adapters for custom `F.linear`-equivalent module types and transposed
   weight layouts.
-- RPBH rotation, STQ trellis codes for 2/3/4-bit weights, exact unit-sphere Lloyd-Max
+- RPBH rotation, STQ trellis codes for 1.5- to 4-bit weights, exact unit-sphere Lloyd-Max
   codebooks for the other widths, and online activation quantization without calibration data.
 - Model-specific policies for paper-sensitive AdaLN and output-layer handling.
 - Optional GPTQ rounding (`orbitquant.gptq`): calibrated codes in the same codebook and
@@ -100,6 +100,11 @@ load_rounded_codes(model, codes)
   factorize gets 10x more damping, up to six times; `RoundedCodes.damping` reports the value
   used, and `rtn_error` / `gptq_error` report the Hessian-weighted output error of the codes
   chosen without data and of GPTQ rounding.
+- `sweeps=1` searches the STQ tiles once more, given the errors of all other columns. A sweep takes
+  about as long as the first pass.
+- An expert of a mixture-of-experts layer that the router seldom chose reads fewer tokens than it
+  has input columns. `hessians.shrink(names, tokens)` blends the Hessians of such projections with
+  their mean, as if each had read `tokens` more tokens of it.
 
 On four MLP blocks of Qwen3-0.6B (weights only), the KL divergence from the original model was:
 
@@ -116,6 +121,110 @@ On the MOSS-Image 4-bit transformer with Lloyd-Max weights, calibrated on 10 pro
 steps, the mean LPIPS of 8 generated images against BF16 fell from 0.371 (nearest rounding) to
 0.209; 6-bit nearest rounding gives 0.166.
 
+### A whole model in order
+
+`round_blocks` runs these steps over a stack of blocks. Every projection is calibrated on what the
+already rounded ones before it produce, and fitted to the output of the original block for the same
+input. It then also makes up for the part of their error that its own input reveals:
+
+```python
+from orbitquant.calibration import round_blocks
+
+blocks = [f"model.layers.{i}" for i in range(model.config.num_hidden_layers)]
+stages = [
+    ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
+    ["self_attn.o_proj"],
+    ["mlp.gate_proj", "mlp.up_proj"],
+    ["mlp.down_proj"],
+]
+codes = round_blocks(model, blocks, stages, batches, config)
+quantize_model(model, config)
+load_rounded_codes(model, codes)
+```
+
+- `stages` are the projections of one block in the order in which it runs them. The result has the
+  size and the format of any other artifact.
+- The projections of one stage need one width. The [protection of 2-bit
+  models](#quantize-a-transformers-model) gives `v_proj` another one than `q_proj` and `k_proj`: put
+  it into a stage of its own, or switch the protection off with `lowbit_boundary_protection=0` and
+  `lowbit_interior_protection=False`.
+- `batches` are keyword arguments of the model, one text each, without padding. For a chat model use
+  answers that it wrote itself.
+- A block must pass on one tensor, as the blocks of language models do. For any other flow, give
+  `HessianCollector` the projections of an unrounded copy as `originals` and call `round_groups`.
+- Experts behind a router need `fit=False`: once the projections before it are rounded, the router
+  gives an expert other tokens than its original got.
+- The model and the hidden states of all batches must fit on the device. For a larger model leave it
+  in host memory and pass `device="cuda"`: the GPU then holds one block and one batch at a time
+  (Qwen3-4B at 3 bits: at most 3.8 GiB of GPU memory for 7.5 GiB of weights, the same KL
+  divergence). Add `run=lambda model, batch: model.model(**batch)` to skip the output layer, which
+  would run on the CPU.
+
+[`examples/calibrate_language_model.py`](examples/calibrate_language_model.py) does all steps for a
+chat model that fits on one GPU: it collects the model's own answers, calibrates, measures the
+divergence on other answers with a 95% interval, and saves the result.
+
+KL divergence from the original model on 64 of its own answers, A8 activations, calibrated on 192
+other answers. The size is the same in every column; brackets hold 95% intervals:
+
+| Model | Bits | No calibration | Groups calibrated on the original model | `round_blocks` | To the column before |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B | 3 | 0.671 | 0.131 | 0.090 | 0.69 [0.67, 0.71] |
+| Qwen3-0.6B | 2 | 5.252 | 0.578 | 0.366 | 0.63 [0.61, 0.66] |
+| SmolLM2-1.7B-Instruct | 3 | 0.311 | 0.069 | 0.060 | 0.87 [0.82, 0.92] |
+| SmolLM2-1.7B-Instruct | 2 | 5.185 | 0.325 | 0.266 | 0.82 [0.79, 0.85] |
+| Qwen3-4B | 3 | 0.334 | 0.086 | 0.077 | 0.90 [0.86, 0.95] |
+| Qwen3-4B | 2 | 1.505 | 0.398 | 0.359 | 0.90 [0.86, 0.94] |
+
+### Bits under one size limit
+
+Not every projection is worth the same number of bits. `orbitquant.calibration` measures how much a
+weight error of each projection changes the output of the model, and spends a fixed size where it
+lowers that change the most:
+
+```python
+from dataclasses import replace
+
+from orbitquant.calibration import measure_sensitivity, plan_bits
+
+cost = measure_sensitivity(model, names, batches)  # BF16 model, one backward pass per batch
+sizes = {name: model.get_submodule(name).weight.numel() for name in names}
+config = replace(config, module_bits=plan_bits(cost, sizes, mean_bits=3, groups=groups))
+```
+
+- `config.module_bits` holds the width of each listed projection. `round_groups`, `quantize_model`,
+  checkpoint conversion and saved artifacts follow it. OrbitQuant 0.23 and older cannot load such an
+  artifact.
+- `groups` keeps one width for projections that share an input, as GPTQ and the fused runtime need.
+- `widths=(1.5, 1.75, 2, 2.5, 3)` lets a plan use the fractional widths of STQ too. They have no
+  INT8 products: OrbitQuant decodes such a weight in every forward for a dense product, and fused
+  blocks do not take them.
+- `measure_sensitivity` reads `output.logits` and estimates the KL divergence. For another output,
+  pass `score`. Every batch is one random draw: many short texts are better than a few long ones.
+- Use text of the kind that the model will see: answers that the model wrote itself for a chat model,
+  with all subjects that matter. An expert of a subject that is absent looks unimportant. Judge the
+  plan on other texts than it was made from.
+- A plan for one kind of text can make another kind worse than equal widths do. Two options limit
+  that: `lowest_share=0.25` lets at most a quarter of the weights have the smallest width, and `cost`
+  may be a weighted sum of the costs of both kinds, each divided by its own total.
+
+Calibrated rounding comes first; a plan of widths is no substitute for it. Qwen3-0.6B, the answers and
+the measure are those of the table above:
+
+| Mean bits | Widths | No calibration | Groups calibrated on the original model | `round_blocks` |
+| ---: | --- | ---: | ---: | ---: |
+| 3 | equal | 0.671 | 0.131 | 0.090 |
+| 3 | planned from 2, 3, 4 | 0.508 | 0.138 | 0.108 |
+| 2.5 | planned from 2, 3, 4 | 1.201 | 0.293 | 0.230 |
+| 2 | equal | 5.252 | 0.578 | 0.366 |
+| 2 | planned from 1.5, 1.75, 2, 2.5, 3 | 3.272 | 0.584 | 0.410 |
+
+Without calibration the plan pays: at 3 bits its divergence is 0.76 times that of equal widths (95%
+interval 0.74 to 0.78). After `round_blocks` equal widths are better for this small dense model: the
+plan gives 1.20 times their divergence at 3 bits (1.16 to 1.24) and 1.12 times at 2 bits (1.09 to
+1.15). `measure_sensitivity` rates a random error, and calibration leaves another one. Judge a plan
+against equal widths on your model before you use it.
+
 ## Quality options
 
 The paper recipe is the baseline. A field defaults to another value only where that value
@@ -129,7 +238,7 @@ Artifacts saved before a default changed load with the value they were quantized
 | --- | --- | --- | --- |
 | `rotation_rounds` | `"auto"` (default), `1` (paper), `2` | An independent first RPBH round in front of the paper round. The paper block `h` is the largest power of two dividing `d`: `d = 3360` gets `h = 32`, `d = 3840` and `d = 8960` get `h = 256`, so one round spreads an outlier over few coordinates. `"auto"` adds the round where `h < 512`. | One extra RPBH round per activation, shared across the projections of one input. On CUDA the absmax INT8 activation kernel applies it in the same pass for inputs up to 16384 wide: on an RTX 5090 at 4096-9216 tokens the two-round quantizer takes 0.22-0.49 ms at `d = 9536` and 0.05-0.10 ms at `d = 3840`, at most 4% longer than the one-round quantizer of 0.16.0 (0.16.0 ran the round as a separate kernel: 0.57-1.31 ms and 0.12-0.28 ms). At `d = 3360` (`h = 32`) and 9216 tokens it takes 16-19% longer. A norm or modulation prologue keeps its own kernel: with one, the two-round quantizer takes 15-22% longer than the 0.16.0 one-round quantizer at `d = 9536` and `d = 13568`. Lloyd-Max activations get the round from a separate Triton kernel: +0.03-0.06 ms per call at `d = 3840` and +0.07-0.19 ms at `d = 9536` on the same GPU and token counts. MPS runs it as a Metal kernel (+0.06-0.18 ms at 256 tokens, +1.4-1.6 ms at 4096 on an M2 Max). The fused runtime, Krea 2 and the ExecuTorch Vulkan export (blocks up to 1024) support it. |
 | `activation_quantizer` | `"auto"` (default), `"lloyd_max"` (paper), `"absmax_int8"` | `"auto"` resolves to `"absmax_int8"` at `activation_bits=8` and to `"lloyd_max"` below. `"absmax_int8"` is per-token absmax INT8 of the rotated input, the numerics of the fused runtime's 8-bit activations; the artifact stores no activation codebook. On Z-Image W4A8 it matched 8-bit Lloyd-Max under the same rotation (LPIPS 0.331 against 0.330, paired difference -0.007 to +0.007). Codebook version 3 builds 8-bit Lloyd-Max tables in about 0.1 s per width, including `d >= 7680`, where version 2 does not converge. | CUDA runs absmax A8 as an INT8 GEMM against the packed W2/W4 weights, the same GEMM class as W4A4. On an RTX 4090 at 4096 tokens an absmax W4A8 projection takes 3.4-6.6x less time than Lloyd-Max A8 (for example 1.01 ms against 6.71 ms with 12288 inputs and 3072 outputs). |
-| `weight_quantizer` | `"auto"` (default), `"lloyd_max"` (paper), `"stq"` | `"auto"` resolves to `"stq"` at 2, 3 and 4 weight bits and to `"lloyd_max"` above. STQ codes 16x16 tiles of the rotated weights as trellis paths. The packed size and the tensor shapes are those of Lloyd-Max codes. The squared error on Gaussian weights is 0.069 / 0.018 / 0.0046 of the weight energy at 2 / 3 / 4 bits, against 0.117 / 0.035 / 0.0095. Projections with a dimension not divisible by 16 keep Lloyd-Max codes, and a fused group cannot mix the two formats: quantize such a model with `"lloyd_max"`. OrbitQuant 0.19 and older cannot load STQ artifacts. | Quantization runs a trellis search instead of rounding (see [STQ weights](#stq-weights)). On CUDA an INT8 product reads the tiles directly, and above 768 rows an INT8 GEMM multiplies with tiles decoded for that forward; on MPS and CPU each forward decodes the weight for a dense product, except for up to 8 rows on the CPU (see [Packed Runtime](#packed-runtime)). |
+| `weight_quantizer` | `"auto"` (default), `"lloyd_max"` (paper), `"stq"` | `"auto"` resolves to `"stq"` up to 4 weight bits and to `"lloyd_max"` above. STQ codes 16x16 tiles of the rotated weights as trellis paths. The packed size and the tensor shapes are those of Lloyd-Max codes. The squared error on Gaussian weights is 0.069 / 0.018 / 0.0046 of the weight energy at 2 / 3 / 4 bits, against 0.117 / 0.035 / 0.0095. Projections with a dimension not divisible by 16 keep Lloyd-Max codes, and a fused group cannot mix the two formats: quantize such a model with `"lloyd_max"`. OrbitQuant 0.19 and older cannot load STQ artifacts. | Quantization runs a trellis search instead of rounding (see [STQ weights](#stq-weights)). On CUDA an INT8 product reads the tiles directly, and above 768 rows an INT8 GEMM multiplies with tiles decoded for that forward; on MPS and CPU each forward decodes the weight for a dense product, except for up to 8 rows on the CPU (see [Packed Runtime](#packed-runtime)). |
 | `adaln_scale` | `"absmax"` (paper implementation), `"mse"` | Per INT4 group, the BF16 scale with the lowest squared error from `absmax x [0.6, 1.15] / {7, 7.5, 8}`. | None: offline only, same packed format. Not recommended: it lowers the weight error but raised the AdaLN output error on 59 of 60 CogVideoX-2B projections (median 10x) and 17 of 32 Z-Image projections. |
 | `output_gain_correction` | `False` (default, paper), `True` | Divides the BF16 row norms by `E<u,Q(u)>` of the weight and activation codebooks (`0.9905` per side at 4 bits, `0.8826` at 2). This helps outputs whose weight rows and inputs are aligned and hurts uncorrelated ones. On Z-Image it raised LPIPS against BF16 at W2A4 (+0.016, 95% interval +0.004 to +0.029, worse on 24 of 30 pairs) and did not lower it at W4A4, W4A8 or W3A3, so no setting enables it by default. | None. |
 | `outlier_channels` | `{module name: [channels]}` | Input channels kept out of the quantizer and applied as a BF16 side GEMM over their weight columns. `orbitquant.outliers.find_outlier_channels(model, run)` finds channels above `ratio x` the median token RMS from calibration forwards. | A `k`-column BF16 GEMM per projection; not available on the fused block runtime or in checkpoint-streaming conversion. |
@@ -170,7 +279,9 @@ on all eight custom-input dimensions and on frame LPIPS against BF16 (0.339 agai
 ## STQ weights
 
 STQ is the weight format of [sushi](https://github.com/beamivalice/sushi), applied here to
-RPBH-rotated rows with one BF16 scale per row. New artifacts at 2 to 4 bits use it. Artifacts
+RPBH-rotated rows with one BF16 scale per row. New artifacts at 2 to 4 bits use it, and only STQ
+has widths of 1.5, 1.75 and 2.5 bits (see
+[Bits under one size limit](#bits-under-one-size-limit)). Artifacts
 without a `weight_quantizer` field contain Lloyd-Max codes and load as before. To write the old
 format, set it explicitly:
 
@@ -309,7 +420,7 @@ For an unknown architecture resolved to `target_policy="universal"`, W2 uses
 mixed-bit protection by default: out-of-block and the first/last four indexed
 blocks use W4, separate interior Q/K projections remain W2, and the other
 interior projections use W3. `inspect_linear_module_policy()` reports the
-effective `weight_bits` for every module. Set
+effective `weight_bits` for every module. 1.5 and 1.75 bits are protected in the same way. Set
 `lowbit_interior_protection=False` to retain the legacy uniform-W2 interior.
 The policies of the paper models keep a W2 interior unless
 `lowbit_interior_protection=True`; their boundary blocks use W4 as well. The
@@ -567,6 +678,8 @@ Exceptions:
 - Lloyd-Max layers on GPUs before Ampere also use such a dense weight for more than 8
   rows. Without Triton or above the limit below they use packed kernels that need no
   tensor cores.
+- Weights of 1.5, 1.75 and 2.5 bits have no INT8 product. On an NVIDIA GPU they use a dense
+  weight, decoded for each forward.
 - Without the native CPU library, CPU layers keep a dense copy of their weight.
 - Without the native CUDA library, Lloyd-Max layers decode a dense weight for each
   forward up to `ORBITQUANT_TRANSIENT_DEQUANT_MAX_MB` (512) of BF16 weight, and larger

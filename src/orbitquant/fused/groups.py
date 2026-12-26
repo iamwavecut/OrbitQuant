@@ -21,7 +21,7 @@ from torch import nn
 
 from orbitquant.codebooks import get_codebook
 from orbitquant.codebooks.int8_surrogate import fit_int8_centroid_surrogate
-from orbitquant.codebooks.stq import STQ_BITS, TILE, get_stq_codebook
+from orbitquant.codebooks.stq import STQ_BITS, STQ_INT8_BITS, TILE, get_stq_codebook
 from orbitquant.int8_head import quantize_int8_rows
 from orbitquant.layers import OrbitQuantLinear
 
@@ -219,6 +219,10 @@ class PackedGroup(nn.Module):
         sizes = []
         for source, layer in zip(sources, layers, strict=True):
             start, stop = _rows(source, layer)
+            if layer.weight_quantizer == "stq" and layer.weight_bits not in STQ_INT8_BITS:
+                raise ValueError(
+                    f"{source.path}: fused groups do not take {layer.weight_bits}-bit weights"
+                )
             sizes.append((stop - start, int(layer.weight_bits)))
         if swiglu:
             if len(sizes) != 2:

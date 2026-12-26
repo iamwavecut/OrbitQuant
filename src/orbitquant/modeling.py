@@ -8,6 +8,7 @@ from typing import Any
 import torch
 
 from orbitquant.adaln import RTNInt4Linear
+from orbitquant.codebooks.stq import TILE, supports_stq
 from orbitquant.config import OrbitQuantConfig
 from orbitquant.kernels import available_backends
 from orbitquant.kernels.cuda_stq import cuda_stq_available
@@ -65,13 +66,38 @@ class QuantizationPrewarmSummary:
 def classify_linear_modules_for_quantization(
     model: torch.nn.Module,
     config: OrbitQuantConfig,
+    *,
+    loading: bool = False,
 ) -> dict[str, PolicyDecision]:
-    decisions = classify_linear_modules(model, config)
-    return apply_lowbit_protection(
-        decisions,
+    """What becomes of every linear module. With ``loading`` the model gets the tensors of a saved
+    one, perhaps of its class with a head: the names in ``config.module_bits`` may then differ by
+    the prefix of the base model, or belong to a module that this class does not have."""
+    decisions = apply_lowbit_protection(
+        classify_linear_modules(model, config),
         config,
         target_policy=resolve_target_policy(model, config),
     )
+    prefix = str(getattr(model, "base_model_prefix", "") or "") if loading else ""
+    for name, bits in config.module_bits.items():
+        if loading and name not in decisions:
+            others = (name.removeprefix(f"{prefix}."), f"{prefix}.{name}") if prefix else ()
+            name = next((other for other in others if other in decisions), None)
+            if name is None:
+                continue
+        if name not in decisions or decisions[name].action != "orbitquant":
+            raise ValueError(f"module_bits names {name}, which OrbitQuant does not quantize")
+        decisions[name] = dataclasses.replace(decisions[name], weight_bits=bits)
+    for name, decision in decisions.items():
+        bits = decision.weight_bits or config.weight_bits
+        if decision.action != "orbitquant" or bits == int(bits):
+            continue
+        spec = linear_module_spec(model.get_submodule(name))
+        if not supports_stq(bits, spec.out_features, spec.in_features):
+            raise ValueError(
+                f"{name} has {spec.in_features} inputs and {spec.out_features} outputs, weights of "
+                f"{bits} bits need multiples of {TILE}: give it 2, 3 or 4 bits in module_bits"
+            )
+    return decisions
 
 
 def inspect_linear_module_policy(
@@ -210,13 +236,13 @@ def _quantization_device(device: str | torch.device | None) -> torch.device | No
 
 
 def _weight_quantization_backend(
-    device: torch.device | None, weight_quantizer: str = "lloyd_max"
+    device: torch.device | None, weight_quantizer: str = "lloyd_max", bits: int | float = 4
 ) -> str:
     """The implementation that finds the codes of the weights, for the artifact metadata."""
     if device is None:
         return "module_device"
     if weight_quantizer == "stq" and device.type in {"cpu", "mps"}:
-        return stq_encoder(device)
+        return stq_encoder(device, bits)
     if device.type == "cuda":
         backend = _cuda_quantization_backend()
         if backend is None:
@@ -226,7 +252,7 @@ def _weight_quantization_backend(
                 "matching PyTorch Triton package or use --device cpu for the "
                 "reference quantization path."
             )
-        return stq_encoder(device) if weight_quantizer == "stq" else backend
+        return stq_encoder(device, bits) if weight_quantizer == "stq" else backend
     if device.type == "mps":
         return "torch_reference_mps"
     if device.type == "xpu":
@@ -303,7 +329,7 @@ def quantize_linear_modules(
     summary = QuantizationSummary(
         quantization_device="preserve" if target_device is None else str(target_device),
         weight_quantization_backend=_weight_quantization_backend(
-            target_device, config.weight_quantizer
+            target_device, config.weight_quantizer, config.weight_bits
         ),
         quantization_staging_mode=staging_mode,
         synchronize_per_module=synchronize_per_module,
@@ -392,7 +418,7 @@ def prepare_prequantized_linear_modules(
     model: torch.nn.Module,
     config: OrbitQuantConfig,
 ) -> QuantizationSummary:
-    decisions = classify_linear_modules_for_quantization(model, config)
+    decisions = classify_linear_modules_for_quantization(model, config, loading=True)
     summary = QuantizationSummary()
 
     for name, decision in decisions.items():

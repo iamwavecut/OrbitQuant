@@ -16,8 +16,8 @@ with a dimension that is not divisible by 16, other widths and artifacts without
 | MPS | Metal decode of the tiles to a transient dense weight, then a dense product | Metal shader on the packed codes |
 | CPU | Native decode of the tiles for a band of outputs, then a dense product in FP32, or in BF16 on processors with BF16 instructions; then the next band. Up to 8 rows: a native product with the tiles | Native product with the packed codes |
 
-Conditions for the INT8 path of STQ weights: an NVIDIA GPU, the CUDA library or Triton, BF16, FP16
-or FP32 input, and absmax INT8 or up to 6-bit Lloyd-Max activations. The CUDA library rotates a row
+Conditions for the INT8 path of STQ weights: 2, 3 or 4 weight bits, an NVIDIA GPU, the CUDA library
+or Triton, BF16, FP16 or FP32 input, and absmax INT8 or up to 6-bit Lloyd-Max activations. The CUDA library rotates a row
 of any width whose RPBH block fits into the shared memory of a CUDA block, `4 * block + 1344` bytes:
 blocks of up to 16384 values on GeForce cards since Ampere and 8192 on older ones. Rows that do not
 fit as a whole (`4 * inputs + 1344` bytes) are rotated in parts. Without the library Triton rotates
