@@ -49,8 +49,8 @@ BITS = (2, 3, 4)
 FRACTIONS = (1.5, 1.75, 2.5)  # widths without INT8 products
 ALL_BITS = (*BITS, *FRACTIONS)
 # Multiplier and masks per width, from the tables of https://github.com/beamivalice/sushi
-# (src/trellis_spec.zig at a1ffcba): pair1-w16-v1 at n = 24, 28, 32 and 40, spec1-w15 at n = 48 and
-# n = 64. A pair1 row also has the rotation of the hash.
+# (src/trellis_spec.zig at a1ffcba): pair1-w16-v1 at n = 24, 28, 32 and 40, spec1-w15 at n = 48,
+# 64 and 80. A pair1 row also has the rotation of the hash.
 SUSHI_ROWS = {
     1.5: (0x58F41BF3, 0x8ED78C13, 0x8EEE8C03, 3),
     1.75: (0x7AA2BE15, 0x8ED78C13, 0x8ECE8C03, 3),
@@ -58,6 +58,7 @@ SUSHI_ROWS = {
     2.5: (0x46C63E17, 0x8F9A8E6E, 0x8E258FFE, 19),
     3: (0x84181FB5, 0x8FE08F80),
     4: (0x3FED4CEF, 0x8FF08FF0),
+    5: (0x8000387B, 0x8FE08FF7),  # only in orbitquant_stq
 }
 FORMAT_TEXT = Path("native-kernels/orbitquant-packed-matmul/orbitquant_stq/README.md")
 
@@ -129,9 +130,13 @@ def test_the_vectors_of_the_format_description():
         for line in FORMAT_TEXT.read_text(encoding="utf-8").splitlines()
         if len(cells := line.split("|")) == 5 and "." in (cells := [c.strip() for c in cells])[2]
     }
-    assert set(rows) == set(ALL_BITS)
+    assert set(rows) == set(SUSHI_ROWS)
     for bits, (first, last) in rows.items():
         data = bytes((37 * k + 11) % 256 for k in range(int(32 * bits)))
+        tile = _reference_tile(data, bits)
+        assert tile[0, :4].tolist() == first and tile[15, 12:].tolist() == last
+        if bits not in ALL_BITS:
+            continue
         decoded = decode_stq(
             torch.frombuffer(bytearray(data), dtype=torch.uint8),
             bits=bits, out_features=16, in_features=16,

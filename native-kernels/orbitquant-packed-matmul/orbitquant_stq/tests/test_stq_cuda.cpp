@@ -260,14 +260,14 @@ int main() {
     std::puts("no CUDA device, skipped");
     return 0;
   }
-  for (const int bits : {2, 3, 4, 24, 28, 40}) {
+  for (const int bits : {2, 3, 4, 5, 24, 28, 40}) {
     test_codec(bits, TileOrder::kOutputMajor);
     test_codec(bits, TileOrder::kInputMajor);
     time_codec(bits);
   }
   // The library picks the shape of the blocks from the rows, the outputs and the GPU.
   for (const int rows : {1, 3, 7, 8, 9, 30, 64, 100, 200, 330, 600}) {
-    for (int bits = 2; bits <= 4; ++bits) {
+    for (int bits = 2; bits <= 5; ++bits) {
       for (const int outputs : {80, 1536, 8192}) {
         test_product(bits, TileOrder::kOutputMajor, rows, outputs);
         test_product(bits, TileOrder::kInputMajor, rows, outputs);
@@ -285,7 +285,7 @@ int main() {
       {32, 18816}, {100, 656}, {100, 16384}, {100, 25600}, {160, 816}, {160, 21120}, {200, 304},
       {200, 848}, {512, 336}};
   for (const auto& [rows, outputs] : more) {
-    for (int bits = 2; bits <= 4; ++bits) {
+    for (int bits = 2; bits <= 5; ++bits) {
       test_product(bits, TileOrder::kOutputMajor, rows, outputs);
     }
   }
@@ -295,7 +295,7 @@ int main() {
   test_product(4, TileOrder::kOutputMajor, 40, 2640, 8208);
   test_product(4, TileOrder::kOutputMajor, 100, 2640, 8208);
   // Enough random tiles for all windows of the format.
-  for (int bits = 2; bits <= 4; ++bits) {
+  for (int bits = 2; bits <= 5; ++bits) {
     test_product(bits, TileOrder::kOutputMajor, 1, 4096, 1040);
     test_product(bits, TileOrder::kOutputMajor, 8, 4096, 1040);
   }

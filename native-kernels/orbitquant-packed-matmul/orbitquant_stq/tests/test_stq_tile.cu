@@ -89,6 +89,7 @@ int main() {
   test_width<2>();
   test_width<3>();
   test_width<4>();
+  test_width<5>();
   test_width<24>();
   test_width<28>();
   test_width<40>();
