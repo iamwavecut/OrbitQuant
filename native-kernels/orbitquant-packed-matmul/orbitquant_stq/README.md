@@ -40,7 +40,7 @@ FetchContent_Declare(orbitquant_stq
 FetchContent_MakeAvailable(orbitquant_stq)
 ```
 
-Or install it and use `find_package(orbitquant_stq 2.1 REQUIRED)`:
+Or install it and use `find_package(orbitquant_stq 2.2 REQUIRED)`:
 
 ```bash
 cmake -S . -B build -DORBITQUANT_STQ_CUDA=ON
@@ -80,7 +80,8 @@ whole number:
 | `unit_scale` | 0.985 | 1 | 0.925 |
 | `int8_factor` | 46.545 | 46.545 | 32 |
 
-These widths have the encoders and the decoders. `cuda::multiply` takes 2, 3 and 4 bits.
+These widths have the encoders, the decoders and the device functions of `stq_tile.cuh`.
+`cuda::multiply` takes 2, 3 and 4 bits.
 
 1. A 16x16 tile is a circular stream of 256 times the width bits in little-endian 32-bit words. Each
    word is read from its most significant bit.
