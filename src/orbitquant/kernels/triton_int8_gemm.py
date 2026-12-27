@@ -303,5 +303,6 @@ def matmul_int8_scaled_with_triton(
         EPILOGUE=int(epilogue),
         GATE_INDEXED=gate_index is not None,
         EVEN_K=k % 128 == 0,
+        enable_fp_fusion=True,
     )
     return out

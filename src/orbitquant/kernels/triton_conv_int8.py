@@ -169,6 +169,7 @@ def quantize_padded(x: torch.Tensor, ph: int = 1, pw: int = 1):
         BLOCK_S=block_s,
         BLOCK_C=block_c,
         num_warps=4,
+        enable_fp_fusion=True,
     )
     return q, s, (frames, hp, wp)
 
@@ -307,6 +308,7 @@ def conv_int8(q, s, grid_dims, wq, sw, bias, out_dims, kernel=(3, 3, 3), residua
         KW=kernel[2],
         HAS_BIAS=bias is not None,
         HAS_RES=residual is not None,
+        enable_fp_fusion=True,
     )
     return out
 
@@ -452,5 +454,6 @@ def phase_upsample_int8(x, wq, sw, bias=None, residual=None):
         width,
         HAS_BIAS=bias is not None,
         HAS_RES=residual is not None,
+        enable_fp_fusion=True,
     )
     return out

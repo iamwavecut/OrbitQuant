@@ -75,6 +75,7 @@ def replicate_video_padding(x, padding):
         FRONT=front,
         BLOCK=2048,
         num_warps=4,
+        enable_fp_fusion=True,
     )
     return y
 
@@ -207,7 +208,7 @@ def group_norm_silu(x, norm):
     stats = torch.empty((groups, 2), device=x.device, dtype=dtype)
     y = torch.empty_like(x)
     _group_partials[(groups, parts)](
-        x, partial, SIZE=group_size, PARTS=parts, BLOCK=4096, num_warps=4
+        x, partial, SIZE=group_size, PARTS=parts, BLOCK=4096, num_warps=4, enable_fp_fusion=True
     )
     _group_statistics[(groups,)](
         partial,
@@ -218,6 +219,7 @@ def group_norm_silu(x, norm):
         BLOCK=triton.next_power_of_2(parts),
         EPS=norm.eps,
         num_warps=4,
+        enable_fp_fusion=True,
     )
     _group_output[(triton.cdiv(x.numel(), 1024),)](
         x,

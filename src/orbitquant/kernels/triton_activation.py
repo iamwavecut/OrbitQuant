@@ -355,6 +355,7 @@ class RPBHRotator:
                 STAGES=self.block.bit_length() - 1,
                 inv_sqrt_block=self.inv_sqrt_block,
                 num_warps=_row_warps(self.row_width),
+                enable_fp_fusion=True,
             )
         elif x.shape[0]:
             _rpbh_rotate_kernel[(x.shape[0] * self.num_blocks,)](
@@ -368,6 +369,7 @@ class RPBHRotator:
                 STAGES=self.block.bit_length() - 1,
                 inv_sqrt_block=self.inv_sqrt_block,
                 num_warps=16 if self.block >= 8192 else 8 if self.block >= 512 else 4,
+                enable_fp_fusion=True,
             )
         return out.reshape(shape)
 
@@ -746,6 +748,7 @@ class ActivationQuantizer:
             eps=self.eps,
             inv_sqrt_block=self.inv_sqrt_block,
             num_warps=16 if self.block >= 8192 else 8 if self.block >= 512 else 4,
+            enable_fp_fusion=True,
         )
         return q, norms
 
@@ -787,6 +790,7 @@ class ActivationQuantizer:
                 if row_width >= 16384
                 else 8
             ),
+            enable_fp_fusion=True,
         )
         return q, scales
 
@@ -813,7 +817,7 @@ def quantize_rows_int8_with_triton(x: torch.Tensor) -> tuple[torch.Tensor, torch
     scales = torch.empty(rows, device=x.device, dtype=torch.float32)
     if rows:
         _rows_int8_kernel[(rows,)](
-            x, q, scales, D=dim, DP2=triton.next_power_of_2(dim), num_warps=8
+            x, q, scales, D=dim, DP2=triton.next_power_of_2(dim), num_warps=8, enable_fp_fusion=True
         )
     return q, scales
 
@@ -1053,13 +1057,20 @@ def decode_lowbit_to_int8_with_triton(packed, codes, bits, out_features, in_feat
         total = out_features * in_features // 2
         block = 1024
         _decode_w4_kernel[(triton.cdiv(total, block),)](
-            packed.reshape(-1), codes, out, total, BLOCK=block
+            packed.reshape(-1), codes, out, total, BLOCK=block, enable_fp_fusion=True
         )
         return out
     values = out_features * in_features
     block = 2048
     _decode_lowbit_kernel[(triton.cdiv(values, block),)](
-        packed.reshape(-1), codes, out, values, packed.numel(), BITS=int(bits), BLOCK=block
+        packed.reshape(-1),
+        codes,
+        out,
+        values,
+        packed.numel(),
+        BITS=int(bits),
+        BLOCK=block,
+        enable_fp_fusion=True,
     )
     return out
 

@@ -181,6 +181,7 @@ def _viterbi(targets, codebook, order, closing=None):
             WINDOW=codebook.window_bits,
             BLOCK=block,
             num_warps=4,
+            enable_fp_fusion=True,
         )
         cost, following = following, cost
     if closing is None:

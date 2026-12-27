@@ -153,5 +153,6 @@ def int8_block_sparse_attention_with_triton(
         D=dim,
         BLOCK_M=BLOCK,
         BLOCK_N=BLOCK,
+        enable_fp_fusion=True,
     )
     return out
