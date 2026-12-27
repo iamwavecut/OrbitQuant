@@ -1258,6 +1258,7 @@ def quantize_rotated_activations_with_triton(
         dim=rotated.shape[-1],
         block_size=block_size,
         levels=centroids.numel(),
+        enable_fp_fusion=True,
     )
     return output.reshape_as(rotated_contiguous)
 
@@ -1304,6 +1305,7 @@ def quantize_activations_with_triton(
         eps=float(eps),
         block_size=norm_block_size,
         num_warps=8,
+        enable_fp_fusion=True,
     )
 
     orbit_block_size = int(rotation.block_size)
@@ -1327,6 +1329,7 @@ def quantize_activations_with_triton(
             eps=float(eps),
             inv_sqrt_block=float(rotation.normalization),
             num_warps=8 if orbit_block_size >= 512 else 4,
+            enable_fp_fusion=True,
         )
         return output.reshape(original_shape)
 
@@ -1346,6 +1349,7 @@ def quantize_activations_with_triton(
         chunks_per_orbit_block=chunks_per_orbit_block,
         eps=float(eps),
         num_warps=8,
+        enable_fp_fusion=True,
     )
 
     stage_width = 1024
@@ -1359,6 +1363,7 @@ def quantize_activations_with_triton(
             orbit_block_size=orbit_block_size,
             stage_width=stage_width,
             block_size=element_block_size,
+            enable_fp_fusion=True,
         )
         stage_width *= 4
     if stage_width < orbit_block_size:
@@ -1371,6 +1376,7 @@ def quantize_activations_with_triton(
             orbit_block_size=orbit_block_size,
             stage_width=stage_width,
             block_size=element_block_size,
+            enable_fp_fusion=True,
         )
 
     _quantize_activation_work_rescale_kernel[(triton.cdiv(total, element_block_size),)](
@@ -1384,6 +1390,7 @@ def quantize_activations_with_triton(
         levels=centroids.numel(),
         inv_sqrt_block=float(rotation.normalization),
         block_size=element_block_size,
+        enable_fp_fusion=True,
     )
     return output.reshape(original_shape)
 
@@ -1440,6 +1447,7 @@ def quantize_activations_packed_w4_with_triton(
         eps=float(eps),
         block_size=norm_block_size,
         num_warps=8,
+        enable_fp_fusion=True,
     )
 
     orbit_block_size = int(rotation.block_size)
@@ -1462,6 +1470,7 @@ def quantize_activations_packed_w4_with_triton(
             eps=float(eps),
             inv_sqrt_block=float(rotation.normalization),
             num_warps=8 if orbit_block_size >= 512 else 4,
+            enable_fp_fusion=True,
         )
         return packed.reshape(*original_shape[:-1], dim // 2), norms.reshape(original_shape[:-1])
 
@@ -1481,6 +1490,7 @@ def quantize_activations_packed_w4_with_triton(
         chunks_per_orbit_block=chunks_per_orbit_block,
         eps=float(eps),
         num_warps=8,
+        enable_fp_fusion=True,
     )
     stage_width = 1024
     while stage_width * 2 < orbit_block_size:
@@ -1493,6 +1503,7 @@ def quantize_activations_packed_w4_with_triton(
             orbit_block_size=orbit_block_size,
             stage_width=stage_width,
             block_size=element_block_size,
+            enable_fp_fusion=True,
         )
         stage_width *= 4
     if stage_width < orbit_block_size:
@@ -1505,6 +1516,7 @@ def quantize_activations_packed_w4_with_triton(
             orbit_block_size=orbit_block_size,
             stage_width=stage_width,
             block_size=element_block_size,
+            enable_fp_fusion=True,
         )
     _quantize_activation_work_pack_w4_kernel[(triton.cdiv(packed.numel(), element_block_size),)](
         work,
@@ -1514,6 +1526,7 @@ def quantize_activations_packed_w4_with_triton(
         levels=codebook.centroids.numel(),
         inv_sqrt_block=float(rotation.normalization),
         block_size=element_block_size,
+        enable_fp_fusion=True,
     )
     return packed.reshape(*original_shape[:-1], dim // 2), norms.reshape(original_shape[:-1])
 
@@ -1560,6 +1573,7 @@ def quantize_activations_int8_with_triton(
             output,
             total=output.numel(),
             block_size=256,
+            enable_fp_fusion=True,
         )
         return output.reshape(original_shape), norms
 
@@ -1587,6 +1601,7 @@ def quantize_activations_int8_with_triton(
         eps=float(eps),
         block_size=triton.next_power_of_2(dim),
         num_warps=8,
+        enable_fp_fusion=True,
     )
     orbit_block_size = int(rotation.block_size)
     num_blocks = int(rotation.num_blocks)
@@ -1607,6 +1622,7 @@ def quantize_activations_int8_with_triton(
         eps=float(eps),
         inv_sqrt_block=float(rotation.normalization),
         num_warps=8 if orbit_block_size >= 512 else 4,
+        enable_fp_fusion=True,
     )
     return output.reshape(original_shape), norms.reshape(original_shape[:-1])
 
@@ -1643,6 +1659,7 @@ def quantize_adaln_weight_with_triton(
         num_groups=num_groups,
         group_size=group_size,
         block_size=scale_block_size,
+        enable_fp_fusion=True,
     )
 
     pack_block_size = 256
@@ -1657,6 +1674,7 @@ def quantize_adaln_weight_with_triton(
         num_groups=num_groups,
         group_size=group_size,
         block_size=pack_block_size,
+        enable_fp_fusion=True,
     )
     return packed, scales
 
@@ -1695,6 +1713,7 @@ def dequantize_adaln_weight_with_triton(
         num_groups=num_groups,
         group_size=group_size,
         block_size=block_size,
+        enable_fp_fusion=True,
     )
     return output.reshape(out_features, in_features)
 
@@ -1730,6 +1749,7 @@ def dequantize_packed_weight_with_triton(
         in_features=in_features,
         bits=bits,
         block_size=block_size,
+        enable_fp_fusion=True,
     )
     return output.reshape(out_features, in_features)
 
@@ -1842,6 +1862,7 @@ def matmul_packed_weight_with_triton(
                     block_n=attempt_n,
                     block_k_bytes=block_k_bytes,
                     num_warps=num_warps,
+                    enable_fp_fusion=True,
                 )
             else:
                 _matmul_packed_weight_kernel[grid](
@@ -1860,6 +1881,7 @@ def matmul_packed_weight_with_triton(
                     block_n=attempt_n,
                     block_k=attempt_k,
                     num_warps=num_warps,
+                    enable_fp_fusion=True,
                 )
             return output.reshape(*original_shape[:-1], out_features)
         except Exception as exc:  # noqa: BLE001 - re-raised unless a tile overflow
@@ -1975,6 +1997,7 @@ def matmul_packed_adaln_int4_with_triton(
                 block_n=attempt_n,
                 block_k=attempt_k,
                 num_warps=num_warps,
+                enable_fp_fusion=True,
             )
             return output.reshape(*original_shape[:-1], out_features)
         except Exception as exc:  # noqa: BLE001 - re-raised unless a tile overflow
@@ -2335,6 +2358,7 @@ def matmul_packed_w4a4_fused_with_triton(
                 block_n=attempt_n,
                 block_k=attempt_k,
                 num_warps=num_warps,
+                enable_fp_fusion=True,
             )
             return output.reshape(*original_shape[:-1], out_features)
         except Exception as exc:  # noqa: BLE001 - re-raised unless a tile overflow
@@ -2442,6 +2466,7 @@ def matmul_int8_activations_packed_lowbit_fused_with_triton(
                 block_n=attempt_n,
                 block_k=attempt_k,
                 num_warps=num_warps,
+                enable_fp_fusion=True,
             )
             return output.reshape(*original_shape[:-1], out_features)
         except Exception as exc:  # noqa: BLE001 - re-raised unless a tile overflow
@@ -2544,6 +2569,7 @@ def matmul_packed_w2a4_fused_with_triton(
                 block_n=attempt_n,
                 block_k=attempt_k,
                 num_warps=num_warps,
+                enable_fp_fusion=True,
             )
             return output.reshape(*original_shape[:-1], out_features)
         except Exception as exc:  # noqa: BLE001 - re-raised unless a tile overflow
@@ -2581,6 +2607,7 @@ def decode_packed_w4_weight_to_int8(
         decoded,
         total=total,
         block_size=decode_block_size,
+        enable_fp_fusion=True,
     )
     return decoded
 
@@ -2687,6 +2714,7 @@ def matmul_packed_w4a4_with_int_mm(
             activation_values,
             total=activation_total,
             block_size=decode_block_size,
+            enable_fp_fusion=True,
         )
 
     if fused_epilogue is None:
@@ -2747,6 +2775,7 @@ def matmul_packed_w4a4_with_int_mm(
                 weight_storage,
                 total=weight_total,
                 block_size=decode_block_size,
+                enable_fp_fusion=True,
             )
         if fused_epilogue:
             # Same exact int32 sums and the same epilogue order as the int_mm path below.
@@ -2785,6 +2814,7 @@ def matmul_packed_w4a4_with_int_mm(
             block_m=epilogue_block_m,
             block_n=epilogue_block_n,
             num_warps=4,
+            enable_fp_fusion=True,
         )
         del accumulator
     del gemm_activations
@@ -2861,6 +2891,7 @@ def pack_lowbit_with_triton(
         value_count=flat.numel(),
         bits=bits,
         block_size=block_size,
+        enable_fp_fusion=True,
     )
     return packed
 
@@ -2886,6 +2917,7 @@ def unpack_lowbit_with_triton(packed: torch.Tensor, *, bits: int, length: int) -
         length=length,
         bits=bits,
         block_size=block_size,
+        enable_fp_fusion=True,
     )
     return values
 
@@ -2913,6 +2945,7 @@ def row_norms_with_triton(weight: torch.Tensor, *, eps: float) -> torch.Tensor:
         eps=float(eps),
         block_size=norm_block_size,
         num_warps=8,
+        enable_fp_fusion=True,
     )
     return norms
 
@@ -2955,6 +2988,7 @@ def quantize_weight_indices_with_triton(
         total=total,
         in_features=in_features,
         block_size=element_block_size,
+        enable_fp_fusion=True,
     )
 
     orbit_block_size = int(rotation.block_size)
@@ -2970,6 +3004,7 @@ def quantize_weight_indices_with_triton(
             orbit_block_size=orbit_block_size,
             stage_width=stage_width,
             block_size=element_block_size,
+            enable_fp_fusion=True,
         )
         stage_width *= 4
     if stage_width < orbit_block_size:
@@ -2982,6 +3017,7 @@ def quantize_weight_indices_with_triton(
             orbit_block_size=orbit_block_size,
             stage_width=stage_width,
             block_size=element_block_size,
+            enable_fp_fusion=True,
         )
 
     _quantize_rotated_weight_indices_kernel[(triton.cdiv(total, element_block_size),)](
@@ -2995,6 +3031,7 @@ def quantize_weight_indices_with_triton(
         eps=float(eps),
         inv_sqrt_block=float(rotation.normalization),
         block_size=element_block_size,
+        enable_fp_fusion=True,
     )
     return indices.reshape(out_features, in_features)
 
@@ -3042,6 +3079,7 @@ def quantize_weight_packed_with_triton(
         total=total,
         in_features=in_features,
         block_size=element_block_size,
+        enable_fp_fusion=True,
     )
 
     orbit_block_size = int(rotation.block_size)
@@ -3057,6 +3095,7 @@ def quantize_weight_packed_with_triton(
             orbit_block_size=orbit_block_size,
             stage_width=stage_width,
             block_size=element_block_size,
+            enable_fp_fusion=True,
         )
         stage_width *= 4
     if stage_width < orbit_block_size:
@@ -3069,6 +3108,7 @@ def quantize_weight_packed_with_triton(
             orbit_block_size=orbit_block_size,
             stage_width=stage_width,
             block_size=element_block_size,
+            enable_fp_fusion=True,
         )
 
     _quantize_rotated_weight_pack_kernel[(triton.cdiv(packed_length, element_block_size),)](
@@ -3084,5 +3124,6 @@ def quantize_weight_packed_with_triton(
         eps=float(eps),
         inv_sqrt_block=float(rotation.normalization),
         block_size=element_block_size,
+        enable_fp_fusion=True,
     )
     return packed

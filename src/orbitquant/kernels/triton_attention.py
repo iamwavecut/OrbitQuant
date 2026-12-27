@@ -202,6 +202,7 @@ def _quantize_blocks(x, block, multiplier, mean=None):
         BLOCK=block,
         D=dim,
         num_warps=4,
+        enable_fp_fusion=True,
     )
     return out, scales
 
@@ -256,5 +257,6 @@ def int8_attention_with_triton(
         D=dim,
         BLOCK_M=block_q,
         BLOCK_N=BLOCK_KV,
+        enable_fp_fusion=True,
     )
     return out

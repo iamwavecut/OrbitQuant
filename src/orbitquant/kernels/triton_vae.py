@@ -164,6 +164,7 @@ def channel_rms_norm(x, gamma, scale, y=None, b=None, *, silu=False, index=None)
         BLOCK_S=block_s,
         BLOCK_C=block_c,
         num_warps=4,
+        enable_fp_fusion=True,
     )
     return out
 
@@ -303,6 +304,7 @@ def channel_rms_norm_int8(
         BLOCK_S=block_s,
         BLOCK_C=block_c,
         num_warps=4,
+        enable_fp_fusion=True,
     )
     tail = None
     if time_pad:
@@ -376,9 +378,9 @@ def group_norm_stats(x, groups, eps):
     part = torch.empty(grid[0], batch * groups, dtype=torch.float32, device=x.device)
     meta = {"CPG": cpg, "BLOCK_S": 128, "BLOCK_C": block_c, "num_warps": 4}
     args = (positions, channels, groups, batch * groups)
-    _group_sum_kernel[grid](x, part, part, *args, CENTERED=False, **meta)
+    _group_sum_kernel[grid](x, part, part, *args, CENTERED=False, **meta, enable_fp_fusion=True)
     mean = part.sum(0) / (positions * cpg)
-    _group_sum_kernel[grid](x, part, mean, *args, CENTERED=True, **meta)
+    _group_sum_kernel[grid](x, part, mean, *args, CENTERED=True, **meta, enable_fp_fusion=True)
     return mean, torch.rsqrt(part.sum(0) / (positions * cpg) + eps)
 
 
@@ -482,6 +484,7 @@ def group_norm_int8(x, norm, *, silu=True, ph=1, pw=1):
         BLOCK_S=64,
         BLOCK_C=block_c,
         num_warps=4,
+        enable_fp_fusion=True,
     )
     return q, s, (batch, hp, wp)
 
@@ -543,6 +546,7 @@ def group_norm_bf16(x, norm, *, silu=False):
         BLOCK_S=64,
         BLOCK_C=block_c,
         num_warps=4,
+        enable_fp_fusion=True,
     )
     return out
 
@@ -580,7 +584,13 @@ def materialized_attention(q, k, v, scale, *, chunk=4096):
         logits = torch.mm(q[c0 : c0 + chunk], kt, out_dtype=torch.float32)
         probs = torch.empty(logits.shape, dtype=torch.bfloat16, device=q.device)
         _softmax_rows_kernel[(logits.shape[0],)](
-            logits, probs, logits.shape[1], float(scale), BLOCK=1024, num_warps=8
+            logits,
+            probs,
+            logits.shape[1],
+            float(scale),
+            BLOCK=1024,
+            num_warps=8,
+            enable_fp_fusion=True,
         )
         del logits
         torch.mm(probs, v, out=out[c0 : c0 + chunk])
